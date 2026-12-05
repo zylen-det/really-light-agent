@@ -19,6 +19,12 @@ are not retained across backend restarts, so open the URL again after resuming.
 must be a direct `ws://loopback/devtools/browser/...` endpoint with no credentials,
 query, or fragment. Each action honors cancellation and has a 30-second bound.
 
+`web_search` uses Exa's public MCP search endpoint by default; no API key is
+required for that route. Search queries are sent to Exa, and availability and
+rate limits are controlled by the service. In Ask mode the search requires
+approval. A configured custom adapter takes priority, followed by `EXA_API_KEY`
+and `TINYFISH_API_KEY` if present.
+
 Set `RLA_SEARCH_URL` to configure a custom search adapter at startup. It receives
 `POST {"query":"...","num_results":N}` and may use `RLA_SEARCH_API_KEY` as
 `X-Api-Key`; HTTPS is required except for loopback HTTP test endpoints, and

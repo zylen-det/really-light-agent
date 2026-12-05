@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unicode/utf8"
 
 	"charm.land/fantasy"
@@ -301,10 +303,15 @@ func (s *Set) Tools(_ context.Context, req session.Request) ([]fantasy.AgentTool
 		return fantasy.NewTextResponse(strings.Join(ms, "\n")), nil
 	})
 	command := fantasy.NewAgentTool("command", "Run a local shell command in the session workspace", func(ctx context.Context, in commandInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
-		if e := guard(ctx, "Run command in "+work.root+": "+in.Command); e != nil {
+		actual := rewriteCommand(ctx, work.root, in.Command)
+		description := "Run command in " + work.root + ": " + in.Command
+		if actual != in.Command {
+			description += "\nRTK executes: " + actual
+		}
+		if e := guard(ctx, description); e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
-		cmd := exec.CommandContext(ctx, "sh", "-c", in.Command)
+		cmd := exec.CommandContext(ctx, "sh", "-c", actual)
 		cmd.Dir = work.root
 		cmd.Env = safeEnv()
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -366,6 +373,37 @@ func (s *Set) Tools(_ context.Context, req session.Request) ([]fantasy.AgentTool
 		}
 	}
 	return append([]fantasy.AgentTool{read, write, edit, grep, glob, command}, extra...), nil
+}
+
+// rewriteCommand uses an installed RTK as an optional command optimizer.
+// RTK's permission verdict never grants authorization to execute a command.
+func rewriteCommand(ctx context.Context, dir, command string) string {
+	if os.Getenv("RTK_DISABLED") == "1" {
+		return command
+	}
+	path, err := exec.LookPath("rtk")
+	if err != nil {
+		return command
+	}
+	rewriteCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(rewriteCtx, path, "rewrite", command)
+	cmd.Dir = dir
+	cmd.Env = safeEnv()
+	var output bytes.Buffer
+	cmd.Stdout = &limitedWriter{w: &output, n: 64 * 1024}
+	err = cmd.Run()
+	if err != nil {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 3 {
+			return command
+		}
+	}
+	result := strings.TrimSuffix(output.String(), "\n")
+	if result == "" || output.Len() >= 64*1024 {
+		return command
+	}
+	return result
 }
 func parallel(t fantasy.AgentTool) {
 	if x, ok := t.(interface{ SetParallel(bool) }); ok {

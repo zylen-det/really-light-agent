@@ -17,6 +17,7 @@ import (
 	"charm.land/fantasy"
 	"github.com/chromedp/chromedp"
 	"github.com/chromedp/chromedp/remote"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/net/html"
 	"really-light-agent/internal/session"
 )
@@ -61,7 +62,7 @@ func webTools(req session.Request, browser *browserState, adapter SearchAdapter,
 		}
 		return fantasy.NewTextResponse(b), nil
 	})
-	search := fantasy.NewAgentTool("web_search", "Search the web using configured Exa or TinyFish", func(ctx context.Context, in searchInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	search := fantasy.NewAgentTool("web_search", "Search the web for current information", func(ctx context.Context, in searchInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		if e := authorize(ctx, "Search the web for "+in.Query); e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
@@ -74,6 +75,9 @@ func webTools(req session.Request, browser *browserState, adapter SearchAdapter,
 		}
 		if e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
+		}
+		if len(b) > maxReadBytes {
+			b = strings.ToValidUTF8(b[:maxReadBytes], "?") + "\n[search output truncated]"
 		}
 		return fantasy.NewTextResponse(b), nil
 	})
@@ -214,7 +218,45 @@ func searchWeb(ctx context.Context, in searchInput) (string, error) {
 		}
 		return string(b), nil
 	}
-	return "", fmt.Errorf("no web search provider configured")
+	return searchExaMCP(ctx, "https://mcp.exa.ai/mcp", in.Query, n)
+}
+
+// searchExaMCP uses the same public Exa MCP tool as OpenCode, without
+// retaining a network connection when the search is finished.
+func searchExaMCP(ctx context.Context, endpoint, query string, count int) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	transport := &mcp.StreamableClientTransport{Endpoint: endpoint, HTTPClient: apiClient(endpoint), DisableStandaloneSSE: true, MaxRetries: -1, MaxEventSize: maxWebBytes}
+	client := mcp.NewClient(&mcp.Implementation{Name: "really-light-agent", Version: "0.1"}, nil)
+	session, err := client.Connect(ctx, transport, nil)
+	if err != nil {
+		return "", fmt.Errorf("Exa search connection: %w", err)
+	}
+	defer session.Close()
+	result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "web_search_exa", Arguments: map[string]any{"query": query, "numResults": count}})
+	if err != nil {
+		return "", fmt.Errorf("Exa search: %w", err)
+	}
+	var output strings.Builder
+	for _, content := range result.Content {
+		if text, ok := content.(*mcp.TextContent); ok {
+			if output.Len() > 0 {
+				output.WriteByte('\n')
+			}
+			output.WriteString(text.Text)
+		}
+	}
+	text := strings.TrimSpace(output.String())
+	if result.IsError {
+		if len(text) > 512 {
+			text = text[:512]
+		}
+		return "", fmt.Errorf("Exa search failed: %s", text)
+	}
+	if text == "" {
+		return "", fmt.Errorf("Exa search returned no text results")
+	}
+	return text, nil
 }
 
 func customSearchAdapter(endpoint, key string) SearchAdapter {
