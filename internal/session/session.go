@@ -126,6 +126,7 @@ type sessionMeta struct {
 	CWD               string            `json:"cwd"`
 	Model             string            `json:"model"`
 	Reasoning         string            `json:"reasoning"`
+	PermissionMode    string            `json:"permissionMode,omitempty"`
 	Leaf              string            `json:"leaf"`
 	Seq               uint64            `json:"seq"`
 	EventSeq          uint64            `json:"eventSeq,omitempty"`
@@ -163,6 +164,9 @@ func New(root string, runner Runner) (*Manager, error) {
 			var meta sessionMeta
 			if json.Unmarshal(b, &meta) == nil {
 				s.cwd, s.model, s.reasoning = meta.CWD, meta.Model, meta.Reasoning
+				if meta.PermissionMode == "ask" || meta.PermissionMode == "yolo" {
+					s.permissionMode = meta.PermissionMode
+				}
 				if s.cwd != "" && !filepath.IsAbs(s.cwd) {
 					if absolute, err := filepath.Abs(s.cwd); err == nil {
 						s.cwd = absolute
@@ -396,7 +400,7 @@ func (s *sessionState) saveMeta() error {
 	if s.compactCountKnown {
 		compactCount = &s.compactCount
 	}
-	b, _ := json.Marshal(sessionMeta{ID: s.id, CWD: s.cwd, Model: s.model, Reasoning: s.reasoning, Leaf: s.leaf, Seq: s.seq, EventSeq: s.eventSeq, Text: s.text, Seen: s.seen, Queued: qp, Steers: s.steers, Compact: s.forceCompact, CompactCount: compactCount, ContextUsage: s.contextUsage, ContextUsageKnown: s.contextUsageKnown})
+	b, _ := json.Marshal(sessionMeta{ID: s.id, CWD: s.cwd, Model: s.model, Reasoning: s.reasoning, PermissionMode: s.permissionMode, Leaf: s.leaf, Seq: s.seq, EventSeq: s.eventSeq, Text: s.text, Seen: s.seen, Queued: qp, Steers: s.steers, Compact: s.forceCompact, CompactCount: compactCount, ContextUsage: s.contextUsage, ContextUsageKnown: s.contextUsageKnown})
 	p := filepath.Join(filepath.Dir(s.historyPath), "session.json")
 	tmp := p + ".tmp"
 	if e := os.WriteFile(tmp, append(b, '\n'), 0600); e != nil {
@@ -865,7 +869,7 @@ func (s *sessionState) authorize(ctx context.Context, tool, description string) 
 	}
 }
 
-// SetPermissionMode is intentionally transient: a restarted backend returns to ask.
+// SetPermissionMode persists the session setting, including YOLO across restarts.
 // Existing pending requests still require an explicit response.
 func (m *Manager) SetPermissionMode(id, mode string) error {
 	if mode != "ask" && mode != "yolo" {
@@ -877,7 +881,15 @@ func (m *Manager) SetPermissionMode(id, mode string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	previous := s.permissionMode
+	if err := os.MkdirAll(filepath.Dir(s.historyPath), 0700); err != nil {
+		return err
+	}
 	s.permissionMode = mode
+	if err := s.saveMeta(); err != nil {
+		s.permissionMode = previous
+		return err
+	}
 	data, _ := json.Marshal(map[string]string{"mode": mode})
 	s.publishLocked(Event{Type: "permission_mode", SessionID: id, Data: data})
 	return nil

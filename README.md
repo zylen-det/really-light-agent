@@ -18,7 +18,7 @@ mode, `j`/`k` scroll, `gg`/`G` go to the first/latest message, `/` searches
 saved messages, and `n`/`N` move between matches. Press `i` or Enter to return
 to the composer. Ctrl+C interrupts the current turn in either mode; queued turns
 remain queued. `/exit` exits the TUI.
-Use `/permission` to choose Ask or YOLO for the current session. YOLO automatically approves subsequent tool permission requests, including commands and network or MCP operations; it does not add a sandbox or bypass tool validation and trust checks. Pending requests still need an answer. The mode returns to Ask when the backend restarts.
+Use `/permission` to choose Ask or YOLO for the current session. YOLO automatically approves subsequent tool permission requests, including commands and network or MCP operations; it does not add a sandbox or bypass tool validation and trust checks. Pending requests still need an answer. The mode is saved per session and restored after backend restarts, including YOLO; switch back to Ask to require approval again.
 The `/resume` picker searches session titles and paths; titles use the first user prompt.
 `/reasoning` opens the current model's supported effort choices; choose `default` to clear the override. Models without advertised reasoning controls show no choices. `/reasoning high` remains available as a direct, validated command.
 

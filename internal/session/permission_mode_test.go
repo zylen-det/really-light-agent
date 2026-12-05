@@ -48,8 +48,8 @@ func TestPermissionModePerSessionAndRestart(t *testing.T) {
 	if err = m.SetPermissionMode(a.ID, "invalid"); err == nil {
 		t.Fatal("invalid mode accepted")
 	}
-	// Persist a session without persisting its permission mode.
-	if _, err = m.Submit(a.ID, "", "hello", ""); err != nil {
+	// Persist both modes even for sessions with no submitted turns.
+	if err = m.SetPermissionMode(b.ID, "ask"); err != nil {
 		t.Fatal(err)
 	}
 	if err = m.Close(); err != nil {
@@ -61,7 +61,15 @@ func TestPermissionModePerSessionAndRestart(t *testing.T) {
 	}
 	defer m.Close()
 	restored, err := m.Get(a.ID)
-	if err != nil || restored.PermissionMode != "ask" {
+	if err != nil || restored.PermissionMode != "yolo" {
 		t.Fatalf("restored = %+v, %v", restored, err)
+	}
+	other, err = m.Get(b.ID)
+	if err != nil || other.PermissionMode != "ask" {
+		t.Fatalf("restored ask = %+v, %v", other, err)
+	}
+	s, _ = m.state(a.ID)
+	if ok, err := s.authorize(context.Background(), "command", "test"); err != nil || !ok {
+		t.Fatalf("restored yolo authorization: %v %v", ok, err)
 	}
 }
