@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -22,6 +23,13 @@ type Message struct {
 	ToolError                   bool
 	Seq                         uint64
 	Summary                     bool
+	Images                      []Image
+}
+
+type Image struct {
+	Name      string `json:"name"`
+	MediaType string `json:"mediaType"`
+	Data      []byte `json:"data"`
 }
 
 type Event struct {
@@ -38,6 +46,7 @@ type Event struct {
 type Request struct {
 	SessionID, CWD, Model, Reasoning, Prompt string
 	PromptSeq                                uint64
+	Images                                   []Image
 	History                                  []Message
 	ForceCompact                             bool
 	DrainSteer                               func() []string
@@ -107,7 +116,10 @@ type sessionState struct {
 	wg                sync.WaitGroup
 	writeErr          error
 }
-type queued struct{ id, prompt string }
+type queued struct {
+	id, prompt string
+	images     []Image
+}
 type permissionWait struct {
 	p  Permission
 	ch chan bool
@@ -140,8 +152,9 @@ type sessionMeta struct {
 	ContextUsageKnown bool              `json:"contextUsageKnown,omitempty"`
 }
 type queuedPersist struct {
-	ID     string `json:"id"`
-	Prompt string `json:"prompt"`
+	ID     string  `json:"id"`
+	Prompt string  `json:"prompt"`
+	Images []Image `json:"images,omitempty"`
 }
 
 func New(root string, runner Runner) (*Manager, error) {
@@ -177,7 +190,7 @@ func New(root string, runner Runner) (*Manager, error) {
 					s.seen = meta.Seen
 				}
 				for _, q := range meta.Queued {
-					s.queue = append(s.queue, queued{q.ID, q.Prompt})
+					s.queue = append(s.queue, queued{q.ID, q.Prompt, q.Images})
 				}
 				s.steers = append(s.steers, meta.Steers...)
 				s.forceCompact = meta.Compact
@@ -393,7 +406,7 @@ func (s *sessionState) saveMeta() error {
 	}
 	qp := make([]queuedPersist, 0, len(s.queue))
 	for _, q := range s.queue {
-		qp = append(qp, queuedPersist{q.id, q.prompt})
+		qp = append(qp, queuedPersist{q.id, q.prompt, q.images})
 	}
 	s.ensureCompactCountLocked()
 	var compactCount *int
@@ -528,6 +541,23 @@ func entryEventSeq(e Entry) uint64 {
 }
 
 func (m *Manager) Submit(id, requestID, prompt, mode string) (string, error) {
+	return m.SubmitImages(id, requestID, prompt, mode, nil)
+}
+
+func (m *Manager) SubmitImages(id, requestID, prompt, mode string, images []Image) (string, error) {
+	var size int
+	for _, image := range images {
+		size += len(image.Data)
+		if len(image.Data) == 0 || (image.MediaType != "image/png" && image.MediaType != "image/jpeg" && image.MediaType != "image/gif" && image.MediaType != "image/webp") || http.DetectContentType(image.Data) != image.MediaType {
+			return "", errors.New("unsupported or empty image")
+		}
+	}
+	if size > 4*1024*1024 {
+		return "", errors.New("images exceed 4 MB total")
+	}
+	if len(images) > 0 && strings.EqualFold(mode, "steer") {
+		return "", errors.New("images cannot be used in steer messages")
+	}
 	s, e := m.state(id)
 	if e != nil {
 		return "", e
@@ -564,7 +594,7 @@ func (m *Manager) Submit(id, requestID, prompt, mode string) (string, error) {
 		if strings.EqualFold(mode, "steer") {
 			s.steers = append(s.steers, prompt)
 		} else {
-			s.queue = append(s.queue, queued{tid, prompt})
+			s.queue = append(s.queue, queued{tid, prompt, images})
 		}
 		if e := s.saveMeta(); e != nil {
 			s.queue, s.steers = s.queue[:oldQueue], s.steers[:oldSteers]
@@ -572,7 +602,7 @@ func (m *Manager) Submit(id, requestID, prompt, mode string) (string, error) {
 		}
 		return tid, nil
 	}
-	s.startLocked(tid, prompt)
+	s.startLocked(tid, prompt, images)
 	return tid, nil
 }
 
@@ -614,18 +644,28 @@ func (s *sessionState) ensureWritableLocked() error {
 	return nil
 }
 
-func (s *sessionState) startLocked(tid, prompt string) {
+func (s *sessionState) startLocked(tid, prompt string, images []Image) {
 	s.busy = true
 	s.turnID = tid
 	s.text = ""
 	s.turnText = ""
-	s.appendLocked(Entry{ID: tid, ParentID: s.leaf, Role: "user", Text: prompt, Type: "message"})
+	var data json.RawMessage
+	if len(images) > 0 {
+		data, _ = json.Marshal(struct {
+			Images []Image `json:"images"`
+		}{images})
+	}
+	entry := Entry{ID: tid, ParentID: s.leaf, Role: "user", Text: prompt, Type: "message", Data: data}
+	if len(images) > 0 {
+		entry.EventData = &Event{Type: "message", Role: "user", Text: prompt}
+	}
+	s.appendLocked(entry)
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
 	s.wg.Add(1)
-	go s.run(ctx, tid, prompt)
+	go s.run(ctx, tid, prompt, images)
 }
-func (s *sessionState) run(ctx context.Context, tid, prompt string) {
+func (s *sessionState) run(ctx context.Context, tid, prompt string, images []Image) {
 	defer s.wg.Done()
 	s.mu.Lock()
 	r := s.runner
@@ -644,7 +684,7 @@ func (s *sessionState) run(ctx context.Context, tid, prompt string) {
 		promptSeq = hist[len(hist)-1].Seq
 		hist = hist[:len(hist)-1]
 	}
-	req := Request{SessionID: s.id, CWD: cwd, Model: model, Reasoning: reasoning, Prompt: prompt, PromptSeq: promptSeq, History: hist, ForceCompact: forceCompact, DrainSteer: func() []string {
+	req := Request{SessionID: s.id, CWD: cwd, Model: model, Reasoning: reasoning, Prompt: prompt, Images: images, PromptSeq: promptSeq, History: hist, ForceCompact: forceCompact, DrainSteer: func() []string {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		x := append([]string(nil), s.steers...)
@@ -720,7 +760,7 @@ func (s *sessionState) finish(tid string, err error) {
 	if len(s.queue) > 0 && !s.stopping {
 		q := s.queue[0]
 		s.queue = s.queue[1:]
-		s.startLocked(q.id, q.prompt)
+		s.startLocked(q.id, q.prompt, q.images)
 	} else {
 		s.releaseLocked()
 	}
@@ -791,7 +831,13 @@ func (s *sessionState) messages() []Message {
 			if e.Role == "" {
 				continue
 			}
-			out = append(out, Message{Role: e.Role, Text: e.Text, Seq: e.Seq})
+			var attachments struct {
+				Images []Image `json:"images"`
+			}
+			if e.Role == "user" {
+				_ = json.Unmarshal(e.Data, &attachments)
+			}
+			out = append(out, Message{Role: e.Role, Text: e.Text, Seq: e.Seq, Images: attachments.Images})
 		case "summary":
 			if e.Text != "" {
 				var data struct {

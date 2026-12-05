@@ -26,6 +26,9 @@ type Client interface {
 	Cancel(context.Context, string) error
 	Permission(context.Context, string, string, bool) error
 }
+type ImagePromptClient interface {
+	PromptImages(context.Context, string, string, []session.Image) error
+}
 type Controls interface {
 	Command(context.Context, string, string, string) error
 }
@@ -115,6 +118,8 @@ type Model struct {
 	sessionCWD            string
 	events                []session.Event
 	input                 string
+	images                map[string]session.Image
+	imageCounter          uint64
 	inputCursor           int
 	permissionBusy        bool
 	scrolled              bool
@@ -229,6 +234,7 @@ type promptResultMsg struct {
 	err    error
 	prompt string
 	epoch  uint64
+	images map[string]session.Image
 }
 type permissionResultMsg struct {
 	err   error
@@ -634,6 +640,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if v.err != nil {
 			m.recordError(v.err)
+			if m.images == nil {
+				m.images = make(map[string]session.Image)
+			}
+			for key, image := range v.images {
+				m.images[key] = image
+			}
 			if m.input == "" {
 				m.input = v.prompt
 				m.inputCursor = len([]rune(m.input))
@@ -1047,6 +1059,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.model = v.model
 		m.modelDialog.close()
 		return m, m.loadModelContext()
+	case imagePasteMsg:
+		if m.images == nil {
+			m.images = make(map[string]session.Image)
+		}
+		m.imageCounter++
+		marker := fmt.Sprintf("[Image #%d]", m.imageCounter)
+		m.images[marker] = v.image
+		m.insertInput(marker)
+		return m, nil
 	case tea.PasteMsg:
 		content := normalizePaste(v.Content)
 		if m.searchEditing {
@@ -1189,6 +1210,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// route Ctrl+V through the exported tea.PasteMsg path instead. Bracketed
 		// terminal paste already arrives as tea.PasteMsg and is handled above.
 		if isPasteKey(k) {
+			if !m.searchEditing && !m.reasoningDialog.open && !m.permissionDialog.open && !m.resumeDialog.open && !m.jumptoDialog.open && !m.providerDialog.open && !m.modelDialog.open && !m.connectDialog.open && !m.palette.open && !m.browsing {
+				return m, clipboardImagePasteCmd()
+			}
 			return m, clipboardPasteCmd()
 		}
 		if m.resumeDialog.open {
@@ -1314,6 +1338,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case tea.KeyEnter:
 			draft := m.input
 			p := strings.TrimSpace(m.input)
+			if strings.HasPrefix(p, "/image ") {
+				path := strings.Trim(strings.TrimSpace(strings.TrimPrefix(p, "/image ")), "\"'")
+				image, err := loadImage(path)
+				if err != nil {
+					m.recordError(fmt.Errorf("image: %w", err))
+					return m, nil
+				}
+				m.input = ""
+				m.inputCursor = -1
+				return m.Update(imagePasteMsg{image: image})
+			}
 			if strings.HasPrefix(p, "/") {
 				return m, m.commandInput()
 			}
@@ -1327,10 +1362,32 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if p != "" && client != nil {
+				attached := make(map[string]session.Image)
+				var images []session.Image
+				for i := uint64(1); i <= m.imageCounter; i++ {
+					marker := fmt.Sprintf("[Image #%d]", i)
+					if image, ok := m.images[marker]; ok && strings.Contains(p, marker) {
+						attached[marker] = image
+						images = append(images, image)
+					}
+				}
+				if len(images) > 0 {
+					if _, ok := client.(ImagePromptClient); !ok {
+						m.input = draft
+						m.recordError(fmt.Errorf("backend does not support images"))
+						return m, nil
+					}
+				}
+				m.images = nil
 				m.addPromptHistory(p)
 				return m, func() tea.Msg {
-					e := client.Prompt(context.Background(), sessionID, p)
-					return promptResultMsg{err: e, prompt: draft, epoch: epoch}
+					var e error
+					if len(images) > 0 {
+						e = client.(ImagePromptClient).PromptImages(context.Background(), sessionID, p, images)
+					} else {
+						e = client.Prompt(context.Background(), sessionID, p)
+					}
+					return promptResultMsg{err: e, prompt: draft, epoch: epoch, images: attached}
 				}
 			}
 		case tea.KeyBackspace, tea.KeyDelete, tea.KeyLeft, tea.KeyRight, tea.KeyHome, tea.KeyEnd:

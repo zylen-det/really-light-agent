@@ -600,6 +600,13 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 		maxChars = 120000
 	}
 	msgs, msgSeqs, compacted, summary, dropped, start := contextMessagesDetailed(req.History, req.Prompt, req.PromptSeq, maxChars, req.ForceCompact)
+	if len(req.Images) > 0 {
+		if req.Prompt == "" {
+			msgs = append(msgs, fantasy.Message{Role: fantasy.MessageRoleUser})
+			msgSeqs = append(msgSeqs, req.PromptSeq)
+		}
+		msgs[len(msgs)-1].Content = appendImageParts(msgs[len(msgs)-1].Content, req.Images)
+	}
 	digest := summaryDigest(dropped)
 	revisions := newRevisionState(msgs, req.CWD)
 	if req.ReadRevision == nil {
@@ -1023,7 +1030,11 @@ func contextMessagesDetailed(history []session.Message, prompt string, promptSeq
 		} else if m.Role == "system" {
 			role = fantasy.MessageRoleSystem
 		}
-		msgs = append(msgs, fantasy.Message{Role: role, Content: []fantasy.MessagePart{fantasy.TextPart{Text: m.Text}}})
+		parts := []fantasy.MessagePart{fantasy.TextPart{Text: m.Text}}
+		if role == fantasy.MessageRoleUser {
+			parts = appendImageParts(parts, m.Images)
+		}
+		msgs = append(msgs, fantasy.Message{Role: role, Content: parts})
 		seqs = append(seqs, m.Seq)
 	}
 	if prompt != "" {
@@ -1031,6 +1042,13 @@ func contextMessagesDetailed(history []session.Message, prompt string, promptSeq
 		seqs = append(seqs, promptSeq)
 	}
 	return msgs, seqs, compacted, summary, dropped, start
+}
+
+func appendImageParts(parts []fantasy.MessagePart, images []session.Image) []fantasy.MessagePart {
+	for _, image := range images {
+		parts = append(parts, fantasy.FilePart{Filename: image.Name, MediaType: image.MediaType, Data: image.Data})
+	}
+	return parts
 }
 
 func summarize(ctx context.Context, model fantasy.LanguageModel, dropped string) (string, error) {

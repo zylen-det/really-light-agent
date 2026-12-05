@@ -48,25 +48,26 @@ func (h *RuntimeHandler) Handle(ctx context.Context, r Request) (any, error) {
 		}
 	}
 	var p struct {
-		SessionID      string `json:"sessionId"`
-		CWD            string `json:"cwd"`
-		Model          string `json:"model"`
-		Reasoning      string `json:"reasoning"`
-		Prompt         string `json:"prompt"`
-		RequestID      string `json:"requestId"`
-		Mode           string `json:"mode"`
-		Leaf           string `json:"leaf"`
-		Offset         int    `json:"offset"`
-		Limit          int    `json:"limit"`
-		After          uint64 `json:"after"`
-		Before         uint64 `json:"before"`
-		PermissionID   string `json:"permissionId"`
-		Allow          bool   `json:"allow"`
-		Width          int    `json:"width"`
-		Height         int    `json:"height"`
-		SubscriptionID string `json:"subscriptionId"`
-		Query          string `json:"query"`
-		Backward       bool   `json:"backward"`
+		SessionID      string          `json:"sessionId"`
+		CWD            string          `json:"cwd"`
+		Model          string          `json:"model"`
+		Reasoning      string          `json:"reasoning"`
+		Prompt         string          `json:"prompt"`
+		Images         []session.Image `json:"images"`
+		RequestID      string          `json:"requestId"`
+		Mode           string          `json:"mode"`
+		Leaf           string          `json:"leaf"`
+		Offset         int             `json:"offset"`
+		Limit          int             `json:"limit"`
+		After          uint64          `json:"after"`
+		Before         uint64          `json:"before"`
+		PermissionID   string          `json:"permissionId"`
+		Allow          bool            `json:"allow"`
+		Width          int             `json:"width"`
+		Height         int             `json:"height"`
+		SubscriptionID string          `json:"subscriptionId"`
+		Query          string          `json:"query"`
+		Backward       bool            `json:"backward"`
 	}
 	if len(r.Params) > 0 {
 		if e := json.Unmarshal(r.Params, &p); e != nil {
@@ -96,14 +97,20 @@ func (h *RuntimeHandler) Handle(ctx context.Context, r Request) (any, error) {
 	case "session/prompt", "prompt":
 		id, e := h.Manager.Submit(p.SessionID, p.RequestID, p.Prompt, p.Mode)
 		return map[string]string{"turnId": id}, e
+	case "_rla/session/prompt-images":
+		id, e := h.Manager.SubmitImages(p.SessionID, p.RequestID, p.Prompt, p.Mode, p.Images)
+		return map[string]string{"turnId": id}, e
 	case "session/cancel", "cancel":
 		return nil, h.Manager.Cancel(p.SessionID)
 	case "session/history", "history":
-		return h.Manager.History(p.SessionID, p.Offset, p.Limit)
+		entries, err := h.Manager.History(p.SessionID, p.Offset, p.Limit)
+		return withoutImageData(entries), err
 	case "_rla/session/history-before":
-		return h.Manager.HistoryBefore(p.SessionID, p.Before, p.Limit)
+		entries, err := h.Manager.HistoryBefore(p.SessionID, p.Before, p.Limit)
+		return withoutImageData(entries), err
 	case "_rla/session/history-after":
-		return h.Manager.HistoryAfter(p.SessionID, p.After, p.Limit)
+		entries, err := h.Manager.HistoryAfter(p.SessionID, p.After, p.Limit)
+		return withoutImageData(entries), err
 	case "_rla/session/history-search":
 		seq, wrapped, e := h.Manager.SearchHistory(p.SessionID, p.Query, p.After, p.Backward)
 		if e != nil {
@@ -142,4 +149,22 @@ func (h *RuntimeHandler) Handle(ctx context.Context, r Request) (any, error) {
 		}
 		return nil, &Error{Code: MethodNotFound, Message: fmt.Sprintf("method %q not found", r.Method)}
 	}
+}
+
+func withoutImageData(entries []session.Entry) []session.Entry {
+	for i := range entries {
+		if entries[i].Role != "user" || len(entries[i].Data) == 0 {
+			continue
+		}
+		var data map[string]json.RawMessage
+		if json.Unmarshal(entries[i].Data, &data) == nil && data["images"] != nil {
+			delete(data, "images")
+			if len(data) == 0 {
+				entries[i].Data = nil
+			} else {
+				entries[i].Data, _ = json.Marshal(data)
+			}
+		}
+	}
+	return entries
 }

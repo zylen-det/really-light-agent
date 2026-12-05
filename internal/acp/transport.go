@@ -61,6 +61,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if e != nil {
 		return
 	}
+	c.SetReadLimit(16 * 1024 * 1024)
 	conn := NewConn(&wsIO{c: c}, &wsIO{c: c}, websocket.NetConn(context.Background(), c, websocket.MessageText))
 	s.active.Add(1)
 	conn.SetHandler(s.Handler)
@@ -175,6 +176,7 @@ func DialWebSocket(ctx context.Context, url string, token string) (*Conn, error)
 	if e != nil {
 		return nil, e
 	}
+	c.SetReadLimit(16 * 1024 * 1024)
 	x := &wsIO{c: c}
 	return NewConn(x, x, websocket.NetConn(ctx, c, websocket.MessageText)), nil
 }

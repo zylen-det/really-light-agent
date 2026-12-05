@@ -13,6 +13,7 @@ Run the ACP WebSocket daemon on loopback with `go run ./cmd/rla --serve --listen
 Coding tools require runtime permission and are denied automatically in non-interactive headless mode.
 When `rtk` is available on the backend's PATH, the command tool uses it to rewrite supported commands for shorter output. Unsupported commands or unavailable RTK run normally. The permission prompt shows both the original and rewritten command. Set `RTK_DISABLED=1` in the backend environment to disable rewriting; output files contain the output produced by the executed command, including any RTK filtering.
 In the TUI, approve a permission request with Ctrl+Y or deny it with Ctrl+N.
+In the composer, use Ctrl+V to attach a clipboard image (Linux: `wl-paste` on Wayland or `xclip` on X11), or enter `/image /path/to/image` to attach a local PNG, JPEG, GIF, or WebP. Add a question and press Enter to send; delete the `[Image #n]` marker to remove an attachment. Images are limited to 4 MiB in total per message, saved in the session history, and require a vision-capable model. Image attachments are currently available through the TUI, not standard ACP prompts.
 Press Esc to leave the composer and browse without losing the draft. In browse
 mode, `j`/`k` scroll, `gg`/`G` go to the first/latest message, `/` searches
 saved messages, and `n`/`N` move between matches. Press `i` or Enter to return
