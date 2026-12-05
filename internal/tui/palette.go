@@ -1,0 +1,201 @@
+package tui
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+
+	tea "charm.land/bubbletea/v2"
+)
+
+// paletteItem is intentionally small: the palette is a frontend affordance,
+// while command execution remains in commandInput so the TUI and ACP keep one
+// command path.
+type paletteItem struct {
+	name        string
+	description string
+}
+
+type paletteState struct {
+	open     bool
+	selected int
+}
+
+var paletteItems = []paletteItem{
+	{name: "new", description: "start a fresh session"},
+	{name: "resume", description: "resume another session"},
+	{name: "fork", description: "branch the current session"},
+	{name: "tree", description: "show session history"},
+	{name: "jumpto", description: "jump to a history position"},
+	{name: "model", description: "change the active model"},
+	{name: "reasoning", description: "change reasoning effort"},
+	{name: "permission", description: "choose ask or yolo"},
+	{name: "compact", description: "compact context before the next turn"},
+	{name: "context", description: "show context usage"},
+	{name: "mcp", description: "list configured MCP servers"},
+	{name: "skills", description: "list configured skills"},
+	{name: "plugins", description: "list configured plugins"},
+	{name: "connect", description: "connect a model provider"},
+	{name: "backend", description: "connect to another ACP backend"},
+	{name: "disconnect", description: "disconnect this frontend"},
+	{name: "settings", description: "show session settings"},
+	{name: "help", description: "show keyboard shortcuts and commands"},
+	{name: "exit", description: "quit the TUI"},
+}
+
+func (m *Model) openPalette() {
+	m.inputCursor = -1
+	m.palette.open = true
+	m.palette.selected = 0
+	if !strings.HasPrefix(m.input, "/") {
+		m.input = "/"
+	}
+	m.paletteClamp()
+}
+
+func (m *Model) closePalette() {
+	m.inputCursor = -1
+	m.palette.open = false
+	m.palette.selected = 0
+	if m.input == "/" {
+		m.input = ""
+	}
+}
+
+func (m *Model) paletteQuery() string {
+	return strings.TrimSpace(strings.TrimPrefix(m.input, "/"))
+}
+
+func (m *Model) paletteMatches() []paletteItem {
+	query := strings.ToLower(m.paletteQuery())
+	if query == "" {
+		return append([]paletteItem(nil), paletteItems...)
+	}
+	items := make([]paletteItem, 0, len(paletteItems))
+	for _, item := range paletteItems {
+		if searchRank(query, []string{item.name}, []string{item.description}) >= 0 {
+			items = append(items, item)
+		}
+	}
+	// Keep the palette deterministic even if the static list is extended by a
+	// provider in the future.
+	sort.SliceStable(items, func(i, j int) bool {
+		ri := searchRank(query, []string{items[i].name}, []string{items[i].description})
+		rj := searchRank(query, []string{items[j].name}, []string{items[j].description})
+		if ri != rj {
+			return ri < rj
+		}
+		return items[i].name < items[j].name
+	})
+	return items
+}
+
+func (m *Model) paletteClamp() {
+	items := m.paletteMatches()
+	if len(items) == 0 {
+		m.palette.selected = 0
+		return
+	}
+	if m.palette.selected < 0 {
+		m.palette.selected = len(items) - 1
+	}
+	if m.palette.selected >= len(items) {
+		m.palette.selected = 0
+	}
+}
+
+func (m *Model) paletteMove(delta int) {
+	items := m.paletteMatches()
+	if len(items) == 0 {
+		m.palette.selected = 0
+		return
+	}
+	m.palette.selected = (m.palette.selected + delta) % len(items)
+	if m.palette.selected < 0 {
+		m.palette.selected += len(items)
+	}
+}
+
+// paletteKey handles keys while the command palette owns focus. The bool
+// reports whether the key was consumed by the palette.
+func (m *Model) paletteKey(k tea.Key) (tea.Cmd, bool) {
+	if !m.palette.open {
+		return nil, false
+	}
+	switch k.Code {
+	case tea.KeyEscape:
+		m.closePalette()
+		return nil, true
+	case tea.KeyEnter:
+		items := m.paletteMatches()
+		if len(items) == 0 {
+			return nil, true
+		}
+		name := items[m.palette.selected].name
+		m.closePalette()
+		m.input = "/" + name
+		return m.commandInput(), true
+	case tea.KeyUp:
+		m.paletteMove(-1)
+		return nil, true
+	case tea.KeyDown:
+		m.paletteMove(1)
+		return nil, true
+	case tea.KeyTab:
+		items := m.paletteMatches()
+		if len(items) == 0 {
+			return nil, true
+		}
+		m.input = "/" + items[m.palette.selected].name + " "
+		m.closePalette()
+		return nil, true
+	case tea.KeyBackspace:
+		runes := []rune(m.input)
+		if len(runes) > 1 {
+			m.input = string(runes[:len(runes)-1])
+		} else {
+			m.input = "/"
+		}
+		m.paletteClamp()
+		return nil, true
+	}
+	if k.Text != "" {
+		m.input += k.Text
+		m.paletteClamp()
+		return nil, true
+	}
+	return nil, false
+}
+
+func (m *Model) paletteLines() []string {
+	if !m.palette.open {
+		return nil
+	}
+	items := m.paletteMatches()
+	const maxItems = 7
+	start := 0
+	if len(items) > maxItems {
+		start = m.palette.selected - maxItems + 1
+		if start < 0 {
+			start = 0
+		}
+		if start+maxItems > len(items) {
+			start = len(items) - maxItems
+		}
+		items = items[start : start+maxItems]
+	}
+	lines := []string{fmt.Sprintf("╭─ Commands  /%s", m.paletteQuery())}
+	if len(items) == 0 {
+		lines = append(lines, "│  no matching commands")
+	} else {
+		for i, item := range items {
+			marker := "│  "
+			if i+start == m.palette.selected {
+				marker = "│› "
+			}
+			lines = append(lines, marker+fmt.Sprintf("/%-10s %s", item.name, item.description))
+		}
+	}
+	lines = append(lines, "╰─ ↑/↓ choose · enter run · tab insert · esc close")
+	return lines
+}

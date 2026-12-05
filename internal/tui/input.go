@@ -1,0 +1,190 @@
+package tui
+
+import (
+	"strings"
+
+	"github.com/mattn/go-runewidth"
+)
+
+const maxPromptHistory = 50
+
+func (m *Model) cursorPos() int {
+	n := len([]rune(m.input))
+	if m.inputCursor < 0 || m.inputCursor > n {
+		return n
+	}
+	return m.inputCursor
+}
+func (m *Model) insertInput(text string) {
+	r := []rune(m.input)
+	pos := m.cursorPos()
+	m.input = string(r[:pos]) + text + string(r[pos:])
+	m.inputCursor = pos + len([]rune(text))
+}
+
+func composerModelLine(model, reasoning string, width int) string {
+	provider, name, hasProvider := strings.Cut(model, "/")
+	if !hasProvider {
+		name, provider = model, ""
+	}
+	main := "  " + strings.TrimSpace(sanitize(name))
+	if reasoning = strings.TrimSpace(sanitize(reasoning)); reasoning != "" {
+		main += " " + reasoning
+	}
+	main = clipText(main, width)
+	used := runewidth.StringWidth(main)
+	result := inputBlockStyle.Render(main)
+	if provider != "" && used < width {
+		part := clipText(" "+sanitize(provider), width-used)
+		result += inputMutedStyle.Render(part)
+		used += runewidth.StringWidth(part)
+	}
+	if used < width {
+		result += inputBlockStyle.Render(strings.Repeat(" ", width-used))
+	}
+	return result
+}
+
+func (m *Model) addPromptHistory(prompt string) {
+	prompt = strings.TrimSpace(prompt)
+	if prompt == "" {
+		return
+	}
+	if n := len(m.promptHistory); n > 0 && m.promptHistory[n-1] == prompt {
+		m.historyIndex = -1
+		return
+	}
+	m.promptHistory = append(m.promptHistory, prompt)
+	if len(m.promptHistory) > maxPromptHistory {
+		m.promptHistory = append([]string(nil), m.promptHistory[len(m.promptHistory)-maxPromptHistory:]...)
+	}
+	m.historyIndex = -1
+}
+
+func (m *Model) historyMove(delta int) {
+	if len(m.promptHistory) == 0 {
+		return
+	}
+	if delta < 0 {
+		if m.historyIndex < 0 {
+			m.historyIndex = len(m.promptHistory) - 1
+		} else if m.historyIndex > 0 {
+			m.historyIndex--
+		}
+		m.input = m.promptHistory[m.historyIndex]
+		m.inputCursor = -1
+		return
+	}
+	if m.historyIndex < 0 {
+		return
+	}
+	if m.historyIndex >= len(m.promptHistory)-1 {
+		m.historyIndex = -1
+		m.input = ""
+		m.inputCursor = -1
+		return
+	}
+	m.historyIndex++
+	m.input = m.promptHistory[m.historyIndex]
+	m.inputCursor = -1
+}
+
+func trimLastWord(s string) string {
+	s = strings.TrimRight(s, " \t")
+	if s == "" {
+		return ""
+	}
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] == ' ' || s[i] == '\t' || s[i] == '\n' {
+			return s[:i+1]
+		}
+	}
+	return ""
+}
+
+const maxComposerLines = 6
+
+func composerPadding(height int, hasModel bool) (top, gap, bottom int) {
+	if height < 8 {
+		return 0, 0, 0
+	}
+	if !hasModel {
+		return 1, 0, 1
+	}
+	if height < 12 {
+		return 1, 1, 0
+	}
+	return 1, 1, 1
+}
+
+func composerLines(input string, width int) []string {
+	if width < 16 {
+		width = 16
+	}
+	innerWidth := width - 8
+	var content []string
+	for _, paragraph := range strings.Split(input, "\n") {
+		if paragraph == "" {
+			content = append(content, "")
+			continue
+		}
+		line := ""
+		lineWidth := 0
+		for _, r := range paragraph {
+			w := runewidth.RuneWidth(r)
+			if lineWidth+w > innerWidth && line != "" {
+				content = append(content, line)
+				line = ""
+				lineWidth = 0
+			}
+			line += string(r)
+			lineWidth += w
+		}
+		content = append(content, line)
+	}
+	if len(content) == 0 {
+		content = []string{""}
+	}
+	if len(content) > maxComposerLines {
+		content = content[len(content)-maxComposerLines:]
+	}
+	lines := make([]string, len(content))
+	for i, line := range content {
+		prefix := "      "
+		if i == 0 {
+			prefix = "  >>> "
+		}
+		lines[i] = prefix + line
+	}
+	return lines
+}
+
+func composerCursor(input string, width int) (x, row int) {
+	lines := composerLines(input, width)
+	if len(lines) == 0 {
+		return 6, 0
+	}
+	last := lines[len(lines)-1]
+	prefix := "      "
+	if len(lines) == 1 {
+		prefix = "  >>> "
+	}
+	return runewidth.StringWidth(prefix) + runewidth.StringWidth(strings.TrimPrefix(last, prefix)), len(lines) - 1
+}
+
+func clipText(s string, width int) string {
+	if width <= 0 || runewidth.StringWidth(s) <= width {
+		return s
+	}
+	var b strings.Builder
+	used := 0
+	for _, r := range s {
+		w := runewidth.RuneWidth(r)
+		if used+w > width {
+			break
+		}
+		b.WriteRune(r)
+		used += w
+	}
+	return b.String()
+}

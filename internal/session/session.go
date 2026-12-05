@@ -1,0 +1,1005 @@
+// Package session contains the durable, frontend-independent session runtime.
+package session
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Message struct {
+	Role, Text                  string
+	ToolID, ToolName, ToolInput string
+	ToolError                   bool
+}
+
+type Event struct {
+	Seq       uint64          `json:"seq"`
+	Type      string          `json:"type"`
+	SessionID string          `json:"sessionId,omitempty"`
+	TurnID    string          `json:"turnId,omitempty"`
+	Text      string          `json:"text,omitempty"`
+	Data      json.RawMessage `json:"data,omitempty"`
+	Role      string          `json:"role,omitempty"`
+	Timestamp *time.Time      `json:"timestamp,omitempty"`
+}
+
+type Request struct {
+	SessionID, CWD, Model, Reasoning, Prompt string
+	History                                  []Message
+	ForceCompact                             bool
+	DrainSteer                               func() []string
+	Authorize                                func(context.Context, string, string) (bool, error)
+	ReadRevision                             func(path, revision string, start, end int) bool
+}
+
+type Runner interface {
+	Run(context.Context, Request, func(Event)) error
+}
+
+type Snapshot struct {
+	ID             string       `json:"id"`
+	CWD            string       `json:"cwd"`
+	Model          string       `json:"model"`
+	Reasoning      string       `json:"reasoning"`
+	PermissionMode string       `json:"permissionMode"`
+	Leaf           string       `json:"leaf"`
+	TurnID         string       `json:"turnId,omitempty"`
+	Text           string       `json:"text,omitempty"`
+	Seq            uint64       `json:"seq"`
+	Active         bool         `json:"active"`
+	Queued         int          `json:"queued"`
+	Pending        []Permission `json:"pending,omitempty"`
+	Title          string       `json:"title,omitempty"`
+	UpdatedAt      time.Time    `json:"updatedAt,omitempty"`
+}
+
+type Permission struct {
+	ID          string `json:"id"`
+	Tool        string `json:"tool,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
+type sessionState struct {
+	mu                                            sync.Mutex
+	id, cwd, model, reasoning, leaf, turnID, text string
+	seq                                           uint64
+	// eventSeq is the frontend event cursor. Unlike seq (durable history
+	// entries), it also advances for transient streaming deltas, so persisted
+	// entries carry their event cursor explicitly for reconnect replay.
+	eventSeq       uint64
+	entries        []Entry
+	file           *History
+	historyPath    string
+	busy           bool
+	cancel         context.CancelFunc
+	queue          []queued
+	steers         []string
+	forceCompact   bool
+	permissionMode string
+	subs           map[uint64]chan Event
+	nextSub        uint64
+	done           bool
+	stopping       bool
+	seen           map[string]string
+	pending        map[string]*permissionWait
+	runner         Runner
+	wg             sync.WaitGroup
+	writeErr       error
+}
+type queued struct{ id, prompt string }
+type permissionWait struct {
+	p  Permission
+	ch chan bool
+}
+
+type Manager struct {
+	mu       sync.Mutex
+	root     string
+	runner   Runner
+	sessions map[string]*sessionState
+	closed   bool
+}
+
+type sessionMeta struct {
+	ID        string            `json:"id"`
+	CWD       string            `json:"cwd"`
+	Model     string            `json:"model"`
+	Reasoning string            `json:"reasoning"`
+	Leaf      string            `json:"leaf"`
+	Seq       uint64            `json:"seq"`
+	EventSeq  uint64            `json:"eventSeq,omitempty"`
+	Text      string            `json:"text,omitempty"`
+	Seen      map[string]string `json:"seen,omitempty"`
+	Queued    []queuedPersist   `json:"queued,omitempty"`
+	Steers    []string          `json:"steers,omitempty"`
+	Compact   bool              `json:"compact,omitempty"`
+}
+type queuedPersist struct {
+	ID     string `json:"id"`
+	Prompt string `json:"prompt"`
+}
+
+func New(root string, runner Runner) (*Manager, error) {
+	if root == "" {
+		return nil, errors.New("session: empty root")
+	}
+	if err := os.MkdirAll(root, 0700); err != nil {
+		return nil, err
+	}
+	m := &Manager{root: root, runner: runner, sessions: make(map[string]*sessionState)}
+	ents, _ := os.ReadDir(root)
+	for _, ent := range ents {
+		if !ent.IsDir() {
+			continue
+		}
+		id := ent.Name()
+		hp := filepath.Join(root, id, "history.jsonl")
+		s := &sessionState{id: id, historyPath: hp, subs: make(map[uint64]chan Event), seen: make(map[string]string), pending: make(map[string]*permissionWait), runner: m.runner}
+		if b, er := os.ReadFile(filepath.Join(root, id, "session.json")); er == nil {
+			var meta sessionMeta
+			if json.Unmarshal(b, &meta) == nil {
+				s.cwd, s.model, s.reasoning = meta.CWD, meta.Model, meta.Reasoning
+				if s.cwd != "" && !filepath.IsAbs(s.cwd) {
+					if absolute, err := filepath.Abs(s.cwd); err == nil {
+						s.cwd = absolute
+					}
+				}
+				s.leaf, s.seq, s.eventSeq, s.text = meta.Leaf, meta.Seq, meta.EventSeq, meta.Text
+				if meta.Seen != nil {
+					s.seen = meta.Seen
+				}
+				for _, q := range meta.Queued {
+					s.queue = append(s.queue, queued{q.ID, q.Prompt})
+				}
+				s.steers = append(s.steers, meta.Steers...)
+				s.forceCompact = meta.Compact
+			}
+		}
+		m.sessions[id] = s
+	}
+	return m, nil
+}
+
+func (m *Manager) Create(cwd, model, reasoning string) (Snapshot, error) {
+	if cwd == "" {
+		var err error
+		cwd, err = os.Getwd()
+		if err != nil {
+			return Snapshot{}, err
+		}
+	}
+	var err error
+	cwd, err = filepath.Abs(cwd)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	id, err := newID()
+	if err != nil {
+		return Snapshot{}, err
+	}
+	dir := filepath.Join(m.root, id)
+	s := &sessionState{id: id, cwd: cwd, model: model, reasoning: reasoning, historyPath: filepath.Join(dir, "history.jsonl"), subs: make(map[uint64]chan Event), seen: make(map[string]string), pending: make(map[string]*permissionWait), runner: m.runner}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return Snapshot{}, errors.New("session: manager closed")
+	}
+	m.sessions[id] = s
+	return s.snapshot(), nil
+}
+
+func (m *Manager) state(id string) (*sessionState, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := m.sessions[id]
+	if s == nil {
+		return nil, os.ErrNotExist
+	}
+	return s, nil
+}
+
+// List returns stable ID-sorted snapshots without loading transcript history.
+func (m *Manager) List(offset, limit int) ([]Snapshot, error) {
+	m.mu.Lock()
+	ids := make([]string, 0, len(m.sessions))
+	for id := range m.sessions {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	m.mu.Unlock()
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > len(ids) {
+		offset = len(ids)
+	}
+	end := len(ids)
+	if limit > 0 && offset+limit < end {
+		end = offset + limit
+	}
+	out := make([]Snapshot, 0, end-offset)
+	for _, id := range ids[offset:end] {
+		s, e := m.state(id)
+		if e != nil {
+			continue
+		}
+		s.mu.Lock()
+		snap := s.snapshot()
+		if info, err := os.Stat(filepath.Join(filepath.Dir(s.historyPath), "session.json")); err == nil {
+			snap.UpdatedAt = info.ModTime()
+		}
+		snap.Title = strings.Join(strings.Fields(firstPrompt(s.historyPath)), " ")
+		out = append(out, snap)
+		s.mu.Unlock()
+	}
+	return out, nil
+}
+func (m *Manager) ListSessions(offset, limit int) ([]Snapshot, error) { return m.List(offset, limit) }
+func (m *Manager) Delete(id string) error {
+	m.mu.Lock()
+	s := m.sessions[id]
+	if s == nil {
+		m.mu.Unlock()
+		return os.ErrNotExist
+	}
+	m.mu.Unlock()
+	s.mu.Lock()
+	s.stopping = true
+	if s.cancel != nil {
+		s.cancel()
+	}
+	s.mu.Unlock()
+	// Let the cancelled runner publish its terminal turn_end while subscribers
+	// are still attached.  Closing them immediately loses the required idle
+	// cancellation update and leaves clients waiting forever.
+	s.wg.Wait()
+	s.mu.Lock()
+	for n, ch := range s.subs {
+		delete(s.subs, n)
+		close(ch)
+	}
+	if s.file != nil {
+		_ = s.file.Close()
+	}
+	path := filepath.Dir(s.historyPath)
+	s.mu.Unlock()
+	m.mu.Lock()
+	delete(m.sessions, id)
+	m.mu.Unlock()
+	return os.RemoveAll(path)
+}
+func (m *Manager) Get(id string) (Snapshot, error) {
+	s, e := m.state(id)
+	if e != nil {
+		return Snapshot{}, e
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.snapshot(), nil
+}
+
+func (s *sessionState) snapshot() Snapshot {
+	p := make([]Permission, 0, len(s.pending))
+	for _, w := range s.pending {
+		p = append(p, w.p)
+	}
+	mode := s.permissionMode
+	if mode == "" {
+		mode = "ask"
+	}
+	return Snapshot{ID: s.id, CWD: s.cwd, Model: s.model, Reasoning: s.reasoning, PermissionMode: mode, Leaf: s.leaf, TurnID: s.turnID, Text: s.text, Seq: s.eventSeq, Active: s.busy, Queued: len(s.queue), Pending: p}
+}
+func (s *sessionState) loadLocked() error {
+	if s.entries != nil {
+		return nil
+	}
+	x, e := ReadHistory(s.historyPath)
+	if e != nil && !os.IsNotExist(e) {
+		return e
+	}
+	s.entries = x
+	if s.eventSeq < s.seq {
+		s.eventSeq = s.seq
+	}
+	for _, entry := range s.entries {
+		if seq := entryEventSeq(entry); seq > s.eventSeq {
+			s.eventSeq = seq
+		}
+	}
+	return nil
+}
+
+// releaseLocked drops the transient history slice once no turn needs it. The
+// durable JSONL file remains authoritative and is re-scanned on demand.
+func (s *sessionState) releaseLocked() {
+	if !s.busy {
+		s.entries = nil
+	}
+}
+func (s *sessionState) saveMeta() error {
+	if _, err := os.Stat(filepath.Dir(s.historyPath)); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	qp := make([]queuedPersist, 0, len(s.queue))
+	for _, q := range s.queue {
+		qp = append(qp, queuedPersist{q.id, q.prompt})
+	}
+	b, _ := json.Marshal(sessionMeta{ID: s.id, CWD: s.cwd, Model: s.model, Reasoning: s.reasoning, Leaf: s.leaf, Seq: s.seq, EventSeq: s.eventSeq, Text: s.text, Seen: s.seen, Queued: qp, Steers: s.steers, Compact: s.forceCompact})
+	p := filepath.Join(filepath.Dir(s.historyPath), "session.json")
+	tmp := p + ".tmp"
+	if e := os.WriteFile(tmp, append(b, '\n'), 0600); e != nil {
+		return e
+	}
+	return os.Rename(tmp, p)
+}
+
+func (m *Manager) Subscribe(id string, after uint64) (Snapshot, <-chan Event, func(), error) {
+	return m.subscribe(id, after, 0)
+}
+
+// SubscribeRecent bounds initial replay while keeping snapshot and live
+// subscription atomic; reconnects use the normal event cursor.
+func (m *Manager) SubscribeRecent(id string, limit int) (Snapshot, <-chan Event, func(), error) {
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	return m.subscribe(id, 0, limit)
+}
+
+func (m *Manager) subscribe(id string, after uint64, recent int) (Snapshot, <-chan Event, func(), error) {
+	s, e := m.state(id)
+	if e != nil {
+		return Snapshot{}, nil, nil, e
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.loadLocked(); e != nil {
+		return Snapshot{}, nil, nil, e
+	}
+	if recent > 0 && len(s.entries) > recent {
+		start := len(s.entries) - recent
+		// Keep a turn together when the tail boundary falls in the middle of
+		// its tools or a pending permission. The active turn can legitimately
+		// be larger than the normal tail limit.
+		turn := s.entries[start].Event().TurnID
+		if turn != "" {
+			for start > 0 && s.entries[start-1].Event().TurnID == turn {
+				start--
+			}
+		}
+		if s.busy && s.turnID != "" {
+			for start > 0 && s.entries[start-1].Event().TurnID == s.turnID {
+				start--
+			}
+		}
+		seq := entryEventSeq(s.entries[start])
+		if seq > 0 {
+			after = seq - 1
+		}
+	}
+	replay := s.eventsAfter(after)
+	c := make(chan Event, len(replay)+64)
+	for _, x := range replay {
+		select {
+		case c <- x:
+		default:
+		}
+	}
+	if !s.busy {
+		s.releaseLocked()
+	}
+	s.nextSub++
+	n := s.nextSub
+	s.subs[n] = c
+	return s.snapshot(), c, func() {
+		s.mu.Lock()
+		if ch := s.subs[n]; ch != nil {
+			delete(s.subs, n)
+			close(ch)
+		}
+		s.mu.Unlock()
+	}, nil
+}
+func (s *sessionState) eventsAfter(after uint64) []Event {
+	out := make([]Event, 0)
+	for _, e := range s.entries {
+		if seq := entryEventSeq(e); seq > after {
+			ev := e.Event()
+			if ev.Seq == 0 {
+				ev.Seq = seq
+			}
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+func entryEventSeq(e Entry) uint64 {
+	if e.EventData != nil && e.EventData.Seq != 0 {
+		return e.EventData.Seq
+	}
+	return e.Seq
+}
+
+func (m *Manager) Submit(id, requestID, prompt, mode string) (string, error) {
+	s, e := m.state(id)
+	if e != nil {
+		return "", e
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.ensureWritableLocked(); e != nil {
+		return "", e
+	}
+	// A manager reconstructed from disk has no in-memory entries yet. Load the
+	// durable branch before appending the new prompt, otherwise a compacted
+	// turn after restart would receive only the new prompt as its history.
+	if e := s.loadLocked(); e != nil {
+		return "", e
+	}
+	if requestID != "" {
+		if old := s.seen[requestID]; old != "" {
+			return old, nil
+		}
+	}
+	tid, err := newID()
+	if err != nil {
+		return "", err
+	}
+	if requestID != "" {
+		s.seen[requestID] = tid
+		if e := s.saveMeta(); e != nil {
+			delete(s.seen, requestID)
+			return "", e
+		}
+	}
+	if s.busy {
+		oldQueue, oldSteers := len(s.queue), len(s.steers)
+		if strings.EqualFold(mode, "steer") {
+			s.steers = append(s.steers, prompt)
+		} else {
+			s.queue = append(s.queue, queued{tid, prompt})
+		}
+		if e := s.saveMeta(); e != nil {
+			s.queue, s.steers = s.queue[:oldQueue], s.steers[:oldSteers]
+			return "", e
+		}
+		return tid, nil
+	}
+	s.startLocked(tid, prompt)
+	return tid, nil
+}
+
+// Compact requests a context compaction before the next turn. The durable
+// transcript is preserved; only the next model view is compacted.
+func (m *Manager) Compact(id string) (Snapshot, error) {
+	s, e := m.state(id)
+	if e != nil {
+		return Snapshot{}, e
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.ensureWritableLocked(); e != nil {
+		return Snapshot{}, e
+	}
+	s.forceCompact = true
+	if e := s.saveMeta(); e != nil {
+		return Snapshot{}, e
+	}
+	return s.snapshot(), nil
+}
+
+func (s *sessionState) ensureWritableLocked() error {
+	if s.writeErr != nil {
+		return s.writeErr
+	}
+	if s.file == nil {
+		if e := os.MkdirAll(filepath.Dir(s.historyPath), 0700); e != nil {
+			s.writeErr = e
+			return e
+		}
+		h, e := OpenHistory(s.historyPath)
+		if e != nil {
+			s.writeErr = e
+			return e
+		}
+		s.file = h
+	}
+	return nil
+}
+
+func (s *sessionState) startLocked(tid, prompt string) {
+	s.busy = true
+	s.turnID = tid
+	s.text = ""
+	s.appendLocked(Entry{ID: tid, ParentID: s.leaf, Role: "user", Text: prompt, Type: "message"})
+	ctx, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
+	s.wg.Add(1)
+	go s.run(ctx, tid, prompt)
+}
+func (s *sessionState) run(ctx context.Context, tid, prompt string) {
+	defer s.wg.Done()
+	s.mu.Lock()
+	r := s.runner
+	cwd, model, reasoning := s.cwd, s.model, s.reasoning
+	hist := s.messages()
+	forceCompact := s.forceCompact
+	s.forceCompact = false
+	_ = s.saveMeta()
+	s.mu.Unlock()
+	if r == nil {
+		s.finish(tid, nil)
+		return
+	}
+	if len(hist) > 0 && hist[len(hist)-1].Role == "user" && hist[len(hist)-1].Text == prompt {
+		hist = hist[:len(hist)-1]
+	}
+	req := Request{SessionID: s.id, CWD: cwd, Model: model, Reasoning: reasoning, Prompt: prompt, History: hist, ForceCompact: forceCompact, DrainSteer: func() []string {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		x := append([]string(nil), s.steers...)
+		s.steers = nil
+		return x
+	}, Authorize: func(c context.Context, tool, description string) (bool, error) {
+		return s.authorize(c, tool, description)
+	}}
+	err := r.Run(ctx, req, func(e Event) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		e.SessionID = s.id
+		e.TurnID = tid
+		if (e.Type == "tool_start" || e.Type == "tool_end" || e.Type == "tool") && e.Timestamp == nil {
+			now := time.Now().UTC()
+			e.Timestamp = &now
+		}
+		if e.Type == "text" || e.Type == "delta" || e.Type == "token" {
+			s.text += e.Text
+			s.publishLocked(e)
+			return
+		}
+		s.appendLocked(Entry{ID: fmt.Sprintf("%d", s.seq+1), ParentID: s.leaf, Role: "assistant", Text: e.Text, Type: e.Type, Data: e.Data, EventData: &e})
+	})
+	s.finish(tid, err)
+}
+func (s *sessionState) finish(tid string, err error) {
+	s.mu.Lock()
+	if s.turnID != tid {
+		s.mu.Unlock()
+		return
+	}
+	status := "completed"
+	if errors.Is(err, context.Canceled) {
+		status = "cancelled"
+	} else if err != nil {
+		status = "error"
+	}
+	if s.text != "" {
+		s.appendLocked(Entry{Role: "assistant", Text: s.text, Type: "message"})
+	}
+	if err != nil {
+		s.appendLocked(Entry{Role: "system", Text: err.Error(), Type: "error"})
+	}
+	s.appendLocked(Entry{Type: "turn_end", Text: status, Data: json.RawMessage(fmt.Sprintf(`{"status":%q}`, status))})
+	s.busy = false
+	s.cancel = nil
+	s.turnID = ""
+	if len(s.queue) > 0 && !s.stopping {
+		q := s.queue[0]
+		s.queue = s.queue[1:]
+		s.startLocked(q.id, q.prompt)
+	} else {
+		s.releaseLocked()
+	}
+	_ = s.saveMeta()
+	s.mu.Unlock()
+}
+func (s *sessionState) messages() []Message {
+	byID := make(map[string][]int, len(s.entries))
+	for i, e := range s.entries {
+		byID[e.ID] = append(byID[e.ID], i)
+	}
+	var chain []Entry
+	// Resolve each parent to the nearest earlier occurrence. Older permission
+	// results reused the request ID, so looking up the last occurrence globally
+	// creates a self-loop and prevents the next turn from ever starting.
+	for id, before := s.leaf, len(s.entries); id != ""; {
+		positions := byID[id]
+		i := sort.SearchInts(positions, before) - 1
+		if i < 0 {
+			break
+		}
+		before = positions[i]
+		e := s.entries[before]
+		chain = append(chain, e)
+		id = e.ParentID
+	}
+	out := make([]Message, 0, len(chain))
+	type toolCall struct{ Name, Input string }
+	calls := make(map[string]toolCall)
+	for i := len(chain) - 1; i >= 0; i-- {
+		e := chain[i]
+		switch e.Type {
+		case "tool_input":
+			var call struct{ ID, Name, Input string }
+			if json.Unmarshal(e.Event().Data, &call) == nil && call.ID != "" && call.Name != "" && json.Valid([]byte(call.Input)) {
+				calls[call.ID] = toolCall{Name: call.Name, Input: call.Input}
+			}
+		case "tool_end", "tool":
+			var result struct {
+				Data struct {
+					ID     string `json:"tool_call_id"`
+					Result struct {
+						Type string `json:"type"`
+						Data struct {
+							Text  string `json:"text"`
+							Error string `json:"error"`
+						} `json:"data"`
+					} `json:"result"`
+				} `json:"data"`
+			}
+			if json.Unmarshal(e.Event().Data, &result) == nil {
+				if call, ok := calls[result.Data.ID]; ok && (result.Data.Result.Type == "text" || result.Data.Result.Type == "error") {
+					content := result.Data.Result.Data.Text
+					failed := result.Data.Result.Type == "error"
+					if failed {
+						content = result.Data.Result.Data.Error
+					}
+					out = append(out, Message{Role: "tool", Text: content, ToolID: result.Data.ID, ToolName: call.Name, ToolInput: call.Input, ToolError: failed})
+					delete(calls, result.Data.ID)
+				}
+			}
+		case "message", "":
+			if e.Role == "" {
+				continue
+			}
+			out = append(out, Message{Role: e.Role, Text: e.Text})
+		case "summary":
+			if e.Text != "" {
+				out = append(out, Message{Role: "assistant", Text: e.Text})
+			}
+		case "steer":
+			if e.Text != "" {
+				out = append(out, Message{Role: "user", Text: e.Text})
+			}
+		}
+	}
+	return out
+}
+
+func (s *sessionState) publishLocked(e Event) {
+	s.eventSeq++
+	e.Seq = s.eventSeq
+	for _, ch := range s.subs {
+		select {
+		case ch <- e:
+		default:
+			for n, candidate := range s.subs {
+				if candidate == ch {
+					delete(s.subs, n)
+					close(ch)
+					break
+				}
+			}
+		}
+	}
+}
+func (s *sessionState) authorize(ctx context.Context, tool, description string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	id, err := newID()
+	if err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	if s.permissionMode == "yolo" {
+		s.mu.Unlock()
+		return true, nil
+	}
+	w := &permissionWait{p: Permission{ID: id, Tool: tool, Description: description}, ch: make(chan bool, 1)}
+	s.pending[id] = w
+	b, _ := json.Marshal(w.p)
+	s.appendLocked(Entry{ID: id, Type: "permission", Text: description, Data: b})
+	s.mu.Unlock()
+	select {
+	case ok := <-w.ch:
+		s.mu.Lock()
+		delete(s.pending, id)
+		s.mu.Unlock()
+		return ok, nil
+	case <-ctx.Done():
+		s.mu.Lock()
+		delete(s.pending, id)
+		s.mu.Unlock()
+		return false, ctx.Err()
+	}
+}
+
+// SetPermissionMode is intentionally transient: a restarted backend returns to ask.
+// Existing pending requests still require an explicit response.
+func (m *Manager) SetPermissionMode(id, mode string) error {
+	if mode != "ask" && mode != "yolo" {
+		return errors.New("permission mode must be ask or yolo")
+	}
+	s, err := m.state(id)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.permissionMode = mode
+	data, _ := json.Marshal(map[string]string{"mode": mode})
+	s.publishLocked(Event{Type: "permission_mode", SessionID: id, Data: data})
+	return nil
+}
+
+func (s *sessionState) appendLocked(e Entry) {
+	if s.file == nil {
+		if err := s.ensureWritableLocked(); err != nil {
+			return
+		}
+	}
+	s.seq++
+	e.Seq = s.seq
+	if e.ID == "" {
+		e.ID = fmt.Sprintf("%d", e.Seq)
+	}
+	if e.ParentID == "" {
+		e.ParentID = s.leaf
+	}
+	s.leaf = e.ID
+	s.eventSeq++
+	if e.EventData == nil {
+		e.EventData = &Event{Type: e.Type, SessionID: s.id, TurnID: s.turnID, Text: e.Text, Data: e.Data, Role: e.Role}
+	} else {
+		e.EventData.SessionID = s.id
+		if e.EventData.TurnID == "" {
+			e.EventData.TurnID = s.turnID
+		}
+	}
+	e.EventData.Seq = s.eventSeq
+	if s.file == nil {
+		if s.writeErr == nil {
+			s.writeErr = errors.New("session: cannot open history")
+		}
+	} else if err := s.file.Append(e); err != nil && s.writeErr == nil {
+		s.writeErr = err
+	}
+	s.entries = append(s.entries, e)
+	_ = s.saveMeta()
+	ev := e.Event()
+	ev.SessionID = s.id
+	if ev.TurnID == "" {
+		ev.TurnID = s.turnID
+	}
+	for _, ch := range s.subs {
+		select {
+		case ch <- ev:
+		default:
+			for n, candidate := range s.subs {
+				if candidate == ch {
+					delete(s.subs, n)
+					close(ch)
+					break
+				}
+			}
+		}
+	}
+}
+
+func (m *Manager) Cancel(id string) error {
+	s, e := m.state(id)
+	if e != nil {
+		return e
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.loadLocked(); e != nil {
+		return e
+	}
+	if s.cancel != nil {
+		s.cancel()
+	}
+	return nil
+}
+func (m *Manager) Configure(id, model, reasoning string) error {
+	s, e := m.state(id)
+	if e != nil {
+		return e
+	}
+	s.mu.Lock()
+	s.model = model
+	s.reasoning = reasoning
+	_ = s.saveMeta()
+	s.mu.Unlock()
+	return nil
+}
+
+// SetReasoning applies a validated selection only to the model it was checked against.
+func (m *Manager) SetReasoning(id, model, reasoning string) error {
+	s, err := m.state(id)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.model != model {
+		return errors.New("session model changed; select reasoning again")
+	}
+	old := s.reasoning
+	s.reasoning = reasoning
+	if err := s.saveMeta(); err != nil {
+		s.reasoning = old
+		return err
+	}
+	return nil
+}
+func (m *Manager) Switch(id, leaf string) error {
+	s, e := m.state(id)
+	if e != nil {
+		return e
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.loadLocked(); e != nil {
+		return e
+	}
+	if s.busy {
+		return errors.New("session: cannot switch active branch while turn is running")
+	}
+	if leaf != "" {
+		found := false
+		for _, x := range s.entries {
+			if x.ID == leaf {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return os.ErrNotExist
+		}
+	}
+	s.leaf = leaf
+	_ = s.saveMeta()
+	return nil
+}
+func (m *Manager) Fork(id, leaf string) (Snapshot, error) {
+	return m.ForkAt(id, leaf, "")
+}
+
+// ForkAt creates an independent session from the source's active history
+// branch.  The source remains untouched; cwd is replaced only when the caller
+// supplies a non-empty value (ACP session/fork requires an absolute cwd).
+func (m *Manager) ForkAt(id, leaf, cwd string) (Snapshot, error) {
+	src, e := m.state(id)
+	if e != nil {
+		return Snapshot{}, e
+	}
+	src.mu.Lock()
+	if e := src.loadLocked(); e != nil {
+		src.mu.Unlock()
+		return Snapshot{}, e
+	}
+	sourceCWD, model, reasoning := src.cwd, src.model, src.reasoning
+	all := append([]Entry(nil), src.entries...)
+	src.mu.Unlock()
+	if cwd == "" {
+		cwd = sourceCWD
+	}
+	if leaf == "" {
+		src.mu.Lock()
+		leaf = src.leaf
+		src.mu.Unlock()
+	}
+	n, e := m.Create(cwd, model, reasoning)
+	if e != nil {
+		return Snapshot{}, e
+	}
+	dst := m.sessions[n.ID]
+	for _, x := range all {
+		dst.mu.Lock()
+		dst.appendLocked(x)
+		dst.mu.Unlock()
+		if x.ID == leaf {
+			break
+		}
+	}
+	return m.Get(n.ID)
+}
+func (m *Manager) ResolvePermission(id, permissionID string, allow bool) error {
+	s, e := m.state(id)
+	if e != nil {
+		return e
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w := s.pending[permissionID]
+	if w == nil {
+		return os.ErrNotExist
+	}
+	delete(s.pending, permissionID)
+	w.ch <- allow
+	data, _ := json.Marshal(map[string]string{"permissionId": permissionID})
+	s.appendLocked(Entry{Type: "permission_result", Text: fmt.Sprintf("%t", allow), Data: data})
+	return nil
+}
+func (m *Manager) Busy() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, s := range m.sessions {
+		s.mu.Lock()
+		b := s.busy || len(s.queue) > 0
+		s.mu.Unlock()
+		if b {
+			return true
+		}
+	}
+	return false
+}
+func (m *Manager) Close() error {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil
+	}
+	m.closed = true
+	xs := make([]*sessionState, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		xs = append(xs, s)
+	}
+	m.mu.Unlock()
+	for _, s := range xs {
+		s.mu.Lock()
+		s.stopping = true
+		if s.cancel != nil {
+			s.cancel()
+		}
+		s.done = true
+		for _, w := range s.pending {
+			select {
+			case w.ch <- false:
+			default:
+			}
+		}
+		s.mu.Unlock()
+		s.wg.Wait()
+		s.mu.Lock()
+		for n, ch := range s.subs {
+			delete(s.subs, n)
+			close(ch)
+		}
+		var err error
+		if s.file != nil {
+			err = s.file.Close()
+		}
+		if err == nil {
+			err = s.writeErr
+		}
+		s.mu.Unlock()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func newID() (string, error) {
+	b := make([]byte, 16)
+	if _, e := rand.Read(b); e != nil {
+		return "", e
+	}
+	return hex.EncodeToString(b), nil
+}

@@ -1,0 +1,180 @@
+package acp
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+// Auth controls remote access. Local listeners are intentionally restricted to
+// loopback by Listen; remote listeners must provide a bearer token.
+type Auth struct {
+	Token  string
+	Remote bool
+}
+
+func (a Auth) Authorize(r *http.Request) bool {
+	if !a.Remote {
+		return true
+	}
+	v := r.Header.Get("Authorization")
+	return a.Token != "" && v == "Bearer "+a.Token
+}
+
+type wsIO struct {
+	c  *websocket.Conn
+	mu sync.Mutex
+}
+
+func (w *wsIO) ReadMessage() ([]byte, error) {
+	t, b, e := w.c.Read(context.Background())
+	if e != nil {
+		return nil, e
+	}
+	if t != websocket.MessageText {
+		return nil, fmt.Errorf("unsupported websocket message")
+	}
+	return b, nil
+}
+func (w *wsIO) WriteMessage(b []byte) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.c.Write(context.Background(), websocket.MessageText, b)
+}
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !s.Auth.Authorize(r) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if strings.ToLower(r.Header.Get("Upgrade")) != "websocket" {
+		http.Error(w, "websocket required", 400)
+		return
+	}
+	c, e := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: false, CompressionMode: websocket.CompressionDisabled})
+	if e != nil {
+		return
+	}
+	conn := NewConn(&wsIO{c: c}, &wsIO{c: c}, websocket.NetConn(context.Background(), c, websocket.MessageText))
+	s.active.Add(1)
+	conn.SetHandler(s.Handler)
+	_ = conn.Serve(r.Context())
+	s.active.Add(-1)
+	if s.activity != nil {
+		select {
+		case s.activity <- struct{}{}:
+		default:
+		}
+	}
+}
+
+type Server struct {
+	Handler  Handler
+	Auth     Auth
+	active   atomic.Int64
+	activity chan struct{}
+}
+
+func NewServer(h Handler, auth Auth) *Server {
+	return &Server{Handler: h, Auth: auth, activity: make(chan struct{}, 1)}
+}
+func (s *Server) Connections() int64 { return s.active.Load() }
+
+func ListenAndServeIdle(ctx context.Context, addr string, h Handler, auth Auth, idle time.Duration, busy func() bool) error {
+	if idle <= 0 {
+		return ListenAndServe(ctx, addr, h, auth)
+	}
+	if !isLoopback(addr) {
+		return fmt.Errorf("plaintext ACP listener must use loopback; use ListenAndServeTLS for remote")
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	s := NewServer(h, auth)
+	srv := &http.Server{Handler: s}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	t := time.NewTimer(idle)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			_ = srv.Shutdown(context.Background())
+			return nil
+		case e := <-done:
+			return e
+		case <-s.activity:
+			if !t.Stop() {
+				select {
+				case <-t.C:
+				default:
+				}
+			}
+			t.Reset(idle)
+		case <-t.C:
+			if s.Connections() == 0 && (busy == nil || !busy()) {
+				_ = srv.Shutdown(context.Background())
+				return nil
+			}
+			t.Reset(idle)
+		}
+	}
+}
+
+func ListenAndServe(ctx context.Context, addr string, h Handler, auth Auth) error {
+	if !isLoopback(addr) {
+		return fmt.Errorf("plaintext ACP listener must use loopback; use ListenAndServeTLS for remote")
+	}
+	srv := &http.Server{Addr: addr, Handler: &Server{Handler: h, Auth: auth}}
+	go func() { <-ctx.Done(); _ = srv.Shutdown(context.Background()) }()
+	return srv.ListenAndServe()
+}
+
+// ListenAndServeReady is like ListenAndServe but reports the effective bound
+// address (including when addr uses port 0) before serving.
+func ListenAndServeReady(ctx context.Context, addr string, h Handler, auth Auth, ready func(string)) error {
+	if !isLoopback(addr) {
+		return fmt.Errorf("plaintext ACP listener must use loopback; use ListenAndServeTLS for remote")
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{Handler: NewServer(h, auth)}
+	if ready != nil {
+		ready(ln.Addr().String())
+	}
+	go func() { <-ctx.Done(); _ = srv.Shutdown(context.Background()) }()
+	return srv.Serve(ln)
+}
+func ListenAndServeTLS(ctx context.Context, addr, certFile, keyFile string, h Handler, auth Auth) error {
+	if !auth.Remote || auth.Token == "" {
+		return fmt.Errorf("TLS listener is for remote mode; use loopback local listener")
+	}
+	srv := &http.Server{Addr: addr, Handler: NewServer(h, auth)}
+	go func() { <-ctx.Done(); _ = srv.Shutdown(context.Background()) }()
+	return srv.ListenAndServeTLS(certFile, keyFile)
+}
+func isLoopback(a string) bool {
+	host, _, e := net.SplitHostPort(a)
+	if e != nil {
+		return false
+	}
+	return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
+}
+func DialWebSocket(ctx context.Context, url string, token string) (*Conn, error) {
+	opts := &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + token}}}
+	c, _, e := websocket.Dial(ctx, url, opts)
+	if e != nil {
+		return nil, e
+	}
+	x := &wsIO{c: c}
+	return NewConn(x, x, websocket.NetConn(ctx, c, websocket.MessageText)), nil
+}

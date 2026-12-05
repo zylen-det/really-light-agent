@@ -1,0 +1,806 @@
+package acp
+
+// This file contains the stdio-oriented ACP surface. ACP v2 is the primary
+// negotiated protocol, with a schema-valid v1 compatibility path for clients
+// that still use the legacy initialize and prompt shapes.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"really-light-agent/internal/session"
+)
+
+type StandardHandler struct {
+	Manager       *session.Manager
+	mu            sync.Mutex
+	idem          map[string]string
+	closed        closeRegistry
+	ConfigOptions func(session.Snapshot) []map[string]any
+	DefaultModel  func(context.Context) string
+	mcpMu         sync.Mutex
+	mcp           map[string][]*stdioMCP
+}
+type sessionCreateResult struct {
+	SessionID string `json:"sessionId"`
+	CWD       string `json:"cwd"`
+	Model     string `json:"model"`
+	Reasoning string `json:"reasoning"`
+	Leaf      string `json:"leaf"`
+	TurnID    string `json:"turnId,omitempty"`
+	Seq       uint64 `json:"seq"`
+}
+
+func NewStandardHandler(m *session.Manager) *StandardHandler {
+	return &StandardHandler{Manager: m, idem: map[string]string{}, mcp: map[string][]*stdioMCP{}}
+}
+
+func advertisedCommands() []map[string]any {
+	entries := []struct{ name, description string }{
+		{"new", "Create a new session"},
+		{"resume", "Resume a session"},
+		{"fork", "Fork the current session"},
+		{"tree", "Show session history"},
+		{"jumpto", "Jump to a history position"},
+		{"model", "Change the active model"},
+		{"reasoning", "Change reasoning effort"},
+		{"compact", "Compact context before the next turn"},
+		{"context", "Show context usage"},
+		{"mcp", "List configured MCP servers"},
+		{"skills", "List configured skills"},
+		{"plugins", "List configured plugins"},
+		{"connect", "Connect to another backend"},
+		{"disconnect", "Disconnect the current frontend"},
+		{"settings", "Show session settings"},
+		{"help", "Show available commands"},
+		{"exit", "Exit the frontend"},
+	}
+	out := make([]map[string]any, 0, len(entries))
+	for _, x := range entries {
+		out = append(out, map[string]any{"name": x.name, "description": x.description, "type": "command"})
+	}
+	return out
+}
+
+type standardParams struct {
+	SessionID     string           `json:"sessionId"`
+	CWD           string           `json:"cwd"`
+	Model         string           `json:"model"`
+	Reasoning     string           `json:"reasoningEffort"`
+	Prompt        any              `json:"prompt"`
+	TurnID        string           `json:"turnId"`
+	Mode          string           `json:"mode"`
+	ConfigOptions []map[string]any `json:"configOptions"`
+	MCPServers    []map[string]any `json:"mcpServers"`
+}
+type initParams struct {
+	ProtocolVersion any `json:"protocolVersion"`
+}
+
+func (h *StandardHandler) Handle(ctx context.Context, r Request) (any, error) {
+	if h == nil || h.Manager == nil {
+		return nil, &Error{Code: InternalError, Message: "session manager unavailable"}
+	}
+	// ACP v1 only exposes the legacy prompt surface for this handler.  Keep
+	// methods that are capability-gated in v1 honest: a client must receive
+	// method-not-found when it probes a method we did not advertise.
+	if c := ConnFromContext(ctx); c != nil && c.ProtocolVersion() < 2 {
+		switch r.Method {
+		case "session/list", "session/close", "session/delete", "session/fork":
+			return nil, &Error{Code: MethodNotFound, Message: fmt.Sprintf("ACP method %q is not advertised", r.Method)}
+		}
+	}
+	switch r.Method {
+	case "initialize":
+		var raw map[string]any
+		if e := json.Unmarshal(r.Params, &raw); e != nil {
+			return nil, &Error{Code: InvalidParams, Message: e.Error()}
+		}
+		pv, ok := raw["protocolVersion"]
+		if !ok {
+			return nil, &Error{Code: InvalidParams, Message: "protocolVersion is required"}
+		}
+		n, ok := pv.(float64)
+		if !ok || n != float64(int(n)) {
+			return nil, &Error{Code: InvalidParams, Message: "protocolVersion must be an integer"}
+		}
+		if n < 0 || n > 65535 {
+			return nil, &Error{Code: InvalidParams, Message: "protocolVersion out of range"}
+		}
+		if n == 0 {
+			return nil, &Error{Code: -32022, Message: "unsupported protocol version", Data: map[string]any{"requested": 0, "supported": []int{1, 2}}}
+		}
+		if n > 2 {
+			n = 2
+		}
+		p := initParams{ProtocolVersion: n}
+		v := 1
+		if n, ok := p.ProtocolVersion.(float64); ok && n >= 2 {
+			if c := ConnFromContext(ctx); c != nil {
+				c.SetProtocolVersion(2)
+				v = 2
+			}
+		}
+		result := map[string]any{"protocolVersion": v}
+		if v >= 2 {
+			// ACP v2 puts capabilities at the response root.  Capability
+			// markers are objects ({}), not legacy boolean flags.
+			result["capabilities"] = map[string]any{"session": map[string]any{
+				"delete":  map[string]any{},
+				"options": map[string]any{},
+				"fork":    map[string]any{},
+				"mcp":     map[string]any{"stdio": map[string]any{}},
+			}}
+			result["info"] = map[string]any{"name": "really-light-agent", "version": "0.1.0"}
+			// These are the only optional session methods implemented by the
+			// standard handler. Advertising them makes capability-gated clients
+			// use the methods instead of treating a successful response as a
+			// protocol violation.
+		} else {
+			result["agentCapabilities"] = map[string]any{"promptCapabilities": map[string]any{"image": false, "audio": false, "embeddedContext": false}}
+			result["agentInfo"] = map[string]any{"name": "really-light-agent", "version": "0.1.0"}
+		}
+		return result, nil
+	case "session/new":
+		var p standardParams
+		if err := json.Unmarshal(r.Params, &p); err != nil {
+			return nil, &Error{Code: InvalidParams, Message: err.Error()}
+		}
+		if strings.TrimSpace(p.CWD) == "" {
+			return nil, &Error{Code: InvalidParams, Message: "cwd is required"}
+		}
+		if !filepath.IsAbs(p.CWD) {
+			return nil, &Error{Code: InvalidParams, Message: "cwd must be absolute"}
+		}
+		if len(p.MCPServers) > 0 {
+			for _, server := range p.MCPServers {
+				typ, hasType := server["type"].(string)
+				if c := ConnFromContext(ctx); c == nil || c.ProtocolVersion() >= 2 {
+					if !hasType || typ != "stdio" {
+						return nil, &Error{Code: InvalidParams, Message: "mcp transport is not supported"}
+					}
+				} else if hasType && typ != "" && typ != "stdio" {
+					return nil, &Error{Code: InvalidParams, Message: "mcp transport is not supported"}
+				}
+			}
+			if e := validateUniqueMCPNames(p.MCPServers); e != nil {
+				return nil, &Error{Code: InvalidParams, Message: e.Error()}
+			}
+		}
+		if p.Model == "" {
+			p.Model = os.Getenv("RLA_MODEL")
+			if p.Model == "" && h.DefaultModel != nil {
+				p.Model = h.DefaultModel(ctx)
+			}
+		}
+		model, reasoning, e := h.initialConfig(p.CWD, p.Model, p.Reasoning, p.ConfigOptions)
+		if e != nil {
+			return nil, e
+		}
+		s, e := h.Manager.Create(p.CWD, model, reasoning)
+		if e != nil {
+			return nil, e
+		}
+		if c := ConnFromContext(ctx); c != nil && len(p.MCPServers) > 0 {
+			if e := h.startMCP(ctx, s.ID, p.CWD, p.MCPServers); e != nil {
+				_ = h.Manager.Delete(s.ID)
+				return nil, &Error{Code: InvalidParams, Message: e.Error()}
+			}
+		}
+		result := map[string]any{"sessionId": s.ID, "configOptions": h.configOptionsFor(ctx, s)}
+		if c := ConnFromContext(ctx); c != nil && c.ProtocolVersion() >= 2 {
+			result["availableCommands"] = advertisedCommands()
+		}
+		return result, nil
+	case "session/set_config_option":
+		return h.setConfig(ctx, r.Params)
+	case "session/options":
+		var p standardParams
+		if e := json.Unmarshal(r.Params, &p); e != nil {
+			return nil, &Error{Code: InvalidParams, Message: e.Error()}
+		}
+		if p.SessionID == "" {
+			if strings.TrimSpace(p.CWD) == "" || !filepath.IsAbs(p.CWD) {
+				return nil, &Error{Code: InvalidParams, Message: "cwd must be absolute"}
+			}
+			model := os.Getenv("RLA_MODEL")
+			if model == "" && h.DefaultModel != nil {
+				model = h.DefaultModel(ctx)
+			}
+			s := session.Snapshot{CWD: p.CWD, Model: model, Reasoning: p.Reasoning}
+			result := map[string]any{"configOptions": h.configOptionsFor(ctx, s)}
+			if c := ConnFromContext(ctx); c != nil && c.ProtocolVersion() >= 2 {
+				result["availableCommands"] = advertisedCommands()
+			}
+			return result, nil
+		}
+		s, e := h.Manager.Get(p.SessionID)
+		if e != nil {
+			return nil, sessionError(e, p.SessionID)
+		}
+		result := map[string]any{"configOptions": h.configOptionsFor(ctx, s)}
+		if c := ConnFromContext(ctx); c != nil && c.ProtocolVersion() >= 2 {
+			result["availableCommands"] = advertisedCommands()
+		}
+		return result, nil
+	case "session/close":
+		var p standardParams
+		_ = json.Unmarshal(r.Params, &p)
+		if p.SessionID == "" {
+			return nil, &Error{Code: InvalidParams, Message: "sessionId required"}
+		}
+		if _, e := h.Manager.Get(p.SessionID); e != nil {
+			if errors.Is(e, os.ErrNotExist) {
+				return map[string]any{}, nil
+			}
+			return nil, sessionError(e, p.SessionID)
+		}
+		snap, ch, done, e := h.Manager.Subscribe(p.SessionID, 0)
+		_ = snap
+		if e == nil {
+			_ = h.Manager.Cancel(p.SessionID)
+			deadline := time.NewTimer(2 * time.Second)
+			wait := true
+			for wait {
+				select {
+				case ev, ok := <-ch:
+					if !ok {
+						wait = false
+					} else if ev.Type == "turn_end" {
+						if c := ConnFromContext(ctx); c != nil {
+							// Install the barrier before publishing the final
+							// cancellation.  Other forwarding goroutines are then
+							// suppressed, while this one forced update remains before
+							// the close response.
+							c.MarkClosed(p.SessionID)
+							h.notifyWith(ctx, p.SessionID, ev, true, false)
+						} else {
+							h.notify(ctx, p.SessionID, ev)
+						}
+						wait = false
+					}
+				case <-deadline.C:
+					wait = false
+				}
+			}
+			deadline.Stop()
+			done()
+		}
+		h.stopMCP(p.SessionID)
+		// Close the connection's view before returning the response.  Prompt
+		// forwarding runs independently from the close request; marking first
+		// makes its final select drop any queued session events rather than
+		// writing them after the successful close response.
+		if c := ConnFromContext(ctx); c != nil {
+			c.MarkClosed(p.SessionID)
+		} else {
+			h.closed.mark(p.SessionID)
+		}
+		return map[string]any{}, nil
+	case "session/list":
+		return h.sessionList(ctx, r.Params)
+	case "session/delete":
+		return h.sessionDelete(ctx, r.Params)
+	case "session/fork":
+		if c := ConnFromContext(ctx); c == nil || c.ProtocolVersion() < 2 {
+			return nil, &Error{Code: MethodNotFound, Message: "session fork is not advertised"}
+		}
+		var p struct {
+			SessionID     string           `json:"sessionId"`
+			CWD           string           `json:"cwd"`
+			CursorID      *string          `json:"cursorId"`
+			ConfigOptions []map[string]any `json:"configOptions"`
+			MCPServers    []map[string]any `json:"mcpServers"`
+		}
+		if e := json.Unmarshal(r.Params, &p); e != nil {
+			return nil, &Error{Code: InvalidParams, Message: e.Error()}
+		}
+		if p.SessionID == "" || strings.TrimSpace(p.CWD) == "" || !filepath.IsAbs(p.CWD) {
+			return nil, &Error{Code: InvalidParams, Message: "sessionId and absolute cwd are required"}
+		}
+		if p.CursorID != nil && strings.TrimSpace(*p.CursorID) != "" {
+			return nil, &Error{Code: InvalidParams, Message: "cursorId is not supported"}
+		}
+		if len(p.MCPServers) > 0 {
+			for _, server := range p.MCPServers {
+				if typ, ok := server["type"].(string); !ok || typ != "stdio" {
+					return nil, &Error{Code: InvalidParams, Message: "mcp transport is not supported"}
+				}
+			}
+			if e := validateUniqueMCPNames(p.MCPServers); e != nil {
+				return nil, &Error{Code: InvalidParams, Message: e.Error()}
+			}
+		}
+		source, e := h.Manager.Get(p.SessionID)
+		if e != nil {
+			return nil, sessionError(e, p.SessionID)
+		}
+		model, reasoning, e := h.initialConfig(p.CWD, source.Model, source.Reasoning, p.ConfigOptions)
+		if e != nil {
+			return nil, e
+		}
+		forked, e := h.Manager.ForkAt(p.SessionID, "", p.CWD)
+		if e != nil {
+			return nil, sessionError(e, p.SessionID)
+		}
+		if model != forked.Model || reasoning != forked.Reasoning {
+			if e = h.Manager.Configure(forked.ID, model, reasoning); e != nil {
+				_ = h.Manager.Delete(forked.ID)
+				return nil, e
+			}
+			forked, _ = h.Manager.Get(forked.ID)
+		}
+		if len(p.MCPServers) > 0 {
+			if e := h.startMCP(ctx, forked.ID, p.CWD, p.MCPServers); e != nil {
+				_ = h.Manager.Delete(forked.ID)
+				return nil, &Error{Code: InvalidParams, Message: e.Error()}
+			}
+		}
+		return map[string]any{"sessionId": forked.ID, "configOptions": h.configOptionsFor(ctx, forked)}, nil
+	case "session/load", "session/resume":
+		if c := ConnFromContext(ctx); c == nil || c.ProtocolVersion() < 2 {
+			return nil, &Error{Code: MethodNotFound, Message: "session resume is not advertised"}
+		}
+		var p standardParams
+		_ = json.Unmarshal(r.Params, &p)
+		if p.SessionID == "" {
+			return nil, &Error{Code: InvalidParams, Message: "sessionId required"}
+		}
+		snap, e := h.Manager.Get(p.SessionID)
+		if e != nil {
+			return nil, sessionError(e, p.SessionID)
+		}
+		if len(p.MCPServers) > 0 {
+			for _, server := range p.MCPServers {
+				if typ, ok := server["type"].(string); !ok || typ != "stdio" {
+					return nil, &Error{Code: InvalidParams, Message: "mcp transport is not supported"}
+				}
+			}
+			if e := validateUniqueMCPNames(p.MCPServers); e != nil {
+				return nil, &Error{Code: InvalidParams, Message: e.Error()}
+			}
+			if e := h.startMCP(ctx, p.SessionID, snap.CWD, p.MCPServers); e != nil {
+				return nil, &Error{Code: InvalidParams, Message: e.Error()}
+			}
+		}
+		if c := ConnFromContext(ctx); c != nil {
+			c.ClearClosed(p.SessionID)
+		}
+		if c := ConnFromContext(ctx); c != nil && c.ProtocolVersion() >= 2 {
+			var raw map[string]json.RawMessage
+			_ = json.Unmarshal(r.Params, &raw)
+			v, exists := raw["replayFrom"]
+			replay := exists && len(v) > 0 && string(v) != "null"
+			if replay {
+				var spec struct {
+					Type string `json:"type"`
+				}
+				if json.Unmarshal(v, &spec) != nil || spec.Type != "start" {
+					return nil, &Error{Code: InvalidParams, Message: "replayFrom must be {type:start}"}
+				}
+				after := uint64(0)
+				_, ch, closeFn, se := h.Manager.Subscribe(p.SessionID, after)
+				if se != nil {
+					return nil, se
+				}
+				first := h.replayInitial(ctx, p.SessionID, snap.Seq, ch)
+				go func() { defer closeFn(); h.forwardFrom(ctx, p.SessionID, snap.TurnID, ch, first) }()
+			} else {
+				if c := ConnFromContext(ctx); c != nil {
+					_ = c.Notify("session/update", map[string]any{"sessionId": p.SessionID, "update": map[string]any{"sessionUpdate": "state_update", "state": "idle"}})
+				}
+				h.sessionInfo(ctx, p.SessionID, snap)
+			}
+		}
+		result := map[string]any{
+			"sessionId":       snap.ID,
+			"cwd":             snap.CWD,
+			"model":           snap.Model,
+			"reasoningEffort": snap.Reasoning,
+			"configOptions":   h.configOptionsFor(ctx, snap),
+		}
+		if c := ConnFromContext(ctx); c != nil && c.ProtocolVersion() >= 2 {
+			result["availableCommands"] = advertisedCommands()
+		}
+		return result, nil
+	case "session/prompt":
+		return h.prompt(ctx, r)
+	case "session/cancel":
+		var p standardParams
+		_ = json.Unmarshal(r.Params, &p)
+		if p.SessionID == "" {
+			return nil, &Error{Code: InvalidParams, Message: "sessionId required"}
+		}
+		if e := h.Manager.Cancel(p.SessionID); e != nil {
+			return nil, sessionError(e, p.SessionID)
+		}
+		return map[string]any{}, nil
+	case "session/resolve_permission", "session/permission_response":
+		var p struct {
+			SessionID, PermissionID string
+			Allow                   bool
+		}
+		if e := json.Unmarshal(r.Params, &p); e != nil {
+			return nil, &Error{Code: InvalidParams, Message: e.Error()}
+		}
+		if e := h.Manager.ResolvePermission(p.SessionID, p.PermissionID, p.Allow); e != nil {
+			return nil, sessionError(e, p.SessionID)
+		}
+		return map[string]any{}, nil
+	default:
+		return nil, &Error{Code: MethodNotFound, Message: fmt.Sprintf("ACP method %q not implemented", r.Method)}
+	}
+}
+
+func sessionError(err error, id string) error {
+	if errors.Is(err, os.ErrNotExist) {
+		return &Error{Code: -32002, Message: "session not found", Data: map[string]string{"sessionId": id}}
+	}
+	return err
+}
+
+func (h *StandardHandler) prompt(ctx context.Context, r Request) (any, error) {
+	var raw struct {
+		SessionID      string          `json:"sessionId"`
+		Prompt         json.RawMessage `json:"prompt"`
+		Mode           string          `json:"mode"`
+		RequestID      string          `json:"requestId"`
+		IdempotencyKey *string         `json:"idempotencyKey"`
+	}
+	if err := json.Unmarshal(r.Params, &raw); err != nil {
+		return nil, &Error{Code: InvalidParams, Message: err.Error()}
+	}
+	text := promptText(raw.Prompt)
+	if text == "" {
+		return nil, &Error{Code: InvalidParams, Message: "prompt must contain text"}
+	}
+	closed := h.closed.isClosed(raw.SessionID)
+	if c := ConnFromContext(ctx); c != nil {
+		closed = c.IsClosed(raw.SessionID)
+	}
+	if closed {
+		return nil, sessionError(os.ErrNotExist, raw.SessionID)
+	}
+	snap, ch, closeFn, err := h.Manager.Subscribe(raw.SessionID, 0)
+	_ = snap
+	if err != nil {
+		return nil, sessionError(err, raw.SessionID)
+	}
+	requestID := ""
+	if raw.IdempotencyKey != nil {
+		if n := utf8.RuneCountInString(*raw.IdempotencyKey); n == 0 || n > 255 {
+			return nil, &Error{Code: InvalidParams, Message: "idempotencyKey must contain 1-255 characters"}
+		}
+		requestID = *raw.IdempotencyKey
+	}
+	if requestID == "" {
+		requestID = raw.RequestID
+	}
+	if requestID != "" {
+		h.mu.Lock()
+		if h.idem == nil {
+			h.idem = map[string]string{}
+		}
+		if old, ok := h.idem[requestID]; ok && old != text {
+			h.mu.Unlock()
+			return nil, &Error{Code: InvalidParams, Message: "idempotency key reused with different prompt"}
+		}
+		h.idem[requestID] = text
+		h.mu.Unlock()
+	}
+	turn, err := h.Manager.Submit(raw.SessionID, requestID, text, raw.Mode)
+	if err != nil {
+		return nil, sessionError(err, raw.SessionID)
+	}
+	if c := ConnFromContext(ctx); c != nil && c.ProtocolVersion() >= 2 {
+		go func() {
+			time.Sleep(5 * time.Millisecond)
+			_ = c.Notify("session/update", map[string]any{"sessionId": raw.SessionID, "update": map[string]any{"sessionUpdate": "user_message_chunk", "content": map[string]any{"type": "text", "text": text}, "messageId": turn, "role": "user"}})
+			defer closeFn()
+			h.forward(ctx, raw.SessionID, turn, ch)
+		}()
+		return map[string]any{"messageId": turn}, nil
+	}
+	defer closeFn()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case ev, ok := <-ch:
+			if !ok {
+				return nil, errors.New("session event stream closed")
+			}
+			if ev.Type == "state_update" && (ev.Text == "running" || ev.Text == "requires_action") {
+				continue
+			}
+			if ev.Type == "permission" {
+				h.requestPermission(ctx, raw.SessionID, ev)
+			} else if ev.TurnID == turn {
+				h.notify(ctx, raw.SessionID, ev)
+			}
+			if (ev.TurnID == "" || ev.TurnID == turn) && ev.Type == "turn_end" {
+				reason := "end_turn"
+				if ev.Text == "cancelled" {
+					reason = "cancelled"
+				}
+				if c := ConnFromContext(ctx); c != nil && c.ProtocolVersion() >= 2 {
+					return map[string]any{"stopReason": reason, "turnId": turn}, nil
+				}
+				return map[string]any{"stopReason": reason}, nil
+			}
+		}
+	}
+}
+
+func (h *StandardHandler) forward(ctx context.Context, id, turn string, ch <-chan session.Event) {
+	h.forwardFrom(ctx, id, turn, ch, nil)
+}
+func (h *StandardHandler) replayInitial(ctx context.Context, id string, after uint64, ch <-chan session.Event) *session.Event {
+	var first *session.Event
+	for {
+		select {
+		case ev, ok := <-ch:
+			if !ok {
+				return nil
+			}
+			if ev.Seq > after {
+				e := ev
+				first = &e
+				goto done
+			}
+			if ev.Type == "permission" {
+				h.requestPermission(ctx, id, ev)
+			} else {
+				h.notifyWith(ctx, id, ev, false, true)
+			}
+		case <-ctx.Done():
+			return nil
+		default:
+			goto done
+		}
+	}
+done:
+	if snap, e := h.Manager.Get(id); e == nil {
+		h.sessionInfo(ctx, id, snap)
+	}
+	h.replayComplete(ctx, id, "")
+	if c := ConnFromContext(ctx); c != nil && c.ProtocolVersion() >= 2 {
+		state := "idle"
+		if snap, e := h.Manager.Get(id); e == nil && snap.Active {
+			state = "running"
+		}
+		_ = c.Notify("session/update", map[string]any{"sessionId": id, "update": map[string]any{
+			"sessionUpdate": "state_update", "state": state,
+		}})
+	}
+	return first
+}
+func (h *StandardHandler) forwardFrom(ctx context.Context, id, turn string, ch <-chan session.Event, first *session.Event) {
+	activeSent := false
+	if first != nil {
+		h.sendRunning(ctx, id, &activeSent)
+		h.forwardEvent(ctx, id, turn, *first)
+	}
+	for {
+		select {
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			// A new prompt subscribes to the append-only history before its
+			// turn starts, so the channel can contain completed turns from the
+			// past.  Ignore those events before applying turn lifecycle rules;
+			// otherwise the first historical turn_end would terminate forwarding
+			// and the new turn would never reach the client.
+			if turn != "" && ev.TurnID != "" && ev.TurnID != turn {
+				continue
+			}
+			if ev.Type != "turn_end" {
+				h.sendRunning(ctx, id, &activeSent)
+			}
+			h.forwardEvent(ctx, id, turn, ev)
+			if ev.Type == "turn_end" {
+				return
+			}
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+func (h *StandardHandler) sendRunning(ctx context.Context, id string, sent *bool) {
+	if *sent {
+		return
+	}
+	if c := ConnFromContext(ctx); c != nil && c.ProtocolVersion() >= 2 {
+		_ = c.Notify("session/update", map[string]any{"sessionId": id, "update": map[string]any{"sessionUpdate": "state_update", "state": "running"}})
+	}
+	*sent = true
+}
+func (h *StandardHandler) forwardEvent(ctx context.Context, id, turn string, ev session.Event) {
+	if c := ConnFromContext(ctx); c != nil && c.IsClosed(id) {
+		return
+	}
+	if ev.TurnID != "" && turn != "" && ev.TurnID != turn {
+		return
+	}
+	if ev.Type == "permission" {
+		h.requestPermission(ctx, id, ev)
+	} else {
+		h.notify(ctx, id, ev)
+	}
+}
+func (h *StandardHandler) replayComplete(ctx context.Context, id, turn string) {
+	if c := ConnFromContext(ctx); c != nil {
+		_ = c.Notify("session/update", map[string]any{"sessionId": id, "update": map[string]any{"sessionUpdate": "replay_complete", "turnId": turn}})
+	}
+}
+func (h *StandardHandler) sessionInfo(ctx context.Context, id string, s session.Snapshot) {
+	if c := ConnFromContext(ctx); c != nil {
+		_ = c.Notify("session/update", map[string]any{"sessionId": id, "update": map[string]any{"sessionUpdate": "session_info_update", "sessionId": s.ID, "cwd": s.CWD, "model": s.Model, "reasoningEffort": s.Reasoning, "turnId": s.TurnID, "text": s.Text}})
+	}
+}
+
+func (h *StandardHandler) requestPermission(ctx context.Context, sessionID string, ev session.Event) {
+	c := ConnFromContext(ctx)
+	if c == nil {
+		_ = h.Manager.ResolvePermission(sessionID, ev.Text, false)
+		return
+	}
+	var p struct{ ID, Tool, Description string }
+	_ = json.Unmarshal(ev.Data, &p)
+	if p.ID == "" {
+		p.ID = ev.Text
+	}
+	if p.Description == "" {
+		p.Description = ev.Text
+	}
+	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	result, err := c.Call(rctx, "session/request_permission", map[string]any{"sessionId": sessionID, "toolCall": map[string]any{"toolCallId": p.ID, "title": p.Description, "kind": "other", "rawInput": map[string]any{"tool": p.Tool}}, "options": []map[string]any{{"optionId": "allow", "name": "Allow", "kind": "allow_once"}, {"optionId": "deny", "name": "Deny", "kind": "reject_once"}}})
+	allow := false
+	if err == nil {
+		var out struct {
+			Outcome struct {
+				OptionID string `json:"optionId"`
+			} `json:"outcome"`
+		}
+		if b, e := json.Marshal(result); e == nil && json.Unmarshal(b, &out) == nil {
+			allow = out.Outcome.OptionID == "allow" || out.Outcome.OptionID == "allow_once"
+		}
+	}
+	_ = h.Manager.ResolvePermission(sessionID, p.ID, allow)
+}
+func (h *StandardHandler) notify(ctx context.Context, id string, ev session.Event) {
+	h.notifyWith(ctx, id, ev, false, false)
+}
+func (h *StandardHandler) notifyWith(ctx context.Context, id string, ev session.Event, allowClosed, replay bool) {
+	c := ConnFromContext(ctx)
+	if c == nil {
+		return
+	}
+	if c.IsClosed(id) && !allowClosed {
+		return
+	}
+	send := c.Notify
+	if allowClosed {
+		send = c.notifyClosed
+	}
+	method := "session/update"
+	if ev.Type == "permission" {
+		method = "session/request_permission"
+	}
+	updateType := ev.Type
+	if c.ProtocolVersion() >= 2 {
+		if ev.Type == "message" || ev.Type == "summary" {
+			return
+		}
+		switch ev.Type {
+		case "delta", "text":
+			updateType = "agent_message_chunk"
+		case "message":
+			if ev.Role == "user" {
+				updateType = "user_message_chunk"
+			} else {
+				updateType = "agent_message_chunk"
+			}
+		case "turn_end":
+			// v2 represents completion with the idle state snapshot; the
+			// legacy agent_turn_complete discriminator is not in the v2
+			// SessionUpdate enum.
+			if replay {
+				return
+			}
+			updateType = "state_update"
+		case "usage":
+			updateType = "usage_update"
+		}
+	}
+	if c.ProtocolVersion() < 2 {
+		if ev.Type == "delta" || ev.Type == "text" {
+			updateType = "agent_message_chunk"
+		} else if ev.Type == "turn_end" {
+			updateType = "agent_turn_complete"
+		} else {
+			return
+		}
+	}
+	update := map[string]any{"sessionUpdate": updateType}
+	if updateType == "agent_turn_complete" && c.ProtocolVersion() < 2 {
+		return
+	}
+	if updateType == "agent_message_chunk" {
+		update["content"] = map[string]any{"type": "text", "text": ev.Text}
+		update["messageId"] = ev.TurnID
+		update["role"] = "assistant"
+	} else if updateType == "agent_turn_complete" {
+		stop := "end_turn"
+		switch ev.Text {
+		case "cancelled":
+			stop = "cancelled"
+		case "error":
+			stop = "error"
+		}
+		update["stopReason"] = stop
+	} else if updateType == "usage_update" {
+		var usage struct {
+			ContextUsed int64 `json:"context_used"`
+			ContextMax  int64 `json:"context_max"`
+		}
+		_ = json.Unmarshal(ev.Data, &usage)
+		update["used"] = usage.ContextUsed
+		update["size"] = usage.ContextMax
+	} else if updateType == "state_update" {
+		state := "idle"
+		if ev.Type != "turn_end" || ev.Text == "running" {
+			state = ev.Text
+		}
+		update["state"] = state
+		if ev.Type == "turn_end" {
+			stop := "end_turn"
+			if ev.Text == "cancelled" {
+				stop = "cancelled"
+			} else if ev.Text == "error" {
+				stop = "error"
+			}
+			update["stopReason"] = stop
+		}
+	} else {
+		update["text"] = ev.Text
+	}
+	_ = send(method, map[string]any{"sessionId": id, "update": update})
+}
+
+func promptText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &blocks) == nil {
+		var b strings.Builder
+		for _, x := range blocks {
+			if x.Type != "text" && x.Type != "resource_link" && x.Type != "" {
+				return ""
+			}
+			b.WriteString(x.Text)
+		}
+		return b.String()
+	}
+	return ""
+}
+
+var _ Handler = (*StandardHandler)(nil)

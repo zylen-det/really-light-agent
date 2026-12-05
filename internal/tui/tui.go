@@ -1,0 +1,1800 @@
+// Package tui provides the lightweight fullscreen Bubble Tea frontend.
+package tui
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/mattn/go-runewidth"
+	"really-light-agent/internal/session"
+)
+
+// Client is the deliberately small adapter needed by the frontend. Transport
+// implementations can map these calls to ACP without making the TUI ACP-aware.
+type Client interface {
+	Subscribe(context.Context, string, uint64) (<-chan session.Event, error)
+	Prompt(context.Context, string, string) error
+	Cancel(context.Context, string) error
+	Permission(context.Context, string, string, bool) error
+}
+type Controls interface {
+	Command(context.Context, string, string, string) error
+}
+type HistoryControls interface {
+	History(context.Context, string, int, int) ([]session.Entry, error)
+}
+type HistoryBeforeControls interface {
+	HistoryBefore(context.Context, string, uint64, int) ([]session.Entry, error)
+	HistoryAfter(context.Context, string, uint64, int) ([]session.Entry, error)
+}
+type RecentSubscriptionControls interface {
+	SubscribeRecent(context.Context, string) (<-chan session.Event, error)
+}
+type SessionControls interface {
+	Session(context.Context, string, string, string) (session.Snapshot, error)
+}
+type SessionInfoControls interface {
+	Get(context.Context, string) (session.Snapshot, error)
+}
+type SessionListControls interface {
+	ListSessions(context.Context) ([]SessionItem, error)
+}
+type SessionItem struct {
+	ID, CWD, Model, Title string
+	UpdatedAt             time.Time
+}
+
+type SlashControls interface {
+	Slash(context.Context, string, string, string) (string, error)
+}
+type ConnectionControls interface {
+	Connect(context.Context, string, string) (Client, error)
+	Disconnect(context.Context) error
+}
+type ReconnectControls interface {
+	Reconnect(context.Context) (Client, error)
+}
+
+// ProviderConfig is the non-secret provider metadata submitted by the TUI.
+// APIKey is sent only to the authenticated provider-management endpoint; it is
+// never rendered into session events or ordinary TUI output.
+type ProviderConfig struct {
+	ID       string
+	Protocol string
+	BaseURL  string
+	APIKey   string
+}
+
+type ProviderTemplate struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Protocol string `json:"protocol"`
+	BaseURL  string `json:"base_url"`
+}
+
+// ProviderControls is optional so lightweight clients can keep using the TUI
+// without implementing provider provisioning. The built-in RPC client exposes
+// the existing _rla/provider/add extension through this interface.
+type ProviderControls interface {
+	ProviderConnect(context.Context, ProviderConfig) ([]string, error)
+}
+
+type ProviderTemplateControls interface {
+	ProviderTemplates(context.Context) ([]ProviderTemplate, error)
+}
+
+type Options struct {
+	Client     Client
+	SessionID  string
+	Model      string
+	ContextMax int64
+	FPS        int
+}
+type Model struct {
+	client                Client
+	sessionID             string
+	sessionTitle          string
+	sessionCWD            string
+	events                []session.Event
+	input                 string
+	inputCursor           int
+	permissionBusy        bool
+	scrolled              bool
+	promptHistory         []string
+	historyIndex          int
+	cursor, width, height int
+	after                 uint64
+	active                bool
+	scheduled             bool
+	toolTimer             bool
+	mu                    sync.Mutex
+	metrics               usage
+	turnUsage             map[string]usage
+	err                   error
+	errorSequence         uint64
+	networkErrorRecorded  bool
+	contextMax            int64
+	pending, pendingName  string
+	viewOffset            int
+	blocks                []messageBlock
+	blockIndex            map[string]int
+	seenEventSeq          map[uint64]struct{}
+	transcriptCache       []string
+	transcriptWidth       int
+	transcriptRevision    uint64
+	toolClickRows         map[int]string
+	toolRowOffsets        map[int]string
+	currentEventSeq       uint64
+	past                  *Model
+	pastOldest            uint64
+	pastNewest            uint64
+	pastSeq               uint64
+	pastLoading           bool
+	pastExhausted         bool
+	pastError             string
+	sub                   <-chan session.Event
+	epoch                 uint64
+	frame                 time.Duration
+	connectSeq            uint64
+	palette               paletteState
+	connectDialog         connectDialog
+	providerDialog        providerDialog
+	modelDialog           modelDialog
+	reasoningDialog       reasoningDialog
+	permissionDialog      reasoningDialog
+	resumeDialog          resumeDialog
+	model                 string
+	reasoning             string
+	permissionMode        string
+}
+type usage struct {
+	tps       float64
+	ttft      int64
+	used, max int64
+	usedKnown bool
+	maxKnown  bool
+}
+type eventsMsg struct {
+	events  []session.Event
+	err     error
+	epoch   uint64
+	replace bool
+}
+type frameMsg struct{}
+type toolTickMsg struct{ epoch uint64 }
+type historyPageMsg struct {
+	entries   []session.Entry
+	before    uint64
+	epoch     uint64
+	seq       uint64
+	direction int
+	err       error
+}
+type promptResultMsg struct {
+	err    error
+	prompt string
+	epoch  uint64
+}
+type permissionResultMsg struct {
+	err   error
+	id    string
+	epoch uint64
+}
+type retryListenMsg struct{ epoch uint64 }
+type listenErrorMsg struct {
+	err   error
+	epoch uint64
+}
+type reconnectMsg struct {
+	client Client
+	err    error
+	epoch  uint64
+}
+type sessionMsg struct {
+	snapshot session.Snapshot
+	err      error
+	epoch    uint64
+}
+type sessionInfoMsg struct {
+	snapshot session.Snapshot
+	err      error
+	epoch    uint64
+}
+type reasoningMsg struct {
+	value string
+	err   error
+	epoch uint64
+	seq   uint64
+}
+type permissionModeMsg struct {
+	value      string
+	err        error
+	epoch, seq uint64
+}
+type connectionMsg struct {
+	client     Client
+	err        error
+	connectSeq uint64
+	popup      bool
+}
+
+func New(o Options) *Model {
+	fps := o.FPS
+	if fps <= 0 {
+		fps = 20
+	}
+	if fps > 120 {
+		fps = 120
+	}
+	// Epoch zero is reserved for messages created synchronously by Update (for
+	// example help/context output).  Async commands carry the current epoch so
+	// a result from a connection/session that was replaced cannot be applied.
+	m := &Model{client: o.Client, sessionID: o.SessionID, model: strings.TrimSpace(o.Model), contextMax: o.ContextMax, width: 80, height: 24, epoch: 1, frame: time.Second / time.Duration(fps), historyIndex: -1, inputCursor: -1, connectDialog: newConnectDialog(), providerDialog: newProviderDialog(), modelDialog: newModelDialog(), resumeDialog: newResumeDialog()}
+	if o.ContextMax > 0 {
+		m.metrics.max, m.metrics.maxKnown = o.ContextMax, true
+	}
+	m.resetTranscript()
+	return m
+}
+func (m *Model) Init() tea.Cmd {
+	m.mu.Lock()
+	hasClient := m.client != nil
+	m.mu.Unlock()
+	if !hasClient {
+		return nil
+	}
+	return tea.Batch(m.listen(), m.loadSessionInfo())
+}
+func (m *Model) loadSessionInfo() tea.Cmd {
+	client, id, epoch := m.current()
+	c, ok := client.(SessionInfoControls)
+	if !ok || id == "" {
+		return nil
+	}
+	return func() tea.Msg {
+		snapshot, err := c.Get(context.Background(), id)
+		return sessionInfoMsg{snapshot: snapshot, err: err, epoch: epoch}
+	}
+}
+func (m *Model) listen() tea.Cmd {
+	return func() tea.Msg {
+		m.mu.Lock()
+		epoch, after := m.epoch, m.after
+		ch, client := m.sub, m.client
+		sessionID := m.sessionID
+		m.mu.Unlock()
+		if client == nil {
+			return eventsMsg{err: fmt.Errorf("no connected backend"), epoch: epoch}
+		}
+		if ch == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			var e error
+			if recent, ok := client.(RecentSubscriptionControls); ok && after == 0 {
+				ch, e = recent.SubscribeRecent(ctx, sessionID)
+			} else {
+				ch, e = client.Subscribe(ctx, sessionID, after)
+			}
+			if e != nil {
+				return listenErrorMsg{err: e, epoch: epoch}
+			}
+			m.mu.Lock()
+			// A connect/session command may have replaced the state while the
+			// subscribe RPC was in flight. Do not install this stale channel:
+			// doing so can strand the current listener on an old connection.
+			if epoch != m.epoch {
+				m.mu.Unlock()
+				return eventsMsg{epoch: epoch}
+			}
+			if m.sub == nil {
+				m.sub = ch
+			} else {
+				ch = m.sub
+			}
+			m.mu.Unlock()
+		}
+		if ch == nil {
+			return listenErrorMsg{err: fmt.Errorf("backend returned a nil event stream"), epoch: epoch}
+		}
+		var out []session.Event
+		if ev, ok := <-ch; ok {
+			out = append(out, ev)
+		} else {
+			m.mu.Lock()
+			if epoch == m.epoch && m.sub == ch {
+				m.sub = nil
+			}
+			m.mu.Unlock()
+		}
+		return eventsMsg{events: out, epoch: epoch}
+	}
+}
+func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch v := msg.(type) {
+	case sessionInfoMsg:
+		if v.epoch == m.epoch && v.err == nil && v.snapshot.ID == m.sessionID {
+			m.sessionCWD = v.snapshot.CWD
+			m.model = v.snapshot.Model
+			m.reasoning = v.snapshot.Reasoning
+			m.permissionMode = v.snapshot.PermissionMode
+			if m.sessionTitle == "" {
+				m.sessionTitle = v.snapshot.Title
+			}
+		}
+		return m, nil
+	case permissionModeMsg:
+		if v.epoch != m.epoch || (v.seq != 0 && (!m.permissionDialog.open || v.seq != m.permissionDialog.seq)) {
+			return m, nil
+		}
+		if v.err != nil {
+			if v.seq != 0 {
+				m.permissionDialog.loading = false
+				m.permissionDialog.err = v.err.Error()
+			} else {
+				m.recordError(v.err)
+			}
+		} else {
+			m.permissionMode = v.value
+			if v.seq != 0 {
+				m.permissionDialog.close()
+			}
+		}
+		return m, nil
+	case historyPageMsg:
+		if v.epoch != m.epoch || v.seq != m.pastSeq {
+			return m, nil
+		}
+		m.pastLoading = false
+		if v.err != nil {
+			m.pastError = "history: " + v.err.Error()
+			return m, nil
+		}
+		if v.direction > 0 {
+			live := m.oldestLiveEvent()
+			if live > 0 {
+				for i, entry := range v.entries {
+					if entry.Event().Seq >= live {
+						v.entries = v.entries[:i]
+						break
+					}
+				}
+			}
+		}
+		if len(v.entries) == 0 {
+			if v.direction < 0 {
+				m.pastExhausted = true
+			} else if v.direction > 0 {
+				m.resetPast()
+				m.scrolled = false
+			}
+			return m, nil
+		}
+		page := New(Options{})
+		for _, entry := range v.entries {
+			page.applyEvent(entry.Event())
+		}
+		if len(page.blocks) == 0 {
+			before := v.entries[0].Event().Seq
+			if v.direction < 0 && before > 1 {
+				return m, m.loadHistoryBefore(before, -1)
+			}
+			if v.direction > 0 {
+				after := v.entries[len(v.entries)-1].Event().Seq
+				return m, m.loadHistoryBefore(after, 1)
+			}
+			m.pastExhausted = true
+			return m, nil
+		}
+		m.past = page
+		m.pastOldest = v.entries[0].Event().Seq
+		m.pastNewest = v.entries[len(v.entries)-1].Event().Seq
+		m.pastExhausted = m.pastOldest <= 1
+		m.scrolled = true
+		if v.direction < 0 {
+			m.viewOffset = maxInt(0, len(page.transcriptRows(m.contentWidth()))-(m.height-5))
+		} else {
+			m.viewOffset = 0
+		}
+		return m, nil
+	case reasoningMsg:
+		if v.epoch != m.epoch {
+			return m, nil
+		}
+		if v.seq != 0 && (!m.reasoningDialog.open || v.seq != m.reasoningDialog.seq) {
+			return m, nil
+		}
+		if v.err != nil {
+			if v.seq != 0 {
+				m.reasoningDialog.loading = false
+				m.reasoningDialog.err = v.err.Error()
+			} else {
+				m.recordError(v.err)
+			}
+		} else {
+			m.reasoning = v.value
+			m.err = nil
+			if v.seq != 0 {
+				m.reasoningDialog.close()
+			}
+		}
+		return m, nil
+	case reasoningOptionsMsg:
+		d := &m.reasoningDialog
+		if v.epoch != m.epoch || !d.open || v.seq != d.seq {
+			return m, nil
+		}
+		if v.model != m.model {
+			return m, m.openReasoningDialog()
+		}
+		d.loading = false
+		if v.err != nil {
+			d.err = v.err.Error()
+			return m, nil
+		}
+		if len(v.options) > 0 {
+			d.options = []string{""}
+			seen := map[string]bool{"": true}
+			for _, option := range v.options {
+				if option != "" && !seen[option] {
+					d.options = append(d.options, option)
+					seen[option] = true
+				}
+			}
+			for i, option := range d.options {
+				if option == m.reasoning {
+					d.selected = i
+					break
+				}
+			}
+		}
+		return m, nil
+	case listenErrorMsg:
+		if v.epoch != m.epoch {
+			return m, nil
+		}
+		if !m.networkErrorRecorded {
+			m.recordError(v.err)
+			m.networkErrorRecorded = true
+		}
+		return m, tea.Tick(time.Second*2, func(time.Time) tea.Msg { return retryListenMsg{epoch: v.epoch} })
+	case retryListenMsg:
+		if v.epoch == m.epoch {
+			client, _, epoch := m.current()
+			if c, ok := client.(ReconnectControls); ok {
+				return m, func() tea.Msg {
+					c, err := c.Reconnect(context.Background())
+					return reconnectMsg{client: c, err: err, epoch: epoch}
+				}
+			}
+			return m, m.listen()
+		}
+		return m, nil
+	case reconnectMsg:
+		if v.epoch != m.epoch {
+			if c, ok := v.client.(ConnectionControls); ok {
+				_ = c.Disconnect(context.Background())
+			}
+			return m, nil
+		}
+		if v.err != nil {
+			if !m.networkErrorRecorded {
+				m.recordError(v.err)
+				m.networkErrorRecorded = true
+			}
+			return m, tea.Tick(2*time.Second, func(time.Time) tea.Msg { return retryListenMsg{epoch: v.epoch} })
+		}
+		old := m.client
+		m.client = v.client
+		m.sub = nil
+		m.err = nil
+		m.networkErrorRecorded = false
+		if c, ok := old.(ConnectionControls); ok {
+			_ = c.Disconnect(context.Background())
+		}
+		return m, m.listen()
+	case promptResultMsg:
+		if v.epoch != m.epoch {
+			return m, nil
+		}
+		if v.err != nil {
+			m.recordError(v.err)
+			if m.input == "" {
+				m.input = v.prompt
+				m.inputCursor = len([]rune(m.input))
+			} else {
+				m.input = v.prompt + "\n" + m.input
+				m.inputCursor = len([]rune(m.input))
+			}
+		} else {
+			m.err = nil
+		}
+		return m, nil
+	case permissionResultMsg:
+		if v.epoch != m.epoch {
+			return m, nil
+		}
+		m.permissionBusy = false
+		if v.err != nil {
+			m.recordError(v.err)
+		} else {
+			if m.pending == v.id {
+				m.pending = ""
+				m.pendingName = ""
+			}
+			m.err = nil
+		}
+		return m, nil
+	case tea.MouseWheelMsg:
+		delta := 0
+		if v.Button == tea.MouseWheelUp {
+			delta = -1
+		}
+		if v.Button == tea.MouseWheelDown {
+			delta = 1
+		}
+		if delta == 0 {
+			return m, nil
+		}
+		if m.permissionDialog.open {
+			d := &m.permissionDialog
+			if next := d.selected + delta; !d.loading && next >= 0 && next < len(d.options) {
+				d.selected = next
+			}
+		} else if m.reasoningDialog.open {
+			d := &m.reasoningDialog
+			if next := d.selected + delta; !d.loading && next >= 0 && next < len(d.options) {
+				d.selected = next
+			}
+		} else if m.resumeDialog.open {
+			d := &m.resumeDialog
+			if next := d.selected + delta; next >= 0 && next < len(d.matches()) {
+				d.selected = next
+			}
+		} else if !m.providerDialog.open && !m.modelDialog.open && !m.connectDialog.open && !m.palette.open {
+			return m, m.scroll(delta * 3)
+		}
+		return m, nil
+	case tea.MouseClickMsg:
+		if d := &m.permissionDialog; d.open {
+			if v.Button == tea.MouseLeft && v.X > 0 && v.X < selectorBoxWidth(m.width)-1 && v.Y >= d.row && v.Y < d.row+d.visible {
+				index := d.first + v.Y - d.row
+				if value, err := d.selectOption(index); err == nil {
+					d.selected = index
+					return m, m.applyPermissionMode(value, d.seq)
+				}
+			}
+			return m, nil
+		}
+		if d := &m.reasoningDialog; d.open {
+			if v.Button == tea.MouseLeft && v.X > 0 && v.X < selectorBoxWidth(m.width)-1 {
+				index := d.first + v.Y - d.row
+				if v.Y >= d.row && v.Y < d.row+d.visible {
+					if value, err := d.selectOption(index); err == nil {
+						d.selected = index
+						return m, m.applyReasoning(value)
+					}
+				}
+			}
+			return m, nil
+		}
+		d := &m.resumeDialog
+		if d.open && !d.loading && d.err == "" && v.Button == tea.MouseLeft && v.X > 0 && v.X < selectorBoxWidth(m.width)-1 {
+			row := v.Y - d.row
+			if row >= 0 && row < d.visible && d.first+row < len(d.matches()) {
+				d.selected = d.first + row
+				return m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
+			}
+		}
+		if v.Button == tea.MouseLeft && v.X >= 0 && v.X < m.contentWidth() && !d.open && !m.providerDialog.open && !m.modelDialog.open && !m.connectDialog.open && !m.palette.open {
+			if key, ok := m.toolClickRows[v.Y]; ok {
+				target := m
+				if m.past != nil {
+					target = m.past
+				}
+				if idx, ok := target.blockIndex[key]; ok && idx >= 0 && idx < len(target.blocks) && target.blocks[idx].kind == blockTool {
+					target.blocks[idx].expanded = !target.blocks[idx].expanded
+					target.markTranscriptDirty()
+				}
+			}
+		}
+		return m, nil
+	case tea.WindowSizeMsg:
+		m.width, m.height = v.Width, v.Height
+		return m, nil
+	case eventsMsg:
+		if v.epoch != 0 && v.epoch != m.epoch {
+			return m, m.listen()
+		}
+		if v.err != nil {
+			m.recordError(v.err)
+			return m, nil
+		}
+		if len(v.events) > 0 {
+			m.err = nil
+			m.networkErrorRecorded = false
+		}
+		m.mu.Lock()
+		if v.replace {
+			m.events = append([]session.Event(nil), v.events...)
+			m.viewOffset = 0
+			m.resetTranscript()
+			m.resetPast()
+		} else {
+			m.events = append(m.events, v.events...)
+		}
+		trimmed := len(m.events) > 2000
+		if trimmed {
+			m.events = append([]session.Event(nil), m.events[len(m.events)-2000:]...)
+		}
+		for _, e := range v.events {
+			if e.Seq > m.after {
+				m.after = e.Seq
+			}
+			m.applyEvent(e)
+		}
+		if trimmed {
+			m.seenEventSeq = make(map[uint64]struct{}, len(m.events))
+			for _, event := range m.events {
+				if event.Seq > 0 {
+					m.seenEventSeq[event.Seq] = struct{}{}
+				}
+			}
+		}
+		burst := len(v.events) > 0 && !m.scheduled
+		if burst {
+			m.scheduled = true
+		}
+		var timer tea.Cmd
+		if !m.toolTimer && m.hasRunningToolTimer() {
+			m.toolTimer = true
+			timer = toolTimerCmd(m.epoch)
+		}
+		m.mu.Unlock()
+		if burst {
+			return m, tea.Batch(timer, tea.Tick(m.frame, func(time.Time) tea.Msg { return frameMsg{} }))
+		}
+		return m, tea.Batch(timer, m.listen())
+	case resumeListMsg:
+		if v.epoch != m.epoch || !m.resumeDialog.open || v.seq != m.resumeDialog.seq {
+			return m, nil
+		}
+		m.resumeDialog.loading = false
+		m.resumeDialog.items = v.items
+		sort.SliceStable(m.resumeDialog.items, func(i, j int) bool { return m.resumeDialog.items[i].UpdatedAt.After(m.resumeDialog.items[j].UpdatedAt) })
+		if v.err != nil {
+			m.resumeDialog.err = v.err.Error()
+		}
+		return m, nil
+	case sessionMsg:
+		if v.epoch != 0 && v.epoch != m.epoch {
+			return m, m.listen()
+		}
+		if v.err != nil {
+			m.recordError(v.err)
+			return m, nil
+		}
+		m.mu.Lock()
+		m.sessionID = v.snapshot.ID
+		m.networkErrorRecorded = false
+		m.sessionTitle = v.snapshot.Title
+		m.sessionCWD = v.snapshot.CWD
+		m.model = v.snapshot.Model
+		m.reasoning = v.snapshot.Reasoning
+		m.permissionMode = v.snapshot.PermissionMode
+		m.metrics = usage{max: m.contextMax, maxKnown: m.contextMax > 0}
+		m.epoch++
+		m.sub = nil
+		m.after = 0
+		m.events = nil
+		m.resetTranscript()
+		m.resetPast()
+		m.toolTimer = false
+		m.viewOffset = 0
+		m.scrolled = false
+		m.pending = ""
+		m.pendingName = ""
+		m.permissionBusy = false
+		m.providerDialog.close()
+		m.modelDialog.close()
+		m.reasoningDialog.close()
+		m.permissionDialog.close()
+		m.resumeDialog.close()
+		m.mu.Unlock()
+		return m, tea.Batch(m.listen(), m.loadSessionInfo())
+	case connectionMsg:
+		if v.connectSeq != 0 && v.connectSeq != m.connectSeq {
+			// A slower, superseded connect attempt must not leak its socket.
+			if v.client != nil {
+				if cc, ok := v.client.(ConnectionControls); ok {
+					_ = cc.Disconnect(context.Background())
+				}
+			}
+			return m, nil
+		}
+		if v.err != nil {
+			if v.popup {
+				m.connectDialog.connecting = false
+				m.connectDialog.err = v.err.Error()
+				m.connectDialog.open = true
+			}
+			m.recordError(v.err)
+			return m, nil
+		}
+		if v.client == nil {
+			if v.popup {
+				m.connectDialog.connecting = false
+				m.connectDialog.err = "connection returned no client"
+				m.connectDialog.open = true
+			}
+			m.recordError(fmt.Errorf("connection returned no client"))
+			return m, nil
+		}
+		if v.popup {
+			m.connectDialog.close()
+		}
+		m.mu.Lock()
+		old := m.client
+		m.client = v.client
+		m.networkErrorRecorded = false
+		m.epoch++
+		m.sub = nil
+		m.after = 0
+		m.events = nil
+		m.sessionTitle = ""
+		m.sessionCWD = ""
+		m.model = ""
+		m.reasoning = ""
+		m.permissionMode = ""
+		m.metrics = usage{max: m.contextMax, maxKnown: m.contextMax > 0}
+		m.resetTranscript()
+		m.resetPast()
+		m.viewOffset = 0
+		m.toolTimer = false
+		m.scrolled = false
+		m.pending = ""
+		m.pendingName = ""
+		m.permissionBusy = false
+		m.providerDialog.close()
+		m.modelDialog.close()
+		m.reasoningDialog.close()
+		m.permissionDialog.close()
+		m.err = nil
+		m.mu.Unlock()
+		if oldConn, ok := old.(ConnectionControls); ok {
+			_ = oldConn.Disconnect(context.Background())
+		}
+		return m, tea.Batch(m.listen(), m.loadSessionInfo())
+	case providerTemplatesMsg:
+		if v.epoch != 0 && v.epoch != m.epoch {
+			return m, nil
+		}
+		if !m.providerDialog.open || v.seq != 0 && v.seq != m.providerDialog.seq {
+			return m, nil
+		}
+		if v.err != nil {
+			m.providerDialog.templatesLoading = false
+			m.providerDialog.templateErr = v.err.Error()
+			return m, nil
+		}
+		m.providerDialog.setTemplates(v.templates)
+		return m, nil
+	case providerApplyMsg:
+		if v.epoch != 0 && v.epoch != m.epoch {
+			return m, m.listen()
+		}
+		if !m.providerDialog.open || v.seq != 0 && v.seq != m.providerDialog.seq {
+			return m, nil
+		}
+		if v.err != nil {
+			m.providerDialog.connecting = false
+			m.providerDialog.err = v.err.Error()
+			return m, nil
+		}
+		m.providerDialog.connecting = false
+		m.providerDialog.success = true
+		m.providerDialog.modelCount = len(v.models)
+		return m, tea.Tick(time.Second, func(time.Time) tea.Msg { return providerCloseMsg{seq: v.seq} })
+	case providerCloseMsg:
+		if m.providerDialog.open && m.providerDialog.success && v.seq == m.providerDialog.seq {
+			m.providerDialog.close()
+		}
+		return m, nil
+	case modelOptionsMsg:
+		if v.epoch != 0 && v.epoch != m.epoch {
+			return m, nil
+		}
+		if !m.modelDialog.open || v.seq != 0 && v.seq != m.modelDialog.seq {
+			return m, nil
+		}
+		if v.err != nil {
+			m.modelDialog.loading = false
+			m.modelDialog.err = v.err.Error()
+			return m, nil
+		}
+		m.modelDialog.loading = false
+		m.modelDialog.items = normalizeModelOptions(m.modelDialog.current, v.items)
+		m.modelDialog.selectCurrent()
+		return m, nil
+	case modelApplyMsg:
+		if v.epoch != 0 && v.epoch != m.epoch {
+			return m, m.listen()
+		}
+		if !m.modelDialog.open || v.seq != 0 && v.seq != m.modelDialog.seq {
+			return m, nil
+		}
+		if v.err != nil {
+			m.modelDialog.loading = false
+			m.modelDialog.err = v.err.Error()
+			return m, nil
+		}
+		if m.model != v.model {
+			m.reasoning = ""
+		}
+		m.model = v.model
+		m.modelDialog.close()
+		return m, nil
+	case tea.PasteMsg:
+		content := normalizePaste(v.Content)
+		if m.reasoningDialog.open || m.permissionDialog.open {
+			return m, nil
+		}
+		if m.resumeDialog.open {
+			updated, cmd := m.resumeDialog.query.Update(tea.PasteMsg{Content: content})
+			m.resumeDialog.query = updated
+			m.resumeDialog.selected = 0
+			return m, cmd
+		}
+		if m.providerDialog.open {
+			return m, m.providerDialog.paste(content)
+		}
+		if m.modelDialog.open {
+			return m, m.modelDialog.paste(content)
+		}
+		if m.connectDialog.open {
+			return m, m.connectDialog.paste(content)
+		}
+		if m.palette.open {
+			m.input += content
+			m.paletteClamp()
+			return m, nil
+		}
+		m.insertInput(content)
+		m.historyIndex = -1
+		return m, nil
+	case pasteErrorMsg:
+		message := "paste failed: " + v.err.Error()
+		if m.providerDialog.open {
+			m.providerDialog.connecting = false
+			m.providerDialog.err = message
+			return m, nil
+		}
+		if m.modelDialog.open {
+			m.modelDialog.loading = false
+			m.modelDialog.err = message
+			return m, nil
+		}
+		if m.connectDialog.open {
+			m.connectDialog.connecting = false
+			m.connectDialog.err = message
+			return m, nil
+		}
+		m.recordError(fmt.Errorf("%s", message))
+		return m, nil
+	case frameMsg:
+		m.mu.Lock()
+		m.scheduled = false
+		m.mu.Unlock()
+		return m, m.listen()
+	case toolTickMsg:
+		if v.epoch != m.epoch {
+			return m, nil
+		}
+		m.toolTimer = false
+		m.markTranscriptDirty()
+		if m.hasRunningToolTimer() {
+			m.toolTimer = true
+			return m, toolTimerCmd(m.epoch)
+		}
+		return m, nil
+	case tea.KeyPressMsg:
+		k := v.Key()
+		if d := &m.permissionDialog; d.open {
+			switch k.Code {
+			case tea.KeyEscape:
+				d.close()
+			case tea.KeyUp:
+				if !d.loading && d.selected > 0 {
+					d.selected--
+				}
+			case tea.KeyDown:
+				if !d.loading && d.selected+1 < len(d.options) {
+					d.selected++
+				}
+			case tea.KeyEnter:
+				if value, err := d.selectOption(d.selected); err == nil {
+					return m, m.applyPermissionMode(value, d.seq)
+				}
+			}
+			return m, nil
+		}
+		if d := &m.reasoningDialog; d.open {
+			switch k.Code {
+			case tea.KeyEscape:
+				d.close()
+			case tea.KeyUp:
+				if !d.loading && d.selected > 0 {
+					d.selected--
+				}
+			case tea.KeyDown:
+				if !d.loading && d.selected+1 < len(d.options) {
+					d.selected++
+				}
+			case tea.KeyEnter:
+				if value, err := d.selectOption(d.selected); err == nil {
+					return m, m.applyReasoning(value)
+				}
+			}
+			return m, nil
+		}
+		// Bubble Tea's textinput Paste command emits an unexported message, so
+		// route Ctrl+V through the exported tea.PasteMsg path instead. Bracketed
+		// terminal paste already arrives as tea.PasteMsg and is handled above.
+		if isPasteKey(k) {
+			return m, clipboardPasteCmd()
+		}
+		if m.resumeDialog.open {
+			d := &m.resumeDialog
+			switch k.Code {
+			case tea.KeyEscape:
+				d.close()
+			case tea.KeyUp:
+				if d.selected > 0 {
+					d.selected--
+				}
+			case tea.KeyDown:
+				if d.selected+1 < len(d.matches()) {
+					d.selected++
+				}
+			case tea.KeyEnter:
+				if !d.loading && len(d.matches()) > 0 {
+					id := d.matches()[d.selected].ID
+					client, current, epoch := m.current()
+					if sc, ok := client.(SessionControls); ok {
+						d.close()
+						return m, func() tea.Msg {
+							s, err := sc.Session(context.Background(), current, "resume", id)
+							return sessionMsg{snapshot: s, err: err, epoch: epoch}
+						}
+					}
+				}
+			default:
+				updated, cmd := d.query.Update(v)
+				d.query = updated
+				d.selected = 0
+				return m, cmd
+			}
+			return m, nil
+		}
+		if m.providerDialog.open {
+			cmd, consumed, submit, _, cfg := m.providerDialog.update(v)
+			if submit {
+				return m, m.applyProvider(cfg)
+			}
+			if consumed {
+				return m, cmd
+			}
+		}
+		if m.modelDialog.open {
+			cmd, consumed, selected, value := m.modelDialog.update(v)
+			if selected {
+				return m, m.applyModel(value)
+			}
+			if consumed {
+				return m, cmd
+			}
+		}
+		if m.connectDialog.open {
+			wasConnecting := m.connectDialog.connecting
+			cmd, consumed, submit, cancel := m.connectDialog.update(v)
+			if cancel && wasConnecting {
+				m.mu.Lock()
+				m.connectSeq++
+				m.mu.Unlock()
+			}
+			if submit {
+				rawURL, token := m.connectDialog.values()
+				return m, m.startConnect(rawURL, token, true)
+			}
+			if consumed {
+				return m, cmd
+			}
+		}
+		if k.Mod&tea.ModCtrl != 0 && (k.Code == 'k' || k.Code == 'K') && strings.TrimSpace(m.input) == "" {
+			m.openPalette()
+			return m, nil
+		}
+		if k.Mod&tea.ModCtrl != 0 && (k.Code == 't' || k.Code == 'T') && strings.TrimSpace(m.input) == "" {
+			if m.toggleLastTool() {
+				return m, nil
+			}
+		}
+		if cmd, consumed := m.paletteKey(k); consumed {
+			return m, cmd
+		}
+		if k.Code == tea.KeyEnter && k.Mod&(tea.ModShift|tea.ModAlt) != 0 {
+			m.insertInput("\n")
+			return m, nil
+		}
+		switch k.Code {
+		case tea.KeyEscape:
+			if m.input == "" {
+				return m, func() tea.Msg { return tea.Quit() }
+			}
+			m.input = ""
+			m.inputCursor = -1
+			return m, nil
+		case tea.KeyEnter:
+			draft := m.input
+			p := strings.TrimSpace(m.input)
+			if strings.HasPrefix(p, "/") {
+				return m, m.commandInput()
+			}
+			m.input = ""
+			m.inputCursor = -1
+			m.historyIndex = -1
+			client, sessionID, epoch := m.current()
+			if p != "" && client == nil {
+				m.input = draft
+				m.recordError(fmt.Errorf("no connected backend"))
+				return m, nil
+			}
+			if p != "" && client != nil {
+				m.addPromptHistory(p)
+				return m, func() tea.Msg {
+					e := client.Prompt(context.Background(), sessionID, p)
+					return promptResultMsg{err: e, prompt: draft, epoch: epoch}
+				}
+			}
+		case tea.KeyBackspace:
+			r := []rune(m.input)
+			pos := m.cursorPos()
+			if pos > 0 {
+				m.input = string(r[:pos-1]) + string(r[pos:])
+				m.inputCursor = pos - 1
+			}
+		case tea.KeyDelete:
+			r := []rune(m.input)
+			pos := m.cursorPos()
+			if pos < len(r) {
+				m.input = string(r[:pos]) + string(r[pos+1:])
+				m.inputCursor = pos
+			}
+		case tea.KeyLeft:
+			pos := m.cursorPos()
+			if pos > 0 {
+				pos--
+			}
+			m.inputCursor = pos
+		case tea.KeyRight:
+			pos := m.cursorPos()
+			if pos < len([]rune(m.input)) {
+				pos++
+			}
+			m.inputCursor = pos
+		case tea.KeyHome:
+			m.inputCursor = 0
+		case tea.KeyEnd:
+			m.inputCursor = -1
+		case tea.KeyUp:
+			if m.input == "" && len(m.promptHistory) > 0 {
+				m.historyMove(-1)
+			} else {
+				return m, m.scroll(-1)
+			}
+		case tea.KeyDown:
+			if m.historyIndex >= 0 {
+				m.historyMove(1)
+			} else {
+				return m, m.scroll(1)
+			}
+		case tea.KeyPgUp:
+			return m, m.scroll(-(m.height - 4))
+		case tea.KeyPgDown:
+			return m, m.scroll(m.height - 4)
+		default:
+			if k.Mod&tea.ModCtrl != 0 && (k.Code == 'u' || k.Code == 'U') {
+				m.input = ""
+				m.inputCursor = -1
+				m.historyIndex = -1
+				return m, nil
+			}
+			if k.Mod&tea.ModCtrl != 0 && (k.Code == 'w' || k.Code == 'W') {
+				r := []rune(m.input)
+				pos := m.cursorPos()
+				prefix := trimLastWord(string(r[:pos]))
+				m.input = prefix + string(r[pos:])
+				m.inputCursor = len([]rune(prefix))
+				return m, nil
+			}
+			if k.Text == "/" && strings.TrimSpace(m.input) == "" {
+				m.openPalette()
+				return m, nil
+			}
+			if k.Mod&tea.ModCtrl != 0 && (k.Code == 'y' || k.Code == 'n') && m.pending != "" && !m.permissionBusy {
+				m.mu.Lock()
+				id := m.pending
+				m.permissionBusy = true
+				m.mu.Unlock()
+				client, sessionID, epoch := m.current()
+				if id != "" && client != nil {
+					allow := k.Code == 'y'
+					return m, func() tea.Msg {
+						return permissionResultMsg{err: client.Permission(context.Background(), sessionID, id, allow), id: id, epoch: epoch}
+					}
+				}
+			}
+			client, sessionID, epoch := m.current()
+			if k.Code == 3 && client != nil {
+				return m, func() tea.Msg { return eventsMsg{err: client.Cancel(context.Background(), sessionID), epoch: epoch} }
+			}
+			if k.Code == 3 {
+				m.input = ""
+				return m, nil
+			}
+			if k.Text != "" {
+				m.insertInput(k.Text)
+				m.historyIndex = -1
+			}
+		}
+		return m, nil
+	}
+	return m, nil
+}
+func (m *Model) commandInput() tea.Cmd {
+	p := strings.TrimSpace(m.input)
+	if !strings.HasPrefix(p, "/") {
+		return nil
+	}
+	m.input = ""
+	m.inputCursor = -1
+	client, sessionID, epoch := m.current()
+	parts := strings.Fields(p)
+	if len(parts) > 0 && strings.TrimPrefix(parts[0], "/") == "jumpto" {
+		if n, e := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(p, parts[0]))); e == nil {
+			if hc, ok := client.(HistoryControls); ok {
+				m.pastSeq++
+				seq := m.pastSeq
+				m.pastLoading = true
+				return func() tea.Msg {
+					entries, e := hc.History(context.Background(), sessionID, n, 200)
+					return historyPageMsg{entries: entries, epoch: epoch, seq: seq, err: e}
+				}
+			}
+			m.mu.Lock()
+			m.viewOffset = n
+			if m.viewOffset < 0 {
+				m.viewOffset = 0
+			}
+			if rows := len(m.transcriptWithPermission()); m.viewOffset > rows {
+				m.viewOffset = rows
+			}
+			m.mu.Unlock()
+			return nil
+		}
+	}
+	if len(parts) > 0 {
+		method := strings.TrimPrefix(parts[0], "/")
+		switch method {
+		case "exit":
+			return func() tea.Msg { return tea.Quit() }
+		case "help":
+			return func() tea.Msg {
+				return eventsMsg{events: []session.Event{{Type: "help", Text: "/new /resume /fork /jumpto /tree /model /reasoning /compact /context /mcp /skills /plugins /connect(provider) /backend /disconnect /settings /exit · ctrl+k commands · shift+enter newline · ↑↓ history"}}}
+			}
+		case "context":
+			m.mu.Lock()
+			current := m.metrics
+			m.mu.Unlock()
+			return func() tea.Msg {
+				return eventsMsg{events: []session.Event{{Type: "context", Text: formatContext(current)}}}
+			}
+		case "settings":
+			return func() tea.Msg {
+				return eventsMsg{events: []session.Event{{Type: "settings", Text: "settings are managed by the active session"}}}
+			}
+		}
+	}
+	method := strings.TrimPrefix(parts[0], "/")
+	switch method {
+	case "permission":
+		arg := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(p, parts[0])))
+		if arg == "" {
+			m.openPermissionDialog()
+			return nil
+		}
+		if arg != "ask" && arg != "yolo" {
+			m.recordError(fmt.Errorf("permission mode must be ask or yolo"))
+			return nil
+		}
+		return m.applyPermissionMode(arg, 0)
+	case "reasoning":
+		arg := strings.TrimSpace(strings.TrimPrefix(p, parts[0]))
+		if arg == "" {
+			return m.openReasoningDialog()
+		}
+		if arg == "default" {
+			arg = ""
+		}
+		c, ok := client.(Controls)
+		if !ok {
+			m.recordError(fmt.Errorf("reasoning is unavailable for this backend"))
+			return nil
+		}
+		return func() tea.Msg {
+			return reasoningMsg{value: arg, err: c.Command(context.Background(), sessionID, "reasoning", arg), epoch: epoch}
+		}
+	case "resume":
+		arg := strings.TrimSpace(strings.TrimPrefix(p, parts[0]))
+		if arg == "" {
+			return m.openResumeDialog()
+		}
+	case "model":
+		arg := strings.TrimSpace(strings.TrimPrefix(p, parts[0]))
+		return m.openModelDialog(arg)
+	case "compact", "mcp", "skills", "plugins":
+		if sc, ok := client.(SlashControls); ok {
+			arg := strings.TrimSpace(strings.TrimPrefix(p, parts[0]))
+			return func() tea.Msg {
+				text, e := sc.Slash(context.Background(), sessionID, method, arg)
+				if e != nil {
+					return eventsMsg{err: e, epoch: epoch}
+				}
+				return eventsMsg{events: []session.Event{{Type: "command", Text: text}}, epoch: epoch}
+			}
+		}
+		return func() tea.Msg {
+			return eventsMsg{err: fmt.Errorf("/%s requires a connected backend", method)}
+		}
+	case "disconnect":
+		if cc, ok := client.(ConnectionControls); ok {
+			// Invalidate any backend connection command that is still dialing. If it
+			// completes after disconnect, connectionMsg will close that client
+			// instead of installing it into a TUI that is quitting.
+			m.mu.Lock()
+			m.connectSeq++
+			m.mu.Unlock()
+			return func() tea.Msg {
+				if e := cc.Disconnect(context.Background()); e != nil {
+					return eventsMsg{err: e}
+				}
+				return tea.Quit()
+			}
+		}
+		return func() tea.Msg { return tea.Quit() }
+	case "connect":
+		arg := strings.TrimSpace(strings.TrimPrefix(p, parts[0]))
+		// Keep the old direct form working while /connect itself becomes the
+		// provider/model BYOK form.
+		if isWebSocketURL(arg) {
+			return m.startBackendConnectArgs(arg)
+		}
+		return m.openProviderDialog(arg)
+	case "backend", "connect-backend":
+		return m.backendConnectCommand(p, parts)
+	}
+	c, ok := client.(Controls)
+	if !ok {
+		return nil
+	}
+	parts = strings.Fields(p)
+	if len(parts) == 0 {
+		return nil
+	}
+	method = strings.TrimPrefix(parts[0], "/")
+	arg := strings.TrimSpace(strings.TrimPrefix(p, parts[0]))
+	switch method {
+	case "new", "jumpto", "tree", "resume", "fork", "model", "reasoning":
+	default:
+		return nil
+	}
+	if method == "tree" {
+		if hc, ok := client.(HistoryControls); ok {
+			m.pastSeq++
+			seq := m.pastSeq
+			m.pastLoading = true
+			return func() tea.Msg {
+				entries, e := hc.History(context.Background(), sessionID, 0, 200)
+				return historyPageMsg{entries: entries, epoch: epoch, seq: seq, err: e}
+			}
+		}
+	}
+	if method == "new" || method == "resume" || method == "fork" {
+		if sc, ok := client.(SessionControls); ok {
+			return func() tea.Msg {
+				s, e := sc.Session(context.Background(), sessionID, method, arg)
+				return sessionMsg{snapshot: s, err: e, epoch: epoch}
+			}
+		}
+	}
+	if method == "jumpto" {
+		if n, e := strconv.Atoi(strings.TrimSpace(arg)); e == nil {
+			m.mu.Lock()
+			m.viewOffset = n
+			if m.viewOffset < 0 {
+				m.viewOffset = 0
+			}
+			if rows := len(m.transcriptWithPermission()); m.viewOffset > rows {
+				m.viewOffset = rows
+			}
+			m.mu.Unlock()
+			return nil
+		}
+	}
+	return func() tea.Msg {
+		return eventsMsg{err: c.Command(context.Background(), sessionID, method, arg), epoch: epoch}
+	}
+}
+func (m *Model) current() (Client, string, uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.client, m.sessionID, m.epoch
+}
+func (m *Model) scroll(delta int) tea.Cmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rows := m.transcriptWithPermission()
+	page := m.height - len(composerLines(m.input, m.width)) - 2
+	topPadding, gapPadding, bottomPadding := composerPadding(m.height, m.model != "")
+	page -= topPadding + gapPadding + bottomPadding
+	if m.model != "" {
+		page--
+	}
+	if page < 1 {
+		page = 1
+	}
+	if delta < 0 && m.scrolled && m.viewOffset == 0 && !m.pastLoading && !m.pastExhausted {
+		before := m.oldestVisibleEvent()
+		if before > 1 {
+			return m.loadHistoryBefore(before, -1)
+		}
+	}
+	if delta > 0 && m.past != nil && m.scrolled && m.viewOffset >= maxInt(0, len(rows)-page) && !m.pastLoading {
+		if live := m.oldestLiveEvent(); live > 0 && m.pastNewest >= live-1 {
+			m.resetPast()
+			m.scrolled = false
+			return nil
+		}
+		return m.loadHistoryBefore(m.pastNewest, 1)
+	}
+	if delta < 0 && !m.scrolled {
+		m.viewOffset = len(rows) - page
+		if m.viewOffset < 0 {
+			m.viewOffset = 0
+		}
+	}
+	if delta < 0 {
+		m.scrolled = true
+	}
+	m.viewOffset += delta
+	if m.viewOffset < 0 {
+		m.viewOffset = 0
+	}
+	max := len(rows) - page
+	if max < 0 {
+		max = 0
+	}
+	if m.viewOffset > max {
+		m.viewOffset = max
+	}
+	if delta > 0 && m.viewOffset >= max {
+		if m.past == nil {
+			m.scrolled = false
+		}
+	}
+	return nil
+}
+
+func (m *Model) contentWidth() int {
+	width := m.width - 8
+	if width < 16 {
+		width = 16
+	}
+	return width
+}
+
+func (m *Model) transcriptWithPermission() []string {
+	source := m
+	if m.past != nil {
+		source = m.past
+	}
+	rows := append([]string(nil), source.transcriptRows(m.contentWidth())...)
+	if m.pending == "" {
+		return rows
+	}
+	width := maxInt(10, m.width)
+	description := "Permission required  " + strings.ReplaceAll(sanitize(m.pendingName), "\t", "    ")
+	for _, line := range strings.Split(description, "\n") {
+		for _, part := range wrapCodeLine(line, width) {
+			rows = append(rows, permissionStyle.Render(part))
+		}
+	}
+	for _, part := range wrapCodeLine("ctrl+y approve · ctrl+n deny", width) {
+		rows = append(rows, permissionStyle.Render(part))
+	}
+	return rows
+}
+
+func (m *Model) View() tea.View {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.width < 10 {
+		m.width = 10
+	}
+	if m.height < 3 {
+		m.height = 3
+	}
+	showHeader := m.height >= 6
+	header := headerLine(m.sessionTitle, m.sessionCWD, m.width)
+	inputLines := composerLines(m.input, m.width)
+	maxInput := m.height - 6
+	topPadding, gapPadding, bottomPadding := composerPadding(m.height, m.model != "")
+	maxInput -= topPadding + gapPadding + bottomPadding
+	if maxInput < 1 {
+		maxInput = 1
+	}
+	if len(inputLines) > maxInput {
+		inputLines = inputLines[len(inputLines)-maxInput:]
+	}
+	status := fmt.Sprintf("%s · ctrl+k commands", formatContext(m.metrics))
+	if m.permissionMode == "yolo" {
+		status = fmt.Sprintf("YOLO · %s · ctrl+k commands", formatContext(m.metrics))
+	}
+	if runewidth.StringWidth(status) > m.width {
+		status = fmt.Sprintf("%s ^K", formatContext(m.metrics))
+		if m.permissionMode == "yolo" {
+			status = "YOLO " + status
+		}
+	}
+	if m.pastLoading {
+		status = "loading history… · " + status
+	} else if m.pastError != "" {
+		status = m.pastError
+	}
+	statusLine := mutedStyle.Render(clipText(status, m.width))
+	footer := make([]string, 0, len(inputLines)+2)
+	for i := 0; i < topPadding; i++ {
+		footer = append(footer, fillStyledLine(inputBlockStyle, "", m.width))
+	}
+	for _, line := range inputLines {
+		footer = append(footer, fillStyledLine(inputBlockStyle, line, m.width))
+	}
+	if m.model != "" {
+		for i := 0; i < gapPadding; i++ {
+			footer = append(footer, fillStyledLine(inputBlockStyle, "", m.width))
+		}
+		footer = append(footer, composerModelLine(m.model, m.reasoning, m.width))
+	}
+	for i := 0; i < bottomPadding; i++ {
+		footer = append(footer, fillStyledLine(inputBlockStyle, "", m.width))
+	}
+	footer = append(footer, statusLine)
+	if m.providerDialog.open || (m.resumeDialog.open || m.modelDialog.open || m.reasoningDialog.open || m.permissionDialog.open || m.connectDialog.open) && m.height < 16 {
+		footer = nil
+		showHeader = false
+	}
+
+	lines := make([]string, 0, m.height)
+	if showHeader {
+		lines = append(lines, header)
+	}
+	transcript := m.transcriptWithPermission()
+	palette := m.paletteLines()
+	resumeHeight := m.height - len(footer)
+	if showHeader {
+		resumeHeight--
+	}
+	// The selector reserves two rows for its border; pass its actual available
+	// height so its list fits without clipping the bottom edge.
+	resumeHeight += 8
+	popup := m.resumeDialog.lines(m.width, resumeHeight)
+	if len(popup) == 0 {
+		popup = m.providerDialog.lines(m.width, m.height)
+	}
+	if len(popup) == 0 {
+		popup = m.permissionDialog.lines(m.width)
+	}
+	if len(popup) == 0 {
+		popup = m.reasoningDialog.lines(m.width)
+	}
+	if len(popup) == 0 {
+		popup = m.modelDialog.lines(m.width)
+	}
+	if len(popup) == 0 {
+		popup = m.connectDialog.lines(m.width)
+	}
+	if len(popup) > 0 {
+		palette = nil
+	}
+	for i, line := range palette {
+		palette[i] = clipText(sanitize(line), m.width)
+	}
+	bodyTarget := m.height - len(footer)
+	if bodyTarget < 1 {
+		bodyTarget = 1
+	}
+	headerRows := 0
+	if showHeader {
+		headerRows = 1
+	}
+	overlay := palette
+	overlayStart := 0
+	if len(popup) > 0 {
+		overlay = popup
+	}
+	overlayCapacity := bodyTarget - headerRows
+	if len(overlay) > overlayCapacity {
+		if overlayCapacity < 1 {
+			overlay = nil
+		} else {
+			start := 0
+			if m.providerDialog.open && m.providerDialog.focus > 0 {
+				focusRow := len(overlay) - 6 + m.providerDialog.focus - 1
+				start = focusRow - overlayCapacity/2
+			}
+			if m.connectDialog.open {
+				start = 1 + m.connectDialog.focus - overlayCapacity/2
+			}
+			if m.modelDialog.open && !m.modelDialog.loading && m.modelDialog.err == "" {
+				first := m.modelDialog.selected - 7
+				if first < 0 {
+					first = 0
+				}
+				if n := len(m.modelDialog.matches()); n > 8 && first+8 > n {
+					first = n - 8
+				}
+				start = 2 + m.modelDialog.selected - first - overlayCapacity/2
+			}
+			if m.reasoningDialog.open && !m.reasoningDialog.loading && m.reasoningDialog.err == "" {
+				start = 1 + m.reasoningDialog.selected - overlayCapacity/2
+			}
+			if start < 0 {
+				start = 0
+			}
+			if start+overlayCapacity > len(overlay) {
+				start = len(overlay) - overlayCapacity
+			}
+			overlayStart = start
+			overlay = overlay[start : start+overlayCapacity]
+		}
+	}
+	transcriptTarget := bodyTarget - headerRows - len(overlay)
+	if transcriptTarget < 0 {
+		transcriptTarget = 0
+	}
+	start := m.viewOffset
+	if !m.scrolled {
+		start = len(transcript) - transcriptTarget
+	}
+	if start < 0 {
+		start = 0
+	}
+	if start > len(transcript) {
+		start = len(transcript)
+	}
+	end := start + transcriptTarget
+	if end > len(transcript) {
+		end = len(transcript)
+		start = end - transcriptTarget
+		if start < 0 {
+			start = 0
+		}
+	}
+	lines = append(lines, transcript[start:end]...)
+	m.toolClickRows = make(map[int]string)
+	toolRows := m.toolRowOffsets
+	if m.past != nil {
+		toolRows = m.past.toolRowOffsets
+	}
+	for row, key := range toolRows {
+		if row >= start && row < end {
+			m.toolClickRows[headerRows+row-start] = key
+		}
+	}
+	m.resumeDialog.visible = 0
+	m.reasoningDialog.visible = 0
+	m.permissionDialog.visible = 0
+	if d := &m.permissionDialog; d.open && !d.loading && len(d.options) > 0 {
+		first := maxInt(1, overlayStart)
+		last := min(overlayStart+len(overlay), len(d.options)+1)
+		if first < last {
+			d.row = len(lines) + first - overlayStart
+			d.first = first - 1
+			d.visible = last - first
+		}
+	}
+	if d := &m.reasoningDialog; d.open && !d.loading && len(d.options) > 0 {
+		first := maxInt(1, overlayStart)
+		last := overlayStart + len(overlay)
+		if last > len(d.options)+1 {
+			last = len(d.options) + 1
+		}
+		if first < last {
+			d.row = len(lines) + first - overlayStart
+			d.first = first - 1
+			d.visible = last - first
+		}
+	}
+	if m.resumeDialog.open && len(overlay) >= 5 && !m.resumeDialog.loading && m.resumeDialog.err == "" && len(m.resumeDialog.matches()) > 0 {
+		m.resumeDialog.row = len(lines) + 2
+		m.resumeDialog.first = m.resumeDialog.firstVisible(resumeHeight)
+		m.resumeDialog.visible = len(overlay) - 4
+	}
+	for i, line := range overlay {
+		if len(popup) > 0 {
+			lines = append(lines, ansi.Truncate(line, m.width, ""))
+		} else {
+			lines = append(lines, stylePaletteLine(line, i, len(overlay)))
+		}
+	}
+	for len(lines) < bodyTarget {
+		lines = append(lines, "")
+	}
+	lines = append(lines, footer...)
+	view := tea.NewView(strings.Join(lines, "\n"))
+	view.AltScreen = true
+	view.MouseMode = tea.MouseModeCellMotion
+	// Keep the terminal cursor in the multiline composer. Modal text inputs own
+	// their cursor while open; the main prompt cursor is placed relative to the
+	// stable footer after the viewport and status rows.
+	if len(popup) == 0 && !m.palette.open {
+		before := string([]rune(m.input)[:m.cursorPos()])
+		x, row := composerCursor(before, m.width)
+		fullRows := len(composerLines(m.input, m.width))
+		if fullRows > maxInput {
+			row -= fullRows - maxInput
+		}
+		if row < 0 {
+			row = 0
+		}
+		y := bodyTarget + row
+		y += topPadding
+		if x < 0 {
+			x = 0
+		}
+		if x >= m.width {
+			x = m.width - 1
+		}
+		if y < 0 {
+			y = 0
+		}
+		if y >= m.height {
+			y = m.height - 1
+		}
+		view.Cursor = tea.NewCursor(x, y)
+	}
+	view.WindowTitle = "rla"
+	return view
+}
+func formatTPS(v float64) string {
+	if v <= 0 {
+		return "TPS —"
+	}
+	return fmt.Sprintf("TPS %.1f", v)
+}
+func formatContext(v usage) string {
+	max := "—"
+	if v.maxKnown && v.max > 0 {
+		max = formatCount(v.max)
+	}
+	used := "—"
+	if v.usedKnown {
+		used = formatCount(v.used)
+	}
+	return "Context " + used + "/" + max
+}
+func formatCount(v int64) string {
+	if v >= 1000000 {
+		return fmt.Sprintf("%.1fM", float64(v)/1000000)
+	}
+	if v >= 1000 {
+		return fmt.Sprintf("%.1fk", float64(v)/1000)
+	}
+	return strconv.FormatInt(v, 10)
+}
+func formatTTFT(v int64) string {
+	if v <= 0 {
+		return "TTFT —"
+	}
+	return fmt.Sprintf("TTFT %dms", v)
+}
+func sanitize(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r == '\n' || r == '\t' || !unicode.IsControl(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+func wrap(s string, width int) []string {
+	if width < 10 {
+		width = 10
+	}
+	out := []string{}
+	for _, para := range strings.Split(s, "\n") {
+		line := ""
+		for _, word := range strings.Fields(para) {
+			if line != "" && runewidth.StringWidth(line)+1+runewidth.StringWidth(word) > width {
+				out = append(out, line)
+				line = word
+			} else if line == "" {
+				line = word
+			} else {
+				line += " " + word
+			}
+		}
+		if line != "" {
+			out = append(out, line)
+		}
+	}
+	if len(out) == 0 {
+		out = []string{""}
+	}
+	return out
+}
+func decodeUsage(raw []byte, max int64) usage {
+	var x struct {
+		TPS  float64 `json:"tps"`
+		TTFT int64   `json:"ttft_ms"`
+		Used int64   `json:"context_used"`
+		Max  int64   `json:"context_max"`
+	}
+	_ = json.Unmarshal(raw, &x)
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &fields)
+	maxKnown := x.Max > 0
+	if rawMax, ok := fields["context_max"]; ok && string(rawMax) != "null" {
+		maxKnown = maxKnown || x.Max == 0
+	}
+	usedKnown := x.Used > 0
+	if rawUsed, ok := fields["context_used"]; ok && string(rawUsed) != "null" {
+		usedKnown = usedKnown || x.Used == 0
+	}
+	xmax := x.Max
+	if max > 0 {
+		// The model catalog/context option is authoritative when present. This
+		// keeps a partial usage event from replacing a known capacity with a
+		// provider-specific value.
+		xmax = max
+		maxKnown = true
+	} else if xmax <= 0 {
+		maxKnown = maxKnown || max > 0
+	}
+	return usage{tps: x.TPS, ttft: x.TTFT, used: x.Used, max: xmax, usedKnown: usedKnown, maxKnown: maxKnown}
+}
+
+func mergeUsage(previous usage, raw []byte, fallbackMax int64) usage {
+	next := decodeUsage(raw, fallbackMax)
+	if next.tps == 0 && previous.tps != 0 {
+		next.tps = previous.tps
+	}
+	if next.ttft == 0 && previous.ttft != 0 {
+		next.ttft = previous.ttft
+	}
+	if !next.usedKnown && previous.usedKnown {
+		next.used, next.usedKnown = previous.used, true
+	}
+	if !next.maxKnown && previous.maxKnown {
+		next.max, next.maxKnown = previous.max, true
+	}
+	return next
+}

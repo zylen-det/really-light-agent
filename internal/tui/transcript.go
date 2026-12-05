@@ -1,0 +1,921 @@
+package tui
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"github.com/mattn/go-runewidth"
+	"really-light-agent/internal/session"
+)
+
+type messageBlockKind uint8
+
+const (
+	blockUser messageBlockKind = iota
+	blockAssistant
+	blockTool
+	blockSystem
+	blockError
+)
+
+type messageBlock struct {
+	key       string
+	kind      messageBlockKind
+	turnID    string
+	text      string
+	toolID    string
+	toolName  string
+	detail    string
+	input     string
+	toolState string
+	streaming bool
+	expanded  bool
+	metrics   usage
+	firstSeq  uint64
+	startedAt time.Time
+	endedAt   time.Time
+}
+
+const maxTranscriptBlocks = 1000
+
+func (m *Model) resetTranscript() {
+	m.blocks = nil
+	m.turnUsage = nil
+	m.blockIndex = make(map[string]int)
+	m.seenEventSeq = make(map[uint64]struct{})
+	m.transcriptCache = nil
+	m.transcriptWidth = 0
+	m.transcriptRevision++
+}
+
+func (m *Model) applyEvent(e session.Event) {
+	m.currentEventSeq = e.Seq
+	if e.Seq > 0 {
+		if m.seenEventSeq == nil {
+			m.seenEventSeq = make(map[uint64]struct{})
+		}
+		if _, seen := m.seenEventSeq[e.Seq]; seen {
+			return
+		}
+		m.seenEventSeq[e.Seq] = struct{}{}
+	}
+	switch e.Type {
+	case "usage":
+		m.metrics = mergeUsage(m.metrics, e.Data, m.contextMax)
+		if m.turnUsage == nil {
+			m.turnUsage = make(map[string]usage)
+		}
+		m.turnUsage[e.TurnID] = mergeUsage(m.turnUsage[e.TurnID], e.Data, 0)
+		m.attachTurnUsage(e.TurnID)
+	case "delta", "text", "token":
+		m.appendAssistantDelta(e)
+	case "message":
+		m.applyMessage(e)
+	case "tool_start":
+		m.applyToolStart(e)
+	case "tool_input":
+		m.applyToolInput(e)
+	case "tool", "tool_end":
+		m.applyToolEnd(e)
+	case "permission":
+		m.applyPermission(e)
+	case "permission_mode":
+		var data struct {
+			Mode string `json:"mode"`
+		}
+		if json.Unmarshal(e.Data, &data) == nil && (data.Mode == "ask" || data.Mode == "yolo") {
+			m.permissionMode = data.Mode
+		}
+	case "permission_result":
+		var result struct {
+			PermissionID string `json:"permissionId"`
+		}
+		if json.Unmarshal(e.Data, &result) == nil && result.PermissionID == m.pending {
+			m.pending, m.pendingName = "", ""
+		}
+	case "error":
+		m.appendSystemBlock(blockError, "error:"+eventIdentity(e), e.Text, e.TurnID)
+	case "summary":
+		m.appendSystemBlock(blockSystem, "summary:"+eventIdentity(e), e.Text, e.TurnID)
+	case "steer":
+		m.upsertBlock("steer:"+eventIdentity(e), blockUser, e.TurnID).text = e.Text
+		m.markTranscriptDirty()
+	case "turn_end":
+		m.attachTurnUsage(e.TurnID)
+		delete(m.turnUsage, e.TurnID)
+		m.finishTurn(e.TurnID)
+	case "command", "context", "settings", "help":
+		m.appendSystemBlock(blockSystem, e.Type+":"+eventIdentity(e), e.Text, e.TurnID)
+	}
+}
+
+func (m *Model) applyToolInput(e session.Event) {
+	var payload struct{ ID, Name, Input string }
+	if json.Unmarshal(e.Data, &payload) != nil {
+		return
+	}
+	key := "tool:" + turnIdentity(e) + ":" + payload.ID
+	b := m.upsertBlock(key, blockTool, e.TurnID)
+	b.toolID = payload.ID
+	if payload.Name != "" {
+		b.toolName = payload.Name
+	}
+	if b.toolState == "" {
+		b.toolState = "running"
+		b.streaming = true
+	}
+	b.input = payload.Input
+	m.markTranscriptDirty()
+}
+
+func (m *Model) applyMessage(e session.Event) {
+	role := strings.ToLower(strings.TrimSpace(e.Role))
+	switch role {
+	case "user":
+		if m.sessionTitle == "" {
+			m.sessionTitle = clipText(strings.Join(strings.Fields(e.Text), " "), 30)
+		}
+		b := m.upsertBlock(messageIdentity(e, "user"), blockUser, e.TurnID)
+		b.text = e.Text
+		b.streaming = false
+		m.markTranscriptDirty()
+	case "assistant", "":
+		defer m.attachTurnUsage(e.TurnID)
+		if e.TurnID != "" {
+			assistantBlocks := m.assistantBlocks(e.TurnID)
+			if len(assistantBlocks) > 0 {
+				combined := strings.Builder{}
+				for _, idx := range assistantBlocks {
+					combined.WriteString(m.blocks[idx].text)
+				}
+				if combined.String() == e.Text {
+					for _, idx := range assistantBlocks {
+						m.blocks[idx].streaming = false
+					}
+					m.markTranscriptDirty()
+					return
+				}
+				// A reconnect may have missed one or more deltas. Keep the first
+				// assistant block in place and replace the partial sequence with
+				// the durable canonical message instead of rendering both copies.
+				first := assistantBlocks[0]
+				m.blocks[first].text = e.Text
+				m.blocks[first].streaming = false
+				for i := len(assistantBlocks) - 1; i > 0; i-- {
+					m.removeBlockAt(assistantBlocks[i])
+				}
+				m.markTranscriptDirty()
+				return
+			}
+		}
+		b := m.streamingAssistant(e.TurnID)
+		if b == nil {
+			b = m.upsertBlock(messageIdentity(e, "assistant"), blockAssistant, e.TurnID)
+		}
+		// The durable message emitted at turn completion is canonical. Replacing
+		// the streamed buffer here prevents the old delta + full-message duplicate.
+		b.text = e.Text
+		b.streaming = false
+		m.markTranscriptDirty()
+	case "system":
+		m.appendSystemBlock(blockSystem, messageIdentity(e, "system"), e.Text, e.TurnID)
+	}
+}
+
+func (m *Model) attachTurnUsage(turnID string) {
+	metrics, ok := m.turnUsage[turnID]
+	if !ok {
+		return
+	}
+	indices := m.assistantBlocks(turnID)
+	for _, i := range indices {
+		m.blocks[i].metrics = usage{}
+	}
+	if len(indices) > 0 {
+		m.blocks[indices[len(indices)-1]].metrics = metrics
+		m.markTranscriptDirty()
+	}
+}
+
+func (m *Model) appendAssistantDelta(e session.Event) {
+	b := m.streamingAssistant(e.TurnID)
+	if b == nil {
+		key := "turn:" + turnIdentity(e) + ":assistant"
+		if e.TurnID == "" {
+			key = "assistant:stream:" + idOrSeq("", e.Seq)
+		} else if idx, ok := m.blockIndex[key]; ok && idx >= 0 && idx < len(m.blocks) && !m.blocks[idx].streaming {
+			key += ":part:" + idOrSeq("", e.Seq)
+		}
+		b = m.upsertBlock(key, blockAssistant, e.TurnID)
+	}
+	if !b.streaming && b.text != "" {
+		return
+	}
+	b.text += e.Text
+	b.streaming = true
+	m.markTranscriptDirty()
+}
+
+func (m *Model) assistantBlocks(turnID string) []int {
+	indices := make([]int, 0, 2)
+	for i := range m.blocks {
+		if m.blocks[i].kind == blockAssistant && m.blocks[i].turnID == turnID {
+			indices = append(indices, i)
+		}
+	}
+	return indices
+}
+
+func (m *Model) removeBlockAt(index int) {
+	if index < 0 || index >= len(m.blocks) {
+		return
+	}
+	m.blocks = append(m.blocks[:index], m.blocks[index+1:]...)
+	m.blockIndex = make(map[string]int, len(m.blocks))
+	for i := range m.blocks {
+		m.blockIndex[m.blocks[i].key] = i
+	}
+}
+
+func (m *Model) streamingAssistant(turnID string) *messageBlock {
+	for i := len(m.blocks) - 1; i >= 0; i-- {
+		b := &m.blocks[i]
+		if b.kind == blockAssistant && b.streaming && (turnID == "" || b.turnID == turnID) {
+			return b
+		}
+	}
+	return nil
+}
+
+func (m *Model) applyToolStart(e session.Event) {
+	for _, idx := range m.assistantBlocks(e.TurnID) {
+		m.blocks[idx].streaming = false
+	}
+	id, name := toolIdentity(e)
+	if name == "" {
+		name = strings.TrimSpace(e.Text)
+	}
+	if name == "" {
+		name = "tool"
+	}
+	key := "tool:" + turnIdentity(e) + ":" + id
+	b := m.upsertBlock(key, blockTool, e.TurnID)
+	b.toolID, b.toolName, b.toolState = id, name, "running"
+	b.detail = ""
+	b.streaming = true
+	if e.Timestamp != nil {
+		b.startedAt = *e.Timestamp
+	}
+	m.markTranscriptDirty()
+}
+
+func (m *Model) applyToolEnd(e session.Event) {
+	id, _ := toolIdentity(e)
+	idx := -1
+	if id != "" {
+		if found, ok := m.blockIndex["tool:"+turnIdentity(e)+":"+id]; ok {
+			idx = found
+		}
+	}
+	if idx < 0 {
+		for i := len(m.blocks) - 1; i >= 0; i-- {
+			if m.blocks[i].kind == blockTool && m.blocks[i].turnID == e.TurnID && m.blocks[i].toolState == "running" {
+				idx = i
+				break
+			}
+		}
+	}
+	if idx < 0 {
+		id = idOrSeq(id, e.Seq)
+		if found, ok := m.blockIndex["tool:"+turnIdentity(e)+":"+id]; ok {
+			idx = found
+		}
+	}
+	if idx < 0 {
+		b := m.upsertBlock("tool:"+turnIdentity(e)+":"+idOrSeq(id, e.Seq), blockTool, e.TurnID)
+		b.toolName = strings.TrimSpace(e.Text)
+		idx = len(m.blocks) - 1
+	}
+	b := &m.blocks[idx]
+	b.toolState = "done"
+	b.streaming = false
+	if e.Timestamp != nil {
+		b.endedAt = *e.Timestamp
+	}
+	if detail := toolDetail(e.Data); detail != "" {
+		b.detail = detail
+	}
+	m.markTranscriptDirty()
+}
+
+func (m *Model) applyPermission(e session.Event) {
+	var p struct {
+		ID          string `json:"id"`
+		Tool        string `json:"tool"`
+		Description string `json:"description"`
+	}
+	_ = json.Unmarshal(e.Data, &p)
+	// Older command calls did not save their arguments, but their permission
+	// request contains the exact command. Recover it only when there is one
+	// unambiguous running command in this turn.
+	if strings.HasPrefix(p.Tool, "Run command in ") {
+		if _, command, ok := strings.Cut(strings.TrimPrefix(p.Tool, "Run command in "), ": "); ok {
+			index, matches := -1, 0
+			for i := range m.blocks {
+				b := &m.blocks[i]
+				if b.kind == blockTool && b.turnID == e.TurnID && b.toolName == "command" && b.toolState == "running" {
+					index, matches = i, matches+1
+				}
+			}
+			if matches == 1 && m.blocks[index].input == "" {
+				data, _ := json.Marshal(map[string]string{"command": command})
+				m.blocks[index].input = string(data)
+				m.markTranscriptDirty()
+			}
+		}
+	}
+	if p.ID == "" {
+		p.ID = e.Text
+	}
+	m.pending = p.ID
+	m.pendingName = p.Description
+	if m.pendingName == "" {
+		m.pendingName = p.Tool
+	}
+}
+
+func (m *Model) appendSystemBlock(kind messageBlockKind, key, text, turnID string) {
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	b := m.upsertBlock(key, kind, turnID)
+	b.text = text
+	b.streaming = false
+	m.markTranscriptDirty()
+}
+
+func (m *Model) recordError(err error) {
+	if err == nil {
+		return
+	}
+	m.err = err
+	m.errorSequence++
+	m.appendSystemBlock(blockError, fmt.Sprintf("local-error:%d", m.errorSequence), err.Error(), "")
+}
+
+func (m *Model) finishTurn(turnID string) {
+	for i := range m.blocks {
+		if turnID == "" || m.blocks[i].turnID == turnID {
+			m.blocks[i].streaming = false
+			if m.blocks[i].kind == blockTool && m.blocks[i].toolState == "running" {
+				m.blocks[i].toolState = "done"
+			}
+		}
+	}
+	m.markTranscriptDirty()
+}
+
+func (m *Model) upsertBlock(key string, kind messageBlockKind, turnID string) *messageBlock {
+	if m.blockIndex == nil {
+		m.blockIndex = make(map[string]int)
+	}
+	if idx, ok := m.blockIndex[key]; ok && idx >= 0 && idx < len(m.blocks) {
+		return &m.blocks[idx]
+	}
+	m.blocks = append(m.blocks, messageBlock{key: key, kind: kind, turnID: turnID, firstSeq: m.currentEventSeq})
+	if len(m.blocks) > maxTranscriptBlocks {
+		m.blocks = append([]messageBlock(nil), m.blocks[len(m.blocks)-maxTranscriptBlocks:]...)
+		m.blockIndex = make(map[string]int, len(m.blocks))
+		for i := range m.blocks {
+			m.blockIndex[m.blocks[i].key] = i
+		}
+	} else {
+		m.blockIndex[key] = len(m.blocks) - 1
+	}
+	return &m.blocks[m.blockIndex[key]]
+}
+
+func (m *Model) markTranscriptDirty() {
+	m.transcriptRevision++
+	m.transcriptCache = nil
+}
+
+func (m *Model) hasRunningToolTimer() bool {
+	for _, b := range m.blocks {
+		if b.kind == blockTool && b.toolState == "running" && !b.startedAt.IsZero() {
+			return true
+		}
+	}
+	return false
+}
+
+func toolTimerCmd(epoch uint64) tea.Cmd {
+	return tea.Tick(time.Second, func(time.Time) tea.Msg { return toolTickMsg{epoch: epoch} })
+}
+
+func eventIdentity(e session.Event) string {
+	if e.Seq != 0 {
+		return strconv.FormatUint(e.Seq, 10)
+	}
+	return e.Type + ":" + e.Text
+}
+
+func messageIdentity(e session.Event, role string) string {
+	if e.TurnID != "" {
+		return "turn:" + e.TurnID + ":" + role
+	}
+	return role + ":" + eventIdentity(e)
+}
+
+func turnIdentity(e session.Event) string {
+	if e.TurnID != "" {
+		return e.TurnID
+	}
+	return "seq-" + strconv.FormatUint(e.Seq, 10)
+}
+
+func idOrSeq(id string, seq uint64) string {
+	if id != "" {
+		return id
+	}
+	return strconv.FormatUint(seq, 10)
+}
+
+func toolIdentity(e session.Event) (id, name string) {
+	var payload struct {
+		ID         string `json:"id"`
+		Name       string `json:"name"`
+		ToolCallID string `json:"toolCallId"`
+		Tool       string `json:"tool"`
+		Data       struct {
+			ToolCallID string `json:"tool_call_id"`
+			ToolName   string `json:"tool_name"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(e.Data, &payload)
+	id = strings.TrimSpace(payload.ID)
+	if id == "" {
+		id = strings.TrimSpace(payload.ToolCallID)
+	}
+	if id == "" {
+		id = payload.Data.ToolCallID
+	}
+	name = strings.TrimSpace(payload.Name)
+	if name == "" {
+		name = strings.TrimSpace(payload.Tool)
+	}
+	if name == "" {
+		name = payload.Data.ToolName
+	}
+	return id, name
+}
+
+func toolDetail(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		raw = []byte(text)
+	}
+	var pretty bytes.Buffer
+	if json.Indent(&pretty, raw, "", "  ") == nil {
+		return sanitize(pretty.String())
+	}
+	return sanitize(string(raw))
+}
+
+func (m *Model) toggleLastTool() bool {
+	for i := len(m.blocks) - 1; i >= 0; i-- {
+		if m.blocks[i].kind == blockTool {
+			m.blocks[i].expanded = !m.blocks[i].expanded
+			m.markTranscriptDirty()
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Model) transcriptRows(width int) []string {
+	if width < 16 {
+		width = 16
+	}
+	if m.transcriptCache != nil && m.transcriptWidth == width {
+		return m.transcriptCache
+	}
+	rows := make([]string, 0, len(m.blocks)*2)
+	m.toolRowOffsets = make(map[int]string)
+	for i := range m.blocks {
+		if i > 0 {
+			rows = append(rows, "")
+		}
+		blockRows := renderMessageBlock(m.blocks[i], width)
+		if m.blocks[i].kind == blockTool {
+			for row := range blockRows {
+				m.toolRowOffsets[len(rows)+row] = m.blocks[i].key
+			}
+		}
+		rows = append(rows, blockRows...)
+	}
+	m.transcriptCache = rows
+	m.transcriptWidth = width
+	return rows
+}
+
+func renderMessageBlock(block messageBlock, width int) []string {
+	switch block.kind {
+	case blockUser:
+		return renderUserBlock(block.text, width)
+	case blockAssistant:
+		out := renderAssistantBlock(block.text, width, block.streaming)
+		if block.metrics.tps > 0 || block.metrics.ttft > 0 {
+			out[len(out)-1] = "  " + mutedStyle.Render(clipText(formatTPS(block.metrics.tps)+" · "+formatTTFT(block.metrics.ttft), width-2))
+		}
+		return out
+	case blockTool:
+		return renderToolBlock(block, width)
+	case blockError:
+		return renderSystemBlock("error", block.text, width, errorStyle)
+	default:
+		return renderSystemBlock("", block.text, width, mutedStyle)
+	}
+}
+
+func renderUserBlock(text string, width int) []string {
+	lines := wrapMarkdownText(text, width-6)
+	if len(lines) == 0 {
+		lines = []string{""}
+	}
+	out := make([]string, 0, len(lines)+2)
+	out = append(out, fillStyledLine(userBlockStyle, "", width))
+	for i, line := range lines {
+		prefix := "    "
+		if i == 0 {
+			prefix = "  › "
+		}
+		out = append(out, fillStyledLine(userBlockStyle, prefix+line, width))
+	}
+	out = append(out, fillStyledLine(userBlockStyle, "", width))
+	return out
+}
+
+func renderAssistantBlock(text string, width int, streaming bool) []string {
+	lines := renderMarkdownLines(text, width-4)
+	if len(lines) == 0 {
+		lines = []string{mutedStyle.Render("…")}
+	}
+	if streaming {
+		lines[len(lines)-1] += accentStyle.Render("▍")
+	}
+	out := make([]string, 0, len(lines)+2)
+	out = append(out, "")
+	for _, line := range lines {
+		out = append(out, "  "+line)
+	}
+	return append(out, "")
+}
+
+func renderToolBlock(block messageBlock, width int) []string {
+	state := block.toolState
+	if state == "" {
+		state = "ready"
+	}
+	marker := "▸"
+	if block.expanded {
+		marker = "▾"
+	}
+	name := block.toolName
+	if name == "" {
+		name = "tool"
+	}
+	header := fmt.Sprintf("%s %s", marker, name)
+	timing := toolElapsed(block, time.Now())
+	right := state
+	if timing != "" {
+		right += " · " + timing
+	}
+	headerWidth := width
+	if runewidth.StringWidth(right)+1 < width {
+		headerWidth -= runewidth.StringWidth(right) + 1
+	}
+	if summary := toolInputSummary(block.input); summary != "" {
+		available := headerWidth - runewidth.StringWidth(header) - 3
+		if available > 0 {
+			header += " · " + truncateToolText(summary, min(available, 64))
+		}
+	}
+	header = clipText(header, headerWidth)
+	if headerWidth < width {
+		header += strings.Repeat(" ", max(1, width-runewidth.StringWidth(header)-runewidth.StringWidth(right))) + right
+	}
+	out := []string{fillStyledLine(toolBlockStyle, header, width)}
+	if block.expanded {
+		if input := toolInputLines(block.input); len(input) > 0 {
+			for i, line := range input {
+				for j, part := range wrapCodeLine(line, width-4) {
+					prefix := "    "
+					if i == 0 && j == 0 {
+						prefix = "  › "
+					}
+					out = append(out, fillStyledLine(toolBlockStyle, prefix+part, width))
+				}
+			}
+		}
+		if output := toolResultDetail(block.detail); output != "" {
+			for _, line := range strings.Split(strings.TrimSuffix(output, "\n"), "\n") {
+				for _, part := range wrapCodeLine(line, width-4) {
+					out = append(out, fillStyledLine(toolBlockStyle, "  "+part, width))
+				}
+			}
+		}
+	}
+	return out
+}
+
+func toolElapsed(block messageBlock, now time.Time) string {
+	if block.startedAt.IsZero() {
+		return ""
+	}
+	end := block.endedAt
+	if end.IsZero() {
+		if block.toolState != "running" {
+			return ""
+		}
+		end = now
+	}
+	seconds := int64(end.Sub(block.startedAt).Seconds())
+	if seconds < 0 {
+		seconds = 0
+	}
+	if seconds >= 60 {
+		return fmt.Sprintf("%dm %ds", seconds/60, seconds%60)
+	}
+	return fmt.Sprintf("%ds", seconds)
+}
+
+func toolInputLines(input string) []string {
+	if input == "" {
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal([]byte(input), &fields) != nil {
+		return strings.Split(sanitize(input), "\n")
+	}
+	keys := make([]string, 0, len(fields))
+	for key := range fields {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	if _, ok := fields["command"]; ok {
+		keys = append([]string{"command"}, removeToolKey(keys, "command")...)
+	}
+	var out []string
+	for _, key := range keys {
+		var value any
+		if json.Unmarshal(fields[key], &value) != nil {
+			continue
+		}
+		prefix := key + ": "
+		if key == "command" {
+			prefix = ""
+		}
+		out = append(out, formatToolValue(prefix, value)...)
+	}
+	return out
+}
+
+func removeToolKey(keys []string, excluded string) []string {
+	out := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if key != excluded {
+			out = append(out, key)
+		}
+	}
+	return out
+}
+
+func formatToolValue(prefix string, value any) []string {
+	switch v := value.(type) {
+	case map[string]any:
+		keys := make([]string, 0, len(v))
+		for key := range v {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		out := []string{strings.TrimSuffix(prefix, ": ") + ":"}
+		for _, key := range keys {
+			for _, line := range formatToolValue(key+": ", v[key]) {
+				out = append(out, "  "+line)
+			}
+		}
+		return out
+	case []any:
+		out := []string{strings.TrimSuffix(prefix, ": ") + ":"}
+		for _, item := range v {
+			for _, line := range formatToolValue("- ", item) {
+				out = append(out, "  "+line)
+			}
+		}
+		return out
+	default:
+		return strings.Split(prefix+sanitize(fmt.Sprint(v)), "\n")
+	}
+}
+
+func toolInputSummary(input string) string {
+	var fields map[string]any
+	if json.Unmarshal([]byte(input), &fields) == nil {
+		for _, key := range []string{"command", "path", "query", "pattern", "action", "url"} {
+			if value, ok := fields[key].(string); ok && value != "" {
+				if key == "action" {
+					if url, ok := fields["url"].(string); ok && url != "" {
+						value += " " + url
+					}
+				}
+				return strings.Join(strings.Fields(sanitize(value)), " ")
+			}
+		}
+	}
+	return strings.Join(strings.Fields(sanitize(input)), " ")
+}
+
+func truncateToolText(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	if runewidth.StringWidth(s) <= width {
+		return s
+	}
+	if width == 1 {
+		return "…"
+	}
+	return clipText(s, width-1) + "…"
+}
+
+func toolResultDetail(detail string) string {
+	var envelope struct {
+		Data struct {
+			Result struct {
+				Type string `json:"type"`
+				Data struct {
+					Text  string `json:"text"`
+					Error string `json:"error"`
+				} `json:"data"`
+			} `json:"result"`
+		} `json:"data"`
+	}
+	if json.Unmarshal([]byte(detail), &envelope) == nil {
+		if envelope.Data.Result.Data.Text != "" {
+			return sanitize(envelope.Data.Result.Data.Text)
+		}
+		if envelope.Data.Result.Data.Error != "" {
+			return sanitize(envelope.Data.Result.Data.Error)
+		}
+	}
+	return detail
+}
+
+func renderSystemBlock(label, text string, width int, style lipgloss.Style) []string {
+	lines := wrapMarkdownText(text, width-4)
+	out := make([]string, 0, len(lines))
+	for i, line := range lines {
+		prefix := "  "
+		if i == 0 && label != "" {
+			prefix = "· " + label + "  "
+		}
+		out = append(out, style.Render(prefix+line))
+	}
+	return out
+}
+
+func renderMarkdownLines(text string, width int) []string {
+	var out []string
+	inCode := false
+	for _, raw := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		line := strings.TrimRight(raw, " \t")
+		if strings.HasPrefix(strings.TrimSpace(line), "```") {
+			inCode = !inCode
+			continue
+		}
+		if inCode {
+			for _, part := range wrapCodeLine(line, width-2) {
+				out = append(out, fillStyledLine(codeBlockStyle, "│ "+part, width))
+			}
+			continue
+		}
+		if line == "" {
+			out = append(out, "")
+			continue
+		}
+		for _, part := range wrapMarkdownText(line, width) {
+			styled := styleMarkdownLine(part)
+			if strings.HasPrefix(strings.TrimSpace(part), "#") {
+				styled = headingStyle.Render(strings.TrimSpace(part))
+			}
+			out = append(out, styled)
+		}
+	}
+	return out
+}
+
+func styleMarkdownLine(line string) string {
+	trimmed := strings.TrimSpace(line)
+	if strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "* ") || strings.HasPrefix(trimmed, "> ") {
+		indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+		return indent + accentStyle.Render(string(trimmed[0])) + " " + styleInlineMarkdown(strings.TrimSpace(trimmed[2:]))
+	}
+	if len(trimmed) > 2 && trimmed[0] >= '0' && trimmed[0] <= '9' {
+		if dot := strings.Index(trimmed, ". "); dot > 0 && dot < 4 {
+			return accentStyle.Render(trimmed[:dot+1]) + " " + styleInlineMarkdown(trimmed[dot+2:])
+		}
+	}
+	return styleInlineMarkdown(line)
+}
+
+func styleInlineMarkdown(line string) string {
+	var out strings.Builder
+	for len(line) > 0 {
+		bold := strings.Index(line, "**")
+		code := strings.IndexByte(line, '`')
+		idx, delim := -1, ""
+		if bold >= 0 && (code < 0 || bold < code) {
+			idx, delim = bold, "**"
+		} else if code >= 0 {
+			idx, delim = code, "`"
+		}
+		if idx < 0 {
+			out.WriteString(line)
+			break
+		}
+		out.WriteString(line[:idx])
+		end := strings.Index(line[idx+len(delim):], delim)
+		if end < 0 {
+			out.WriteString(line[idx:])
+			break
+		}
+		end += idx + len(delim)
+		value := line[idx+len(delim) : end]
+		if delim == "**" {
+			out.WriteString(headingStyle.Render(value))
+		} else {
+			out.WriteString(inlineCodeStyle.Render(value))
+		}
+		line = line[end+len(delim):]
+	}
+	return out.String()
+}
+
+func wrapMarkdownText(text string, width int) []string {
+	if width < 8 {
+		width = 8
+	}
+	var out []string
+	for _, paragraph := range strings.Split(text, "\n") {
+		if paragraph == "" {
+			out = append(out, "")
+			continue
+		}
+		out = append(out, wrap(paragraph, width)...)
+	}
+	return out
+}
+
+func wrapCodeLine(line string, width int) []string {
+	if width < 8 {
+		width = 8
+	}
+	if runewidth.StringWidth(line) <= width {
+		return []string{line}
+	}
+	var out []string
+	for len(line) > 0 {
+		runes := []rune(line)
+		end, used := 0, 0
+		for end < len(runes) {
+			w := runewidth.RuneWidth(runes[end])
+			if used+w > width && end > 0 {
+				break
+			}
+			used += w
+			end++
+		}
+		out = append(out, string(runes[:end]))
+		line = string(runes[end:])
+	}
+	return out
+}
+
+func fillStyledLine(style lipgloss.Style, text string, width int) string {
+	text = clipText(sanitize(text), width)
+	if n := runewidth.StringWidth(text); n < width {
+		text += strings.Repeat(" ", width-n)
+	}
+	return style.Render(text)
+}

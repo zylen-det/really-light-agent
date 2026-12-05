@@ -1,0 +1,20 @@
+# Compiled binaries
+/rla
+
+# Runtime output directories
+.rla-outputs/
+
+# Benchmark data
+benchmark/
+
+# Cache directories
+.ruff_cache/
+.npm/
+
+# Dependency / runtime temp directories in benchmark state
+node_modules/
+.tmp/
+
+# OS / editor files
+.DS_Store
+*.swp

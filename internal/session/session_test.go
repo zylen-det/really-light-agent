@@ -1,0 +1,728 @@
+package session
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+)
+
+type testRunner struct{ n int }
+
+type gateRunner struct {
+	started   chan struct{}
+	release   chan struct{}
+	steers    chan []string
+	authorize chan struct{}
+}
+type queueRunner struct {
+	first, entered chan struct{}
+	calls          int
+	mu             sync.Mutex
+}
+type compactRunner struct{ force chan bool }
+
+type requestRunner struct{ requests chan Request }
+
+type deltaRunner struct{}
+
+func (deltaRunner) Run(_ context.Context, _ Request, emit func(Event)) error {
+	for _, text := range []string{"one", "two", "three"} {
+		emit(Event{Type: "delta", Text: text})
+	}
+	return nil
+}
+
+func (r *compactRunner) Run(_ context.Context, req Request, emit func(Event)) error {
+	r.force <- req.ForceCompact
+	emit(Event{Type: "text", Text: "ok"})
+	return nil
+}
+
+func (r *requestRunner) Run(_ context.Context, req Request, emit func(Event)) error {
+	r.requests <- req
+	emit(Event{Type: "text", Text: "ok"})
+	return nil
+}
+
+func (r *queueRunner) Run(ctx context.Context, req Request, emit func(Event)) error {
+	r.mu.Lock()
+	r.calls++
+	n := r.calls
+	r.mu.Unlock()
+	if n == 1 {
+		close(r.entered)
+		select {
+		case <-r.first:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	emit(Event{Type: "text", Text: req.Prompt})
+	return nil
+}
+
+func (r *gateRunner) Run(ctx context.Context, req Request, emit func(Event)) error {
+	select {
+	case <-r.started:
+	default:
+		close(r.started)
+	}
+	if r.authorize != nil {
+		go func() {
+			ok, e := req.Authorize(ctx, "tool", "needs approval")
+			if e == nil && ok {
+				close(r.authorize)
+			}
+		}()
+	}
+	select {
+	case <-r.release:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if r.steers != nil {
+		r.steers <- req.DrainSteer()
+	}
+	emit(Event{Type: "text", Text: req.Prompt})
+	return nil
+}
+
+func (r *testRunner) Run(_ context.Context, req Request, emit func(Event)) error {
+	for i := 0; i < r.n; i++ {
+		emit(Event{Type: "tool", Text: "event"})
+	}
+	emit(Event{Type: "text", Text: "done"})
+	return nil
+}
+
+func TestDurableReplayAndConcurrentSessions(t *testing.T) {
+	d := t.TempDir()
+	m, e := New(d, &testRunner{n: 100})
+	if e != nil {
+		t.Fatal(e)
+	}
+	s, e := m.Create(d, "model", "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	_, _, unsub, e := m.Subscribe(s.ID, 0)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer unsub()
+	if _, e = m.Submit(s.ID, "r1", "hello", ""); e != nil {
+		t.Fatal(e)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for m.Busy() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if m.Busy() {
+		t.Fatal("turn did not finish")
+	}
+	snap, ch, closeSub, e := m.Subscribe(s.ID, 0)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer closeSub()
+	if snap.Text != "done" {
+		t.Fatalf("text=%q", snap.Text)
+	}
+	count := 0
+	for {
+		select {
+		case <-ch:
+			count++
+		default:
+			goto drained
+		}
+	}
+drained:
+	if count < 102 {
+		t.Fatalf("replay count=%d", count)
+	}
+	if e = m.Close(); e != nil {
+		t.Fatal(e)
+	}
+	m, e = New(d, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	got, e := m.Get(s.ID)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if got.Leaf == "" || got.Text != "done" {
+		t.Fatalf("recovered snapshot: %+v", got)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			x, e := m.Create(d, "", "")
+			if e != nil {
+				t.Error(e)
+				return
+			}
+			if _, e = m.Submit(x.ID, "", "x", ""); e != nil {
+				t.Error(e)
+			}
+		}()
+	}
+	wg.Wait()
+	if e = m.Close(); e != nil {
+		t.Fatal(e)
+	}
+	_ = os.ErrNotExist
+}
+
+func TestRetryDedupeAndSlowSubscriberResync(t *testing.T) {
+	m, _ := New(t.TempDir(), &testRunner{n: 100})
+	s, _ := m.Create(".", "", "")
+	_, ch, _, _ := m.Subscribe(s.ID, 0)
+	a, e := m.Submit(s.ID, "same", "x", "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	b, e := m.Submit(s.ID, "same", "x", "")
+	if e != nil || a != b {
+		t.Fatalf("dedupe %q %q %v", a, b, e)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for m.Busy() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case _, ok := <-ch:
+		if ok {
+			for range ch {
+			}
+		}
+	case <-time.After(time.Second):
+		t.Fatal("slow subscriber was not closed for resync")
+	}
+	_ = m.Close()
+}
+
+func TestEventCursorReplaysFinalMessageAfterStreamingDelta(t *testing.T) {
+	m, e := New(t.TempDir(), deltaRunner{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer m.Close()
+	s, e := m.Create(t.TempDir(), "model", "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	_, ch, unsubscribe, e := m.Subscribe(s.ID, 0)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer unsubscribe()
+	if _, e = m.Submit(s.ID, "stream", "prompt", ""); e != nil {
+		t.Fatal(e)
+	}
+	var deltaSeq uint64
+	deadline := time.After(2 * time.Second)
+	for deltaSeq == 0 {
+		select {
+		case event := <-ch:
+			if event.Type == "delta" {
+				deltaSeq = event.Seq
+			}
+		case <-deadline:
+			t.Fatal("streaming delta was not published")
+		}
+	}
+	waitBusy(t, m, false)
+	_, replay, closeReplay, e := m.Subscribe(s.ID, deltaSeq)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer closeReplay()
+	var sawAssistant, sawTurnEnd bool
+	var assistantText string
+	var lastSeq uint64
+	for {
+		select {
+		case event, ok := <-replay:
+			if !ok {
+				t.Fatalf("replay closed assistant=%v turn_end=%v", sawAssistant, sawTurnEnd)
+			}
+			if event.Seq <= lastSeq {
+				t.Fatalf("event cursor regressed: previous=%d current=%d", lastSeq, event.Seq)
+			}
+			lastSeq = event.Seq
+			if event.Type == "message" && event.Role == "assistant" {
+				sawAssistant = true
+				assistantText = event.Text
+			}
+			if event.Type == "turn_end" {
+				if !sawAssistant {
+					t.Fatalf("turn_end arrived before canonical assistant message")
+				}
+				sawTurnEnd = true
+			}
+			if sawAssistant && sawTurnEnd {
+				if assistantText != "onetwothree" {
+					t.Fatalf("assistant text=%q", assistantText)
+				}
+				return
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("replay timed out assistant=%v turn_end=%v", sawAssistant, sawTurnEnd)
+		}
+	}
+}
+
+func TestHistoryEventPreservesRoleWithoutEmbeddedEvent(t *testing.T) {
+	e := (Entry{Seq: 7, Role: "user", Type: "message", Text: "hello"}).Event()
+	if e.Role != "user" || e.Seq != 7 {
+		t.Fatalf("event=%+v", e)
+	}
+	e = (Entry{Seq: 8, Role: "user", Type: "message", Text: "embedded", EventData: &Event{Type: "message"}}).Event()
+	if e.Role != "user" || e.Text != "embedded" || e.Seq != 8 {
+		t.Fatalf("embedded event=%+v", e)
+	}
+}
+
+func TestEventCursorSurvivesManagerReload(t *testing.T) {
+	d := t.TempDir()
+	m, e := New(d, deltaRunner{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	s, e := m.Create(d, "model", "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = m.Submit(s.ID, "reload", "prompt", ""); e != nil {
+		t.Fatal(e)
+	}
+	waitBusy(t, m, false)
+	before, e := m.Get(s.ID)
+	if e != nil || before.Seq == 0 {
+		t.Fatalf("before=%+v err=%v", before, e)
+	}
+	if e = m.Close(); e != nil {
+		t.Fatal(e)
+	}
+	m, e = New(d, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer m.Close()
+	after, e := m.Get(s.ID)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if after.Seq < before.Seq {
+		t.Fatalf("event cursor regressed across reload: before=%d after=%d", before.Seq, after.Seq)
+	}
+}
+
+func TestForkUsesActiveLeafAfterReload(t *testing.T) {
+	d := t.TempDir()
+	m, _ := New(d, nil)
+	s, _ := m.Create(d, "m", "")
+	_, _ = m.Submit(s.ID, "a", "one", "")
+	for m.Busy() {
+		time.Sleep(time.Millisecond)
+	}
+	cur, _ := m.Get(s.ID)
+	m.Close()
+	m, _ = New(d, nil)
+	if e := m.Switch(s.ID, cur.Leaf); e != nil {
+		t.Fatal(e)
+	}
+	f, e := m.Fork(s.ID, cur.Leaf)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if f.Leaf == "" || f.CWD != d {
+		t.Fatalf("fork=%+v", f)
+	}
+	m.Close()
+}
+
+func waitBusy(t *testing.T, m *Manager, want bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for m.Busy() != want && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if m.Busy() != want {
+		s := []Snapshot{}
+		m.mu.Lock()
+		for _, x := range m.sessions {
+			x.mu.Lock()
+			s = append(s, x.snapshot())
+			x.mu.Unlock()
+		}
+		m.mu.Unlock()
+		t.Fatalf("busy=%v want=%v snapshots=%+v", m.Busy(), want, s)
+	}
+}
+func TestQueueAndSteerBoundaries(t *testing.T) {
+	qr := &queueRunner{first: make(chan struct{}), entered: make(chan struct{})}
+	r := &gateRunner{started: make(chan struct{}), release: make(chan struct{}), steers: make(chan []string, 1)}
+	m, _ := New(t.TempDir(), qr)
+	s, _ := m.Create(".", "", "")
+	a, _ := m.Submit(s.ID, "a", "first", "")
+	<-qr.entered
+	q, _ := m.Submit(s.ID, "q", "queued", "queue")
+	if q == a {
+		t.Fatal("queue reused turn")
+	}
+	close(qr.first)
+	waitBusy(t, m, false)
+	if _, e := m.Get(s.ID); e != nil {
+		t.Fatal(e)
+	}
+	r = &gateRunner{started: make(chan struct{}), release: make(chan struct{}), steers: make(chan []string, 1)}
+	m.runner = r
+	s2, _ := m.Create(".", "", "")
+	_, _ = m.Submit(s2.ID, "s1", "run", "")
+	<-r.started
+	_, _ = m.Submit(s2.ID, "s2", "steer", "steer")
+	close(r.release)
+	select {
+	case xs := <-r.steers:
+		if len(xs) != 1 || xs[0] != "steer" {
+			t.Fatalf("steers=%v", xs)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("steer not drained")
+	}
+	m.Close()
+}
+
+func TestManualCompactIsDurableAndPassedToNextTurn(t *testing.T) {
+	d := t.TempDir()
+	r := &compactRunner{force: make(chan bool, 1)}
+	m, _ := New(d, r)
+	s, _ := m.Create(d, "", "")
+	if _, e := m.Compact(s.ID); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := m.Submit(s.ID, "compact-turn", "continue", ""); e != nil {
+		t.Fatal(e)
+	}
+	select {
+	case got := <-r.force:
+		if !got {
+			t.Fatal("manual compact flag was not passed to runner")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("runner did not start")
+	}
+	waitBusy(t, m, false)
+	m.Close()
+
+	m, _ = New(d, nil)
+	loaded, _ := m.Get(s.ID)
+	if loaded.ID == "" {
+		t.Fatal("session was not persisted")
+	}
+	m.Close()
+}
+
+func TestManualCompactSurvivesRestartWithHistory(t *testing.T) {
+	d := t.TempDir()
+	r := &requestRunner{requests: make(chan Request, 2)}
+	m, _ := New(d, r)
+	s, _ := m.Create(d, "", "")
+	if _, e := m.Submit(s.ID, "first", "remember this", ""); e != nil {
+		t.Fatal(e)
+	}
+	select {
+	case req := <-r.requests:
+		if req.ForceCompact {
+			t.Fatal("ordinary turn unexpectedly requested compaction")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("initial turn did not start")
+	}
+	waitBusy(t, m, false)
+	if e := m.Close(); e != nil {
+		t.Fatal(e)
+	}
+
+	// Compact is durable even if the process exits before the next turn.
+	m, _ = New(d, nil)
+	if _, e := m.Compact(s.ID); e != nil {
+		t.Fatal(e)
+	}
+	if e := m.Close(); e != nil {
+		t.Fatal(e)
+	}
+
+	r = &requestRunner{requests: make(chan Request, 1)}
+	m, _ = New(d, r)
+	if _, e := m.Submit(s.ID, "second", "continue", ""); e != nil {
+		t.Fatal(e)
+	}
+	select {
+	case req := <-r.requests:
+		if !req.ForceCompact {
+			t.Fatal("durable compact request was not passed to runner")
+		}
+		if len(req.History) != 2 {
+			t.Fatalf("history after restart = %+v, want prior user/assistant pair", req.History)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("restarted turn did not start")
+	}
+	waitBusy(t, m, false)
+	if e := m.Close(); e != nil {
+		t.Fatal(e)
+	}
+}
+
+func TestPermissionReconnectAndCancel(t *testing.T) {
+	r := &gateRunner{started: make(chan struct{}), release: make(chan struct{}), authorize: make(chan struct{})}
+	m, _ := New(t.TempDir(), r)
+	s, _ := m.Create(".", "", "")
+	m.Submit(s.ID, "p", "ask", "")
+	<-r.started
+	deadline := time.Now().Add(time.Second)
+	var snap Snapshot
+	for time.Now().Before(deadline) {
+		snap, _ = m.Get(s.ID)
+		if len(snap.Pending) > 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if len(snap.Pending) != 1 {
+		t.Fatal("permission not pending")
+	}
+	_, _, unsub, _ := m.Subscribe(s.ID, snap.Seq)
+	unsub()
+	if e := m.ResolvePermission(s.ID, snap.Pending[0].ID, true); e != nil {
+		t.Fatal(e)
+	}
+	close(r.release)
+	waitBusy(t, m, false)
+	r2 := &gateRunner{started: make(chan struct{}), release: make(chan struct{}), authorize: make(chan struct{})}
+	m.runner = r2
+	s, _ = m.Create(".", "", "")
+	m.Submit(s.ID, "c", "cancel", "")
+	<-r2.started
+	for {
+		ss, _ := m.Get(s.ID)
+		if len(ss.Pending) > 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if e := m.Cancel(s.ID); e != nil {
+		t.Fatal(e)
+	}
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		ss, _ := m.Get(s.ID)
+		if len(ss.Pending) == 0 && !ss.Active {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	ss, _ := m.Get(s.ID)
+	if len(ss.Pending) != 0 {
+		t.Fatal("pending permission survived cancel")
+	}
+	m.Close()
+}
+func TestPagedHistoryIgnoresDirtyTail(t *testing.T) {
+	d := t.TempDir()
+	m, _ := New(d, nil)
+	s, _ := m.Create(d, "", "")
+	for i := 0; i < 120; i++ {
+		m.Submit(s.ID, "", fmt.Sprintf("p%d", i), "")
+		for m.Busy() {
+			time.Sleep(time.Microsecond)
+		}
+	}
+	m.Close()
+	f, e := os.OpenFile(filepath.Join(d, s.ID, "history.jsonl"), os.O_APPEND|os.O_WRONLY, 0600)
+	if e != nil {
+		t.Fatal(e)
+	}
+	f.WriteString("{\"seq\":")
+	f.Close()
+	m, _ = New(d, nil)
+	xs, e := m.History(s.ID, 100, 5)
+	if e != nil || len(xs) > 5 {
+		t.Fatalf("page=%d err=%v", len(xs), e)
+	}
+	m.Close()
+}
+func TestQueuedWorkSurvivesRestart(t *testing.T) {
+	r := &gateRunner{started: make(chan struct{}), release: make(chan struct{})}
+	d := t.TempDir()
+	m, _ := New(d, r)
+	s, _ := m.Create(d, "", "")
+	m.Submit(s.ID, "a", "active", "")
+	<-r.started
+	m.Submit(s.ID, "q", "queued", "")
+	if e := m.Close(); e != nil {
+		t.Fatal(e)
+	}
+	m, _ = New(d, nil)
+	got, e := m.Get(s.ID)
+	if e != nil || got.Queued != 1 {
+		t.Fatalf("snapshot=%+v err=%v", got, e)
+	}
+	m.Close()
+}
+func TestSubmitReportsHistoryOpenFailure(t *testing.T) {
+	d := t.TempDir()
+	m, _ := New(d, nil)
+	s, _ := m.Create(d, "", "")
+	if e := os.WriteFile(filepath.Dir(safeHistoryPath(m, s.ID)), []byte("block directory"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := m.Submit(s.ID, "bad", "should fail", ""); e == nil {
+		t.Fatal("submit succeeded after history removal")
+	}
+	_ = m.Close()
+}
+func TestListStableAndDeleteConcurrent(t *testing.T) {
+	d := t.TempDir()
+	m, _ := New(d, nil)
+	for i := 0; i < 20; i++ {
+		m.Create(d, "m", "")
+	}
+	all, e := m.List(0, 0)
+	if e != nil || len(all) != 20 {
+		t.Fatalf("list=%d err=%v", len(all), e)
+	}
+	for i := 1; i < len(all); i++ {
+		if all[i-1].ID >= all[i].ID {
+			t.Fatal("list not sorted")
+		}
+	}
+	page, _ := m.List(5, 4)
+	if len(page) != 4 || page[0].ID != all[5].ID {
+		t.Fatal("pagination mismatch")
+	}
+	var wg sync.WaitGroup
+	for _, x := range page {
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			if e := m.Delete(id); e != nil {
+				t.Error(e)
+			}
+		}(x.ID)
+	}
+	wg.Wait()
+	left, _ := m.List(0, 0)
+	if len(left) != 16 {
+		t.Fatalf("left=%d", len(left))
+	}
+	m.Close()
+}
+func safeHistoryPath(m *Manager, id string) string { return filepath.Join(m.root, id, "history.jsonl") }
+
+func TestListUsesFirstPromptForLegacySession(t *testing.T) {
+	root := t.TempDir()
+	m, err := New(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := m.Create(t.TempDir(), "model", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, s.ID, "history.jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(path), "session.json"), []byte(`{"id":"`+s.ID+`"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{\"role\":\"user\",\"type\":\"message\",\"text\":\"first prompt\"}\n{\"role\":\"user\",\"type\":\"message\",\"text\":\"second\"}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_ = m.Close()
+	m, err = New(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	items, err := m.List(0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 || items[0].Title != "first prompt" || items[0].UpdatedAt.IsZero() {
+		t.Fatalf("items %+v", items)
+	}
+}
+
+func TestEmptySessionIsNotPersisted(t *testing.T) {
+	root := t.TempDir()
+	m, err := New(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := m.Create(root, "model", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, s.ID)); !os.IsNotExist(err) {
+		t.Fatalf("empty session persisted: %v", err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m, err = New(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if _, err := m.Get(s.ID); !os.IsNotExist(err) {
+		t.Fatalf("empty session survived restart: %v", err)
+	}
+}
+
+func TestReasoningPersistsAndRejectsStaleModel(t *testing.T) {
+	root := t.TempDir()
+	m, err := New(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := m.Create(t.TempDir(), "one/model", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = m.Submit(s.ID, "id", "hello", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err = m.SetReasoning(s.ID, "one/model", "high"); err != nil {
+		t.Fatal(err)
+	}
+	if err = m.SetReasoning(s.ID, "other/model", "low"); err == nil {
+		t.Fatal("stale model accepted")
+	}
+	if err = m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m, err = New(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	s, err = m.Get(s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Reasoning != "high" {
+		t.Fatalf("reasoning=%q", s.Reasoning)
+	}
+}

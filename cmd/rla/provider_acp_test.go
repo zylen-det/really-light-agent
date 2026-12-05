@@ -1,0 +1,434 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"really-light-agent/internal/acp"
+	"really-light-agent/internal/engine"
+	"really-light-agent/internal/session"
+	"really-light-agent/internal/tools"
+	"really-light-agent/internal/tui"
+	"strings"
+	"testing"
+)
+
+func TestProviderMutationAuthAndCredentialRevoke(t *testing.T) {
+	root := t.TempDir()
+	cat, e := engine.OpenCatalog(root)
+	if e != nil {
+		t.Fatal(e)
+	}
+	creds, e := engine.OpenCredentials(root)
+	if e != nil {
+		t.Fatal(e)
+	}
+	p := &providerExtension{catalog: cat, creds: creds}
+	_, e = p.Handle(context.Background(), acp.Request{Method: "_rla/provider/add", Params: json.RawMessage(`{"id":"x"}`)})
+	if e == nil {
+		t.Fatal("unauthenticated mutation allowed")
+	}
+	p.AllowMutation = true
+	_, e = p.Handle(context.Background(), acp.Request{Method: "_rla/provider/add", Params: json.RawMessage(`{"id":"x","apiKey":"secret"}`)})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = creds.Set("x", "secret"); e != nil {
+		t.Fatal(e)
+	}
+	_, e = p.Handle(context.Background(), acp.Request{Method: "_rla/provider/remove", Params: json.RawMessage(`{"id":"x"}`)})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, ok := creds.Secret("x"); ok {
+		t.Fatal("credential not revoked")
+	}
+}
+
+func TestProviderConnectListsModelsAndStoresCredential(t *testing.T) {
+	var gotKey string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			t.Errorf("models path=%q", r.URL.Path)
+		}
+		gotKey = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"alpha"},{"id":"beta"},{"id":"alpha"}]}`))
+	}))
+	defer srv.Close()
+	root := t.TempDir()
+	cat, e := engine.OpenCatalog(root)
+	if e != nil {
+		t.Fatal(e)
+	}
+	creds, e := engine.OpenCredentials(root)
+	if e != nil {
+		t.Fatal(e)
+	}
+	p := &providerExtension{catalog: cat, creds: creds, AllowMutation: true}
+	params, _ := json.Marshal(map[string]string{
+		"id":       "local",
+		"protocol": "openai-compatible",
+		"baseURL":  srv.URL + "/v1",
+		"apiKey":   "secret",
+	})
+	v, e := p.Handle(context.Background(), acp.Request{Method: "_rla/provider/connect", Params: params})
+	if e != nil {
+		t.Fatal(e)
+	}
+	result, ok := v.(map[string]any)
+	if !ok || gotKey != "Bearer secret" {
+		t.Fatalf("connect result=%#v auth=%q", v, gotKey)
+	}
+	models, ok := result["models"].([]string)
+	if !ok || len(models) != 2 || models[0] != "alpha" || models[1] != "beta" {
+		t.Fatalf("models=%#v", result["models"])
+	}
+	stored, ok := cat.Get("local")
+	if !ok || len(stored.Models) != 2 {
+		t.Fatalf("stored provider=%+v", stored)
+	}
+	if key, ok := creds.Secret("local"); !ok || key != "secret" {
+		t.Fatal("provider credential was not stored")
+	}
+	v, e = p.Handle(context.Background(), acp.Request{Method: "_rla/provider/models"})
+	if e != nil {
+		t.Fatal(e)
+	}
+	allModels := v.(map[string]any)["models"].([]string)
+	found := false
+	for _, model := range allModels {
+		if model == "local/alpha" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("catalog model IDs=%v", allModels)
+	}
+}
+
+func TestProviderConnectRPCRoute(t *testing.T) {
+	modelServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			t.Errorf("models path=%q", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"rpc-model"}]}`))
+	}))
+	defer modelServer.Close()
+
+	root := t.TempDir()
+	m, e := session.New(root, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer m.Close()
+	cat, e := engine.OpenCatalog(root)
+	if e != nil {
+		t.Fatal(e)
+	}
+	creds, e := engine.OpenCredentials(root)
+	if e != nil {
+		t.Fatal(e)
+	}
+	h := acp.NewHandler(m, &providerExtension{catalog: cat, creds: creds, AllowMutation: true})
+	acpServer := httptest.NewServer(acp.NewServer(h, acp.Auth{}))
+	defer acpServer.Close()
+
+	x, e := newRPCClient(context.Background(), "ws"+strings.TrimPrefix(acpServer.URL, "http"), "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer x.Disconnect(context.Background())
+	models, e := x.ProviderConnect(context.Background(), tui.ProviderConfig{
+		ID:       "rpc-provider",
+		Protocol: "openai-compatible",
+		BaseURL:  modelServer.URL + "/v1",
+		APIKey:   "rpc-secret",
+	})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(models) != 1 || models[0] != "rpc-model" {
+		t.Fatalf("models=%v", models)
+	}
+}
+
+func TestProviderConnectRPCMethodNotFoundExplainsRestart(t *testing.T) {
+	m, e := session.New(t.TempDir(), nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer m.Close()
+	acpServer := httptest.NewServer(acp.NewServer(acp.NewHandler(m, nil), acp.Auth{}))
+	defer acpServer.Close()
+	x, e := newRPCClient(context.Background(), "ws"+strings.TrimPrefix(acpServer.URL, "http"), "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer x.Disconnect(context.Background())
+	_, e = x.ProviderConnect(context.Background(), tui.ProviderConfig{ID: "stale", Protocol: "openai-compatible", BaseURL: "https://example.com/v1"})
+	if e == nil || !strings.Contains(e.Error(), "does not support provider connection") {
+		t.Fatalf("method-not-found error=%v", e)
+	}
+}
+
+func TestSlashBackendCommands(t *testing.T) {
+	root := t.TempDir()
+	m, e := session.New(root, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer m.Close()
+	s, e := m.Create(root, "model", "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	p := &providerExtension{manager: m, toolset: tools.New(root)}
+	v, e := p.Handle(context.Background(), acp.Request{Method: "_rla/session/compact", Params: json.RawMessage(`{"sessionId":"` + s.ID + `"}`)})
+	if e != nil {
+		t.Fatal(e)
+	}
+	result, ok := v.(map[string]any)
+	if !ok || result["queued"] != true {
+		t.Fatalf("compact result=%#v", v)
+	}
+	v, e = p.Handle(context.Background(), acp.Request{Method: "_rla/ecosystem/list", Params: json.RawMessage(`{"sessionId":"` + s.ID + `","kind":"skill"}`)})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, ok := v.(map[string]any); !ok {
+		t.Fatalf("ecosystem result=%#v", v)
+	}
+}
+
+func TestSlashBackendSessionValidationAndErrorMapping(t *testing.T) {
+	m, e := session.New(t.TempDir(), nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer m.Close()
+	p := &providerExtension{manager: m, toolset: tools.New(t.TempDir())}
+
+	_, e = p.Handle(context.Background(), acp.Request{Method: "_rla/session/compact", Params: json.RawMessage(`{"sessionId":"missing"}`)})
+	var rpcErr *acp.Error
+	if !errors.As(e, &rpcErr) || rpcErr.Code != -32002 {
+		t.Fatalf("compact missing session error=%v", e)
+	}
+
+	_, e = p.Handle(context.Background(), acp.Request{Method: "_rla/ecosystem/list", Params: json.RawMessage(`{}`)})
+	if !errors.As(e, &rpcErr) || rpcErr.Code != acp.InvalidParams {
+		t.Fatalf("list missing session error=%v", e)
+	}
+
+	_, e = p.Handle(context.Background(), acp.Request{Method: "_rla/ecosystem/list", Params: json.RawMessage(`{"sessionId":"missing"}`)})
+	if !errors.As(e, &rpcErr) || rpcErr.Code != -32002 {
+		t.Fatalf("list missing session error=%v", e)
+	}
+
+	p.toolset = nil
+	_, e = p.Handle(context.Background(), acp.Request{Method: "_rla/ecosystem/list", Params: json.RawMessage(`{"sessionId":"missing"}`)})
+	if !errors.As(e, &rpcErr) || rpcErr.Code != acp.InternalError {
+		t.Fatalf("nil toolset error=%v", e)
+	}
+}
+
+func TestModelCatalogOnlyShowsConnectedProviders(t *testing.T) {
+	root := t.TempDir()
+	var template engine.ProviderConfig
+	for _, p := range engine.EmbeddedProviders() {
+		if p.ID == "openai" && len(p.Models) > 0 {
+			template = p
+			break
+		}
+	}
+	if template.ID == "" {
+		t.Fatal("openai template missing")
+	}
+	t.Setenv("RLA_API_KEY_OPENAI", "")
+	legacy := engine.ProviderConfig{ID: "legacy-local", Name: "Legacy local", Protocol: "openai-compatible", BaseURL: "http://localhost:1234/v1", Models: []engine.ModelInfo{{ID: "existing"}}}
+	blob, err := json.Marshal(map[string]engine.ProviderConfig{"openai": template, legacy.ID: legacy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(root, "providers.json"), blob, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := engine.OpenCatalog(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds, err := engine.OpenCredentials(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := providerExtension{catalog: cat, creds: creds}
+	got := p.catalogModelIDs()
+	if len(got) != 1 || got[0] != "legacy-local/existing" {
+		t.Fatalf("unconnected template included: %v", got)
+	}
+	if err = creds.Set("openai", "test-key"); err != nil {
+		t.Fatal(err)
+	}
+	got = p.catalogModelIDs()
+	found := false
+	for _, item := range got {
+		if strings.HasPrefix(item, "openai/") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("previously configured credential not recognized")
+	}
+	if err = cat.Add(engine.ProviderConfig{ID: "keyless", Protocol: "openai-compatible", BaseURL: "https://example.com/v1", Models: []engine.ModelInfo{{ID: "model"}}}); err != nil {
+		t.Fatal(err)
+	}
+	found = false
+	for _, item := range p.catalogModelIDs() {
+		if item == "keyless/model" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("explicit keyless provider excluded")
+	}
+	reloaded, err := engine.OpenCatalog(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg, ok := reloaded.Get("keyless"); !ok || !cfg.Connected {
+		t.Fatal("connection marker was not saved")
+	}
+}
+
+func TestReasoningOptionsAndValidatedSelection(t *testing.T) {
+	root := t.TempDir()
+	cat, err := engine.OpenCatalog(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = cat.Add(engine.ProviderConfig{ID: "custom", Protocol: "openai-compatible", BaseURL: "http://localhost:1234/v1", Models: []engine.ModelInfo{{ID: "supported", Reasoning: true, ReasoningOptions: []string{"low", "high"}}, {ID: "plain"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := session.New(filepath.Join(root, "sessions"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	s, err := mgr.Create(t.TempDir(), "custom/supported", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &providerExtension{catalog: cat, manager: mgr}
+	params, _ := json.Marshal(map[string]string{"sessionId": s.ID})
+	value, err := p.Handle(context.Background(), acp.Request{Method: "_rla/session/reasoning-options", Params: params})
+	if err != nil {
+		t.Fatal(err)
+	}
+	options := value.(map[string]any)["options"].([]string)
+	if len(options) != 2 || options[0] != "low" || options[1] != "high" {
+		t.Fatalf("options=%v", options)
+	}
+	params, _ = json.Marshal(map[string]string{"sessionId": s.ID, "value": "high"})
+	if _, err = p.Handle(context.Background(), acp.Request{Method: "_rla/session/set-reasoning", Params: params}); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ := mgr.Get(s.ID)
+	if snap.Reasoning != "high" {
+		t.Fatalf("reasoning=%q", snap.Reasoning)
+	}
+	params, _ = json.Marshal(map[string]string{"sessionId": s.ID, "value": "unsupported"})
+	if _, err = p.Handle(context.Background(), acp.Request{Method: "_rla/session/set-reasoning", Params: params}); err == nil {
+		t.Fatal("unsupported level accepted")
+	}
+	snap, _ = mgr.Get(s.ID)
+	if snap.Reasoning != "high" {
+		t.Fatal("invalid selection changed session")
+	}
+	if err = mgr.Configure(s.ID, "custom/plain", ""); err != nil {
+		t.Fatal(err)
+	}
+	params, _ = json.Marshal(map[string]string{"sessionId": s.ID})
+	value, err = p.Handle(context.Background(), acp.Request{Method: "_rla/session/reasoning-options", Params: params})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := value.(map[string]any)["options"].([]string); len(got) != 0 {
+		t.Fatalf("unexpected options %v", got)
+	}
+}
+
+func TestReasoningThroughRPCAndModelSwitch(t *testing.T) {
+	root := t.TempDir()
+	cat, err := engine.OpenCatalog(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = cat.Add(engine.ProviderConfig{ID: "custom", Protocol: "openai-compatible", BaseURL: "http://localhost:1234", Models: []engine.ModelInfo{{ID: "one", Reasoning: true, ReasoningOptions: []string{"low", "high"}}, {ID: "two"}}}); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := session.New(filepath.Join(root, "sessions"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	s, err := mgr.Create(t.TempDir(), "custom/one", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := acp.NewHandler(mgr, &providerExtension{catalog: cat, manager: mgr})
+	server := httptest.NewServer(acp.NewServer(h, acp.Auth{}))
+	defer server.Close()
+	x, err := newRPCClient(context.Background(), "ws"+strings.TrimPrefix(server.URL, "http"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer x.Disconnect(context.Background())
+	opts, err := x.ReasoningOptions(context.Background(), s.ID)
+	if err != nil || len(opts) != 2 {
+		t.Fatalf("options=%v error=%v", opts, err)
+	}
+	if err = x.Command(context.Background(), s.ID, "reasoning", "high"); err != nil {
+		t.Fatal(err)
+	}
+	if err = x.Command(context.Background(), s.ID, "model", "custom/two"); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := mgr.Get(s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Model != "custom/two" || snapshot.Reasoning != "" {
+		t.Fatalf("snapshot=%+v", snapshot)
+	}
+}
+
+func TestCatalogConfigOptionsOnlyAdvertiseSupportedReasoning(t *testing.T) {
+	cat, err := engine.OpenCatalog(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = cat.Add(engine.ProviderConfig{ID: "custom", Protocol: "openai-compatible", Models: []engine.ModelInfo{{ID: "supported", ReasoningOptions: []string{"low", "high"}}, {ID: "plain"}}}); err != nil {
+		t.Fatal(err)
+	}
+	options := catalogConfigOptions(cat)
+	unsupported := options(session.Snapshot{Model: "custom/plain"})
+	if len(unsupported) != 1 || unsupported[0]["configId"] != "model" {
+		t.Fatalf("unsupported config=%v", unsupported)
+	}
+	supported := options(session.Snapshot{Model: "custom/supported"})
+	if len(supported) != 2 || supported[1]["configId"] != "reasoning" {
+		t.Fatalf("supported config=%v", supported)
+	}
+	levels := supported[1]["options"].([]map[string]any)
+	if len(levels) != 3 || levels[0]["value"] != "" || levels[1]["value"] != "low" || levels[2]["value"] != "high" {
+		t.Fatalf("levels=%v", levels)
+	}
+}

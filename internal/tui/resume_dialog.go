@@ -1,0 +1,162 @@
+package tui
+
+import (
+	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
+
+	"context"
+	"fmt"
+	"sort"
+
+	"strings"
+	"time"
+)
+
+type resumeDialog struct {
+	open, loading       bool
+	seq                 uint64
+	items               []SessionItem
+	selected            int
+	err                 string
+	row, first, visible int
+	query               textinput.Model
+}
+
+func (d *resumeDialog) matches() []SessionItem {
+	q := strings.ToLower(strings.TrimSpace(d.query.Value()))
+	out := make([]SessionItem, 0, len(d.items))
+	for _, item := range d.items {
+		if searchRank(q, []string{item.Title}, []string{item.ID, item.CWD}) >= 0 {
+			out = append(out, item)
+		}
+	}
+	if q != "" {
+		sort.SliceStable(out, func(i, j int) bool {
+			return searchRank(q, []string{out[i].Title}, []string{out[i].ID, out[i].CWD}) < searchRank(q, []string{out[j].Title}, []string{out[j].ID, out[j].CWD})
+		})
+	}
+	return out
+}
+func relativeTime(t, now time.Time) string {
+	if t.IsZero() {
+		return "时间未知"
+	}
+	d := now.Sub(t)
+	if d < 0 {
+		d = 0
+	}
+	if d < time.Minute {
+		return "刚刚"
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("%d 分钟前", int(d.Minutes()))
+	}
+	if d < 24*time.Hour && now.Local().YearDay() == t.Local().YearDay() && now.Local().Year() == t.Local().Year() {
+		return fmt.Sprintf("%d 小时前", int(d.Hours()))
+	}
+	yesterday := now.Local().AddDate(0, 0, -1)
+	if t.Local().Year() == yesterday.Year() && t.Local().YearDay() == yesterday.YearDay() {
+		return "昨天 " + t.Local().Format("15:04")
+	}
+	return t.Local().Format("2006-01-02 15:04")
+}
+
+type resumeListMsg struct {
+	items      []SessionItem
+	err        error
+	epoch, seq uint64
+}
+
+func newResumeDialog() resumeDialog {
+	return resumeDialog{query: newSelectorInput("filter sessions")}
+}
+func (d *resumeDialog) close() { d.open = false; d.seq++; d.query.Blur() }
+
+func (d *resumeDialog) firstVisible(height int) int {
+	count := height - 12
+	if count < 1 {
+		count = 1
+	}
+	if count > 8 {
+		count = 8
+	}
+	start := d.selected - count + 1
+	if start < 0 {
+		start = 0
+	}
+	return start
+}
+func (m *Model) openResumeDialog() tea.Cmd {
+	d := &m.resumeDialog
+	d.seq++
+	d.open = true
+	d.loading = true
+	d.items = nil
+	d.selected = 0
+	d.err = ""
+	d.query.SetValue("")
+	_ = d.query.Focus()
+	client, _, epoch := m.current()
+	c, ok := client.(SessionListControls)
+	if !ok {
+		d.loading = false
+		d.err = "session listing is unavailable"
+		return nil
+	}
+	if _, ok := client.(SessionControls); !ok {
+		d.loading = false
+		d.err = "session resume is unavailable"
+		return nil
+	}
+	seq := d.seq
+	return func() tea.Msg {
+		items, err := c.ListSessions(context.Background())
+		return resumeListMsg{items: items, err: err, epoch: epoch, seq: seq}
+	}
+}
+func (d *resumeDialog) lines(width, height int) []string {
+	if !d.open {
+		return nil
+	}
+	w, _, lines, line := selectorFrame(width, "Select session", &d.query)
+	switch {
+	case d.loading:
+		lines = append(lines, line("Loading sessions…"))
+	case d.err != "":
+		lines = append(lines, line("Error: "+sanitize(d.err)))
+	case len(d.matches()) == 0:
+		lines = append(lines, line("No sessions found"))
+	default:
+		count := height - 12
+		if count < 1 {
+			count = 1
+		}
+		if count > 8 {
+			count = 8
+		}
+		start := d.firstVisible(height)
+		items := d.matches()
+		end := start + count
+		if end > len(items) {
+			end = len(items)
+		}
+		for i := start; i < end; i++ {
+			item := items[i]
+			marker := "  "
+			if i == d.selected {
+				marker = "› "
+			}
+			title := item.Title
+			if title == "" {
+				title = "（新对话）"
+			}
+			title = clipText(sanitize(title), 30)
+			label := fmt.Sprintf("%s%s  ·  %s  ·  %s", marker, title, relativeTime(item.UpdatedAt, time.Now()), sanitize(item.CWD))
+			if i == d.selected {
+				label = paletteSelectedStyle.Render(label)
+			}
+			lines = append(lines, line(label))
+		}
+	}
+	return append(lines, line(mutedStyle.Render("↑/↓ choose · enter apply · esc cancel")), "╰"+strings.Repeat("─", w-2)+"╯")
+}

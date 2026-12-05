@@ -1,0 +1,25 @@
+# Native tools
+
+Command output over 8 KiB is kept in a workspace-relative `.rla-outputs` file;
+the result includes the byte count and 4 KiB head and tail previews, including
+when the command fails. Smaller outputs are returned inline. `read` limits each
+response to 200 lines or approximately 16 KiB and reports the next `start` line
+or `byte_offset`; `byte_limit` can be used with `byte_offset` for long lines.
+Search output is bounded and reports truncation when the search must be narrowed.
+
+Browser operations use owned, per-session chromedp contexts. Remote attach is
+operator opt-in, restricted to an explicit loopback websocket endpoint, and
+opens a new owned tab without closing the user's browser or other tabs.
+
+The browser `snapshot` action reads page text; `screenshot` saves a PNG under
+the state directory's `screenshots` folder and returns its path. Browser pages
+are not retained across backend restarts, so open the URL again after resuming.
+
+`RLA_BROWSER_HEADED=1` opts into an owned headed Chromium context. `RLA_BROWSER_ATTACH`
+must be a direct `ws://loopback/devtools/browser/...` endpoint with no credentials,
+query, or fragment. Each action honors cancellation and has a 30-second bound.
+
+Set `RLA_SEARCH_URL` to configure a custom search adapter at startup. It receives
+`POST {"query":"...","num_results":N}` and may use `RLA_SEARCH_API_KEY` as
+`X-Api-Key`; HTTPS is required except for loopback HTTP test endpoints, and
+cross-origin redirects are rejected.

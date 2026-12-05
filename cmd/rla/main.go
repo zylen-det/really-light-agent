@@ -1,0 +1,437 @@
+package main
+
+import (
+	tea "charm.land/bubbletea/v2"
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"really-light-agent/internal/acp"
+	"really-light-agent/internal/ecosystem"
+	"really-light-agent/internal/engine"
+	"really-light-agent/internal/session"
+	"really-light-agent/internal/tools"
+	"really-light-agent/internal/tui"
+	rtmetrics "runtime/metrics"
+	"strings"
+	"syscall"
+	"time"
+)
+
+func stateRoot() string {
+	if x := os.Getenv("RLA_STATE"); x != "" {
+		return x
+	}
+	if x := os.Getenv("XDG_STATE_HOME"); x != "" {
+		return filepath.Join(x, "rla")
+	}
+	h, _ := os.UserHomeDir()
+	return filepath.Join(h, ".local", "state", "rla")
+}
+func runtime(root string, ecoPath string) (*session.Manager, *tools.Set, error) {
+	ts := tools.New(root)
+	if ecoPath != "" {
+		var cfg struct {
+			Skills  []string              `json:"skills"`
+			Plugins []ecosystem.Plugin    `json:"plugins"`
+			MCP     []ecosystem.MCPServer `json:"mcp"`
+		}
+		b, e := os.ReadFile(ecoPath)
+		if e != nil {
+			_ = ts.Close()
+			return nil, nil, e
+		}
+		if e = json.Unmarshal(b, &cfg); e != nil {
+			_ = ts.Close()
+			return nil, nil, e
+		}
+		ts.Configure(cfg.Skills, cfg.Plugins, cfg.MCP)
+	}
+	r := engine.New(root, engine.Config{Tools: ts.Tools})
+	m, e := session.New(filepath.Join(root, "sessions"), r)
+	if e != nil {
+		_ = ts.Close()
+		return nil, nil, e
+	}
+	return m, ts, nil
+}
+func main() {
+	fs := flag.NewFlagSet(os.Args[0], flag.ExitOnError)
+	root := fs.String("state", stateRoot(), "state directory")
+	resume := fs.String("resume", "", "session id")
+	model := fs.String("model", "", "provider/model (defaults to the most recently used model)")
+	reasoning := fs.String("reasoning", "", "reasoning mode")
+	jsonOut := fs.Bool("json", false, "emit JSONL")
+	fps := fs.Int("fps", 20, "TUI streaming refresh rate (1-120)")
+	listen := fs.String("listen", "127.0.0.1:0", "serve address")
+	connect := fs.String("connect", "", "ACP WebSocket URL (use an existing daemon)")
+	ecoConfig := fs.String("ecosystem-config", "", "explicit trusted skills/plugins/MCP JSON")
+	token := fs.String("token", "", "ACP bearer token")
+	tokenFile := fs.String("token-file", "", "read daemon token from mode-0600 file")
+	urlFile := fs.String("url-file", "", "write effective daemon URL to file")
+	tlsCert := fs.String("tls-cert", "", "TLS certificate for remote ACP")
+	tlsKey := fs.String("tls-key", "", "TLS private key for remote ACP")
+	idleTimeout := fs.Duration("idle-timeout", 0, "shutdown daemon after idle duration (zero persists)")
+	stdio := fs.Bool("stdio", false, "serve ACP over stdio")
+	serve := fs.Bool("serve", false, "serve ACP over WebSocket")
+	_ = fs.Parse(os.Args[1:])
+	if p := os.Getenv("RLA_METRICS_FILE"); p != "" {
+		defer writeMetrics(p)
+	}
+	if *tokenFile != "" {
+		b, e := os.ReadFile(*tokenFile)
+		if e != nil {
+			fatal(fmt.Errorf("read token file: %w", e))
+		}
+		*token = strings.TrimSpace(string(b))
+		if *token == "" {
+			fatal(fmt.Errorf("token file is empty"))
+		}
+	}
+	if *token == "" {
+		*token = os.Getenv("RLA_TOKEN")
+	}
+	if a := fs.Args(); len(a) > 0 && a[0] == "provider" {
+		providerCLI(*root, a[1:])
+		return
+	}
+	if a := fs.Args(); len(a) > 0 && a[0] == "plugin" {
+		pluginCommand(*root, a[1:])
+		return
+	}
+	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if *connect != "" && !*serve && !*stdio {
+		if prompt == "" {
+			x, e := newRPCClient(context.Background(), *connect, *token)
+			if e != nil {
+				fatal(e)
+			}
+			id := *resume
+			if id == "" {
+				s, e := x.Create(context.Background(), "", *model, *reasoning)
+				if e != nil {
+					fatal(e)
+				}
+				id = s.ID
+			}
+			if _, e := tea.NewProgram(tui.New(tui.Options{Client: x, SessionID: id, Model: *model, FPS: *fps})).Run(); e != nil {
+				fatal(e)
+			}
+			return
+		}
+		runRemote(*connect, *token, *resume, *model, *reasoning, prompt, *jsonOut)
+		return
+	}
+	if !*serve && !*stdio && prompt != "" {
+		u, t, e := ensureDaemon(*root, *ecoConfig)
+		if e != nil {
+			fatal(e)
+		}
+		runRemote(u, t, *resume, *model, *reasoning, prompt, *jsonOut)
+		return
+	}
+	if !*serve && !*stdio && prompt == "" {
+		u, t, e := ensureDaemon(*root, *ecoConfig)
+		if e != nil {
+			fatal(e)
+		}
+		x, e := newRPCClient(context.Background(), u, t)
+		if e != nil {
+			fatal(e)
+		}
+		var id = *resume
+		if id == "" {
+			s, e := x.Create(context.Background(), "", *model, *reasoning)
+			if e != nil {
+				fatal(e)
+			}
+			id = s.ID
+		}
+		if _, e := tea.NewProgram(tui.New(tui.Options{Client: x, SessionID: id, Model: *model, FPS: *fps})).Run(); e != nil {
+			fatal(e)
+		}
+		return
+	}
+	m, ts, e := runtime(*root, *ecoConfig)
+	if e != nil {
+		fatal(e)
+	}
+	defer ts.Close()
+	defer m.Close()
+	cat, e := engine.OpenCatalog(*root)
+	if e != nil {
+		fatal(e)
+	}
+	creds, e := engine.OpenCredentials(*root)
+	if e != nil {
+		fatal(e)
+	}
+	p := &providerExtension{catalog: cat, creds: creds, AllowMutation: *token != "", root: *root, manager: m, toolset: ts}
+	h := acp.NewHandler(m, p)
+	rh := h.(*acp.RuntimeHandler)
+	defer rh.Standard.Close()
+	rh.Standard.ConfigOptions = catalogConfigOptions(cat)
+	rh.Standard.DefaultModel = p.defaultModel
+	if *stdio {
+		if e := acp.ServeStdio(context.Background(), os.Stdin, os.Stdout, rh.Standard); e != nil {
+			fatal(e)
+		}
+		return
+	}
+	if *serve {
+		serveCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		auth := acp.Auth{Token: *token, Remote: *token != ""}
+		var e error
+		if *tlsCert != "" || *tlsKey != "" {
+			if *tlsCert == "" || *tlsKey == "" {
+				fatal(fmt.Errorf("--tls-cert and --tls-key must be used together"))
+			}
+			e = acp.ListenAndServeTLS(serveCtx, *listen, *tlsCert, *tlsKey, h, auth)
+		} else if *urlFile != "" {
+			e = acp.ListenAndServeReady(serveCtx, *listen, h, auth, func(addr string) { _ = os.WriteFile(*urlFile, []byte("ws://"+addr), 0600) })
+		} else if *idleTimeout > 0 {
+			e = acp.ListenAndServeIdle(serveCtx, *listen, h, auth, *idleTimeout, m.Busy)
+		} else {
+			e = acp.ListenAndServe(serveCtx, *listen, h, auth)
+		}
+		if e != nil && e.Error() != "http: Server closed" {
+			if *urlFile != "" {
+				_ = os.Remove(*urlFile)
+			}
+			fatal(e)
+		}
+		if *urlFile != "" {
+			_ = os.Remove(*urlFile)
+		}
+		return
+	}
+	if prompt == "" {
+		fmt.Fprintln(os.Stderr, "usage: rla [--resume ID] [--json] prompt")
+		return
+	}
+	var id string
+	if *resume != "" {
+		id = *resume
+	} else {
+		s, e := m.Create("", *model, *reasoning)
+		if e != nil {
+			fatal(e)
+		}
+		id = s.ID
+	}
+	_, ch, closeFn, e := m.Subscribe(id, 0)
+	if e != nil {
+		fatal(e)
+	}
+	defer closeFn()
+	tid, e := m.Submit(id, "cli-"+fmt.Sprint(time.Now().UnixNano()), prompt, "")
+	if e != nil {
+		fatal(e)
+	}
+	for ev := range ch {
+		if ev.TurnID != "" && ev.TurnID != tid {
+			continue
+		}
+		if *jsonOut {
+			b, _ := json.Marshal(ev)
+			fmt.Println(string(b))
+		} else if ev.Text != "" && (ev.Type == "delta" || ev.Type == "text" || ev.Type == "message") {
+			fmt.Print(ev.Text)
+		}
+		if ev.Type == "permission" {
+			// Headless mode never blocks waiting for an unsafe tool approval.
+			var p struct {
+				ID string `json:"id"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			if p.ID != "" {
+				_ = m.ResolvePermission(id, p.ID, false)
+			}
+		}
+		if ev.Type == "turn_end" && ev.TurnID == tid {
+			if !*jsonOut {
+				fmt.Println()
+			}
+			return
+		}
+	}
+}
+
+func writeMetrics(path string) {
+	samples := []rtmetrics.Sample{{Name: "/gc/cycles/total:gc-cycles"}, {Name: "/gc/heap/allocs:bytes"}, {Name: "/memory/classes/heap/objects:bytes"}, {Name: "/memory/classes/total:bytes"}}
+	rtmetrics.Read(samples)
+	out := map[string]any{}
+	for _, s := range samples {
+		switch s.Value.Kind() {
+		case rtmetrics.KindUint64:
+			out[s.Name] = s.Value.Uint64()
+		case rtmetrics.KindFloat64:
+			out[s.Name] = s.Value.Float64()
+		}
+	}
+	b, _ := json.Marshal(out)
+	_ = os.WriteFile(path, b, 0600)
+}
+func fatal(e error) { fmt.Fprintln(os.Stderr, "rla:", e); os.Exit(1) }
+
+func runRemote(url, token, resume, model, reasoning, prompt string, jsonOut bool) {
+	x, e := newRPCClient(context.Background(), url, token)
+	if e != nil {
+		fatal(e)
+	}
+	var id string
+	if resume != "" {
+		id = resume
+	} else {
+		s, e := x.Create(context.Background(), "", model, reasoning)
+		if e != nil {
+			fatal(e)
+		}
+		id = s.ID
+	}
+	if !jsonOut {
+		fmt.Fprintln(os.Stderr, "session:", id)
+	}
+	before, _ := x.Get(context.Background(), id)
+	ch, e := x.Subscribe(context.Background(), id, before.Seq)
+	if e != nil {
+		fatal(e)
+	}
+	tid, e := x.PromptID(context.Background(), id, prompt)
+	if e != nil {
+		fatal(e)
+	}
+	started := false
+	completed := false
+	for ev := range ch {
+		if ev.Type == "permission" {
+			var p struct {
+				ID string `json:"id"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			if p.ID == "" {
+				p.ID = ev.Text
+			}
+			_ = x.Permission(context.Background(), id, p.ID, false)
+			continue
+		}
+		if ev.TurnID == tid {
+			started = true
+		} else if !(started && ev.Type == "turn_end") {
+			continue
+		}
+		if jsonOut {
+			b, _ := json.Marshal(ev)
+			fmt.Println(string(b))
+		} else if ev.Text != "" && (ev.Type == "delta" || ev.Type == "text") {
+			fmt.Print(ev.Text)
+		}
+		if ev.Type == "turn_end" && (tid == "" || ev.TurnID == tid) {
+			if !jsonOut {
+				fmt.Println()
+			}
+			var status struct {
+				Status string `json:"status"`
+			}
+			_ = json.Unmarshal(ev.Data, &status)
+			if status.Status != "" && status.Status != "completed" {
+				os.Exit(1)
+			}
+			completed = true
+			return
+		}
+	}
+	if !completed {
+		fatal(fmt.Errorf("session stream ended before turn completed"))
+	}
+}
+
+func providerCommand(root string, args []string) {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: rla provider add|list|remove|refresh")
+		return
+	}
+	cat, e := engine.OpenCatalog(root)
+	if e != nil {
+		fatal(e)
+	}
+	creds, e := engine.OpenCredentials(root)
+	if e != nil {
+		fatal(e)
+	}
+	switch args[0] {
+	case "refresh":
+		added, err := cat.Refresh(context.Background())
+		if err != nil {
+			fatal(err)
+		}
+		fmt.Printf("restored %d embedded provider entries (offline)\n", added)
+	case "list":
+		for _, p := range cat.List() {
+			fmt.Printf("%s\t%s\t%s\n", p.ID, p.Protocol, p.BaseURL)
+		}
+	case "remove":
+		if len(args) < 2 {
+			fatal(fmt.Errorf("provider remove requires id"))
+		}
+		if e = cat.Remove(args[1]); e == nil {
+			e = creds.Delete(args[1])
+		}
+		if e != nil {
+			fatal(e)
+		}
+	case "add":
+		f := flag.NewFlagSet("provider add", flag.ExitOnError)
+		id := f.String("id", "", "provider id")
+		proto := f.String("protocol", "openai-compatible", "protocol")
+		base := f.String("base-url", "", "base URL")
+		model := f.String("model", "", "model id")
+		keyStdin := f.Bool("key-stdin", false, "read API key from stdin")
+		_ = f.Parse(args[1:])
+		if *id == "" {
+			fatal(fmt.Errorf("provider add requires --id"))
+		}
+		if *model == "" {
+			*model = "default"
+		}
+		if e = cat.Add(engine.ProviderConfig{ID: *id, Name: *id, Protocol: *proto, BaseURL: *base, Models: []engine.ModelInfo{{ID: *model}}}); e == nil {
+			if k := os.Getenv("RLA_API_KEY"); k != "" {
+				if e = creds.Set(*id, k); e != nil {
+					fatal(e)
+				}
+			}
+			if *keyStdin {
+				b, _ := io.ReadAll(os.Stdin)
+				e = creds.Set(*id, strings.TrimSpace(string(b)))
+			}
+		}
+		if e != nil {
+			fatal(e)
+		}
+	}
+}
+
+func pluginCommand(root string, args []string) {
+	if len(args) == 0 || args[0] != "install" {
+		fatal(fmt.Errorf("usage: rla plugin install --source PATH_OR_HTTPS_URL [--name NAME]"))
+	}
+	f := flag.NewFlagSet("plugin install", flag.ExitOnError)
+	source := f.String("source", "", "local directory or HTTPS git URL")
+	name := f.String("name", "", "plugin name")
+	_ = f.Parse(args[1:])
+	if *source == "" {
+		fatal(fmt.Errorf("plugin install requires --source"))
+	}
+	m := ecosystem.New(root)
+	req := session.Request{Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}
+	p, e := m.InstallPlugin(context.Background(), req, *source, *name)
+	if e != nil {
+		fatal(e)
+	}
+	fmt.Printf("installed %s\n", p.Name)
+}

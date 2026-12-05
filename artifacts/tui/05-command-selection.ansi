@@ -1,0 +1,17 @@
+[>4m[?1049h[?5W[?2004h]2;rla[>4;2m[>1u[?u[1 q[H[2J[1mrla[m · session 83cf0812  ● connected[22d╰─[K
+TPS —  ·  TTFT —  ·  Context —
+ctrl+k commands · ctrl+t expand tools · ctrl+c cancel · ↑↓ scroll · shift+enter newline · enter sen[?7ld[?7h[22;4H[?25h[?25l[H
+› sample prompt[77X[22;4H[?25h[?25l[4dhello▍[22;4H[?25h[?25l[4;2Hello hello▍[22;4H[?25h[?25l[4;2Hello hello hello▍[22;4H[?25h[?25l[4;2Hello hello hello hello▍[22;4H[?25h[?25l[4;2Hello hello hello hello hello▍[22;4H[?25h[?25l[4;2Hello hello hello hello hello hello▍[22;4H[?25h[?25l[4;2Hello hello hello hello hello hello hello▍[22;4H[?25h[?25l[4;2Hello hello hello hello hello hello hello hello▍[22;4H[?25h[?25l[4;2Hello hello hello hello hello hello hello hello hello▍[22;4H[?25h[?25l[4;2Hello hello hello hello hello hello hello hello hello hello▍[22;4H[?25h[?25l[4;2Hello hello hello hello hello hello hello hello hello hello hello▍[22;4H[?25h[?25l[4;2Hello hello hello hello hello hello hello hello hello hello hello hello▍[22;4H[?25h[?25l[4;2Hello hello hello hello hello hello hello hello hello hello hello hello hello▍[22;4H[?25h[?25l[4;2Hello hello hello hello hello hello hello hello hello hello hello hello hello hello▍[22;4H[?25h[?25l[4;2Hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello▍[22;4H[?25h[?25l[4;90H 
+hello▍[22;4H[?25h[?25l[5;6H [23;16H301ms  ·  Context —M[4G[?25h[?25l[7d› read fixture[78X[22;4H[?25h[?25l[9d▸ read · done[79X[22;4H[?25h[?25l[11dhello▍[22;4H[?25h[?25l[11;2Hello hello▍[22;4H[?25h[?25l[11;2Hello hello hello▍[22;4H[?25h[?25l[11;2Hello hello hello hello▍[22;4H[?25h[?25l[11;2Hello hello hello hello hello▍[22;4H[?25h[?25l[11;2Hello hello hello hello hello hello▍[22;4H[?25h[?25l[11;2Hello hello hello hello hello hello hello▍[22;4H[?25h[?25l[11;2Hello hello hello hello hello hello hello hello▍[22;4H[?25h[?25l[11;2Hello hello hello hello hello hello hello hello hello▍[22;4H[?25h[?25l[11;2Hello hello hello hello hello hello hello hello hello hello▍[22;4H[?25h[?25l[11;2Hello hello hello hello hello hello hello hello hello hello hello▍[22;4H[?25h[?25l[11;2Hello hello hello hello hello hello hello hello hello hello hello hello▍[22;4H[?25h[?25l[11;2Hello hello hello hello hello hello hello hello hello hello hello hello hello▍[22;4H[?25h[?25l[11;2Hello hello hello hello hello hello hello hello hello hello hello hello hello hello▍[22;4H[?25h[?25l[11;2Hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello▍[22;4H[?25h[?25l[11;90H 
+hello▍[22;4H[?25h[?25l[12;6H [23;18H3mM[4G[?25h[?25l[8A› sample prompt[77X[22;4H[?25h[?25l[0 q[2;15r[15;1H[2S[1;24r[1;23H · commands  ● connected[13d[1m╭─ Commands  /[m
+│› /new        start a fresh session[K
+│  /resume     resume another session[K
+│  /fork       branch the current session
+│  /tree       show session history
+│  /jumpto     jump to a history position
+│  /model      change the active model
+│  /reasoning  change reasoning effort
+╰─ ↑/↓ choose · enter run · tab insert · esc close
+[4G/
+
+↑↓ choose · enter run · tab insert · esc close[K[2;12r[12;1H[2S[1;24r[12;1H▸ read · done[79X
