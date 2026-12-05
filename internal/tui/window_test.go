@@ -2,6 +2,8 @@ package tui
 
 import (
 	"context"
+	"github.com/mattn/go-runewidth"
+	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
@@ -49,5 +51,31 @@ func TestInitialWindowLoadsInOneUpdateAndResumesLive(t *testing.T) {
 	m.Update(msg)
 	if m.blocks[3].text != "partial live tail" || m.after != 102 {
 		t.Fatalf("live state: %+v after=%d", m.blocks[3], m.after)
+	}
+}
+
+func TestTranscriptUsesTerminalWidthForLiveAndHistory(t *testing.T) {
+	m := New(Options{})
+	m.width = 80
+	m.applyEvent(session.Event{Seq: 10, Type: "message", Role: "user", Text: "live"})
+	m.past = New(Options{})
+	m.past.applyEvent(session.Event{Seq: 1, Type: "message", Role: "user", Text: "past"})
+	m.pastConnectLive = true
+	for _, width := range []int{80, 100} {
+		m.width = width
+		rows := m.transcriptWithPermission()
+		count := 0
+		for _, row := range rows {
+			plain := stripANSI(row)
+			if strings.Contains(plain, "live") || strings.Contains(plain, "past") {
+				count++
+				if got := runewidth.StringWidth(plain); got != width {
+					t.Fatalf("width=%d got=%d row=%q", width, got, plain)
+				}
+			}
+		}
+		if count != 2 {
+			t.Fatalf("missing rows: %q", rows)
+		}
 	}
 }

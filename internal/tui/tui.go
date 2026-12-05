@@ -686,7 +686,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
 			}
 		}
-		if v.Button == tea.MouseLeft && v.X >= 0 && v.X < m.contentWidth() && !d.open && !m.jumptoDialog.open && !m.providerDialog.open && !m.modelDialog.open && !m.connectDialog.open && !m.palette.open {
+		if v.Button == tea.MouseLeft && v.X >= 0 && v.X < m.width && !d.open && !m.jumptoDialog.open && !m.providerDialog.open && !m.modelDialog.open && !m.connectDialog.open && !m.palette.open {
 			if key, ok := m.toolClickRows[v.Y]; ok {
 				target := m
 				if m.toolClickPast[v.Y] && m.past != nil {
@@ -1669,7 +1669,7 @@ func (m *Model) scroll(delta int) tea.Cmd {
 }
 
 func (m *Model) contentWidth() int {
-	width := m.width - 8
+	width := m.width
 	if width < 16 {
 		width = 16
 	}
