@@ -171,7 +171,7 @@ func TestCodexModelUsesFantasyToolLoop(t *testing.T) {
 			t.Errorf("second request lacks tool result: %s", data)
 		}
 		events := []string{}
-		if calls == 1 {
+		if calls <= 33 {
 			events = []string{
 				`event: response.output_item.added\ndata: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup","status":"in_progress","arguments":""}}\n\n`,
 				`event: response.function_call_arguments.delta\ndata: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{}"}\n\n`,
@@ -184,8 +184,9 @@ func TestCodexModelUsesFantasyToolLoop(t *testing.T) {
 				`event: response.output_item.done\ndata: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"done","annotations":[]}]}}\n\n`,
 			}
 		}
-		events = append(events, `event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"gpt-5","output":[],"usage":{"input_tokens":10,"output_tokens":3,"total_tokens":13,"input_tokens_details":{"cached_tokens":0},"output_tokens_details":{"reasoning_tokens":0}}}}\n\n`)
+		events = append(events, `event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"gpt-5","output":[],"usage":{"input_tokens":10,"output_tokens":3,"total_tokens":13,"input_tokens_details":{"cached_tokens":8},"output_tokens_details":{"reasoning_tokens":0}}}}\n\n`)
 		body := strings.ReplaceAll(strings.Join(events, ""), `\n`, "\n")
+		body = strings.ReplaceAll(body, "call_1", fmt.Sprintf("call_%d", calls))
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 	})}}
 	p, err := openai.New(openai.WithAPIKey("unused"), openai.WithBaseURL(codexResponsesURL), openai.WithHTTPClient(mock), openai.WithUseResponsesAPI(), openai.WithResponsesAPIFunc(func(string) bool { return true }))
@@ -205,15 +206,19 @@ func TestCodexModelUsesFantasyToolLoop(t *testing.T) {
 		return []fantasy.AgentTool{tool}, nil
 	}})
 	var text strings.Builder
+	var usage Usage
 	err = runner.Run(context.Background(), session.Request{Model: "codex/gpt-5", Prompt: "go"}, func(e session.Event) {
 		if e.Type == "delta" {
 			text.WriteString(e.Text)
+		}
+		if e.Type == "usage" {
+			_ = json.Unmarshal(e.Data, &usage)
 		}
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !toolCalled || text.String() != "done" || calls != 2 {
+	if !toolCalled || text.String() != "done" || calls != 34 || usage.ContextUsed != 10 {
 		t.Fatalf("tool=%v text=%q calls=%d", toolCalled, text.String(), calls)
 	}
 }

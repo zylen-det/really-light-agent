@@ -7,10 +7,43 @@ import (
 	"fmt"
 	codexauth "github.com/joeychilson/openresponses/codex"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 )
+
+// Read the CLI's model metadata; do not guess limits when it is unavailable.
+func codexCachedContextWindow(model string) int64 {
+	root := os.Getenv("CODEX_HOME")
+	if root == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return 0
+		}
+		root = filepath.Join(home, ".codex")
+	}
+	data, err := os.ReadFile(filepath.Join(root, "models_cache.json"))
+	if err != nil {
+		return 0
+	}
+	var cache struct {
+		Models []struct {
+			Slug          string `json:"slug"`
+			ContextWindow int64  `json:"context_window"`
+		} `json:"models"`
+	}
+	if json.Unmarshal(data, &cache) != nil {
+		return 0
+	}
+	for _, entry := range cache.Models {
+		if entry.Slug == model && entry.ContextWindow > 0 {
+			return entry.ContextWindow
+		}
+	}
+	return 0
+}
 
 // codexClient uses the Codex app-server protocol for model discovery and
 // credential refresh; model requests use the Fantasy provider adapter.

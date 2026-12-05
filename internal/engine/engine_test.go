@@ -267,6 +267,10 @@ func TestForcedContextCompactionAfterOneExchange(t *testing.T) {
 func TestReasoningUsesConfiguredCompatibleProtocol(t *testing.T) {
 	var requests []map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Error(err)
@@ -301,5 +305,52 @@ func TestReasoningUsesConfiguredCompatibleProtocol(t *testing.T) {
 	}
 	if _, ok := requests[1]["reasoning_effort"]; ok {
 		t.Fatalf("unsupported model got effort: %+v", requests[1])
+	}
+}
+
+type captureSummaryModel struct {
+	fantasy.LanguageModel
+	prompt string
+}
+
+func (m *captureSummaryModel) Generate(_ context.Context, call fantasy.Call) (*fantasy.Response, error) {
+	for _, msg := range call.Prompt {
+		for _, part := range msg.Content {
+			if text, ok := part.(fantasy.TextPart); ok {
+				m.prompt += text.Text
+			}
+		}
+	}
+	return &fantasy.Response{Content: fantasy.ResponseContent{fantasy.TextContent{Text: "summary"}}, FinishReason: fantasy.FinishReasonStop}, nil
+}
+
+func TestCompactionKeepsOriginalAndActiveRequests(t *testing.T) {
+	history := []session.Message{{Role: "user", Text: "original task"}, {Role: "assistant", Text: strings.Repeat("large tool output ", 4000)}, {Role: "user", Text: "active selector request"}, {Role: "assistant", Text: strings.Repeat("recent activity ", 4000)}}
+	_, compacted, _, dropped := contextMessages(history, "follow up", 100, false)
+	if !compacted {
+		t.Fatal("expected compaction")
+	}
+	model := &captureSummaryModel{}
+	if _, err := summarize(context.Background(), model, dropped); err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{"original task", "active selector request"} {
+		if !strings.Contains(model.prompt, text) {
+			t.Fatalf("summary prompt lost %q", text)
+		}
+	}
+}
+
+func TestCodexContextWindowUsesLocalModelCache(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("CODEX_HOME", root)
+	if err := os.WriteFile(filepath.Join(root, "models_cache.json"), []byte(`{"models":[{"slug":"example","context_window":272000}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := codexCachedContextWindow("example"); got != 272000 {
+		t.Fatalf("context window = %d", got)
+	}
+	if got := codexCachedContextWindow("unknown"); got != 0 {
+		t.Fatalf("unknown window = %d", got)
 	}
 }

@@ -395,17 +395,15 @@ type Config struct {
 }
 
 type Runner struct {
-	factory    ModelFactory
-	tools      ToolFactory
-	maxHistory int
-	catalog    *Catalog
+	factory     ModelFactory
+	tools       ToolFactory
+	maxHistory  int
+	catalog     *Catalog
+	credentials *CredentialStore
 }
 
 func New(root string, cfg Config) *Runner {
 	max := cfg.MaxHistoryChars
-	if max <= 0 {
-		max = 120000
-	}
 	if cfg.Credentials == nil {
 		cfg.Credentials, _ = OpenCredentials(root)
 	}
@@ -415,7 +413,7 @@ func New(root string, cfg Config) *Runner {
 	if cfg.Factory == nil {
 		cfg.Factory = DefaultFactory(cfg.Credentials, cfg.Catalog)
 	}
-	return &Runner{factory: cfg.Factory, tools: cfg.Tools, maxHistory: max, catalog: cfg.Catalog}
+	return &Runner{factory: cfg.Factory, tools: cfg.Tools, maxHistory: max, catalog: cfg.Catalog, credentials: cfg.Credentials}
 }
 
 // DefaultFactory lazily creates Fantasy providers. A missing key is allowed
@@ -546,8 +544,10 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 	contextMax := int64(0)
 	maxOutput := int64(0)
 	protocol := ""
+	var providerConfig ProviderConfig
 	if r.catalog != nil {
 		if cp, ok := r.catalog.Get(provider); ok {
+			providerConfig = cp
 			protocol = cp.Protocol
 			for _, mi := range cp.Models {
 				if mi.ID == modelName {
@@ -557,6 +557,24 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 				}
 			}
 		}
+	}
+	var discoverContext func() int64
+	if contextMax == 0 && providerConfig.BaseURL != "" && (protocol == "openai-compatible" || protocol == "llamacpp" || protocol == "llama.cpp") {
+		key := ""
+		if r.credentials != nil {
+			key, _ = r.credentials.Secret(provider)
+		}
+		discoverContext = func() int64 { return discoverCompatibleContext(ctx, providerConfig.BaseURL, modelName, key) }
+		contextMax = discoverContext()
+	}
+	if strings.EqualFold(provider, "codex") && contextMax == 0 {
+		name := modelName
+		if name == "default" {
+			if resolved, e := codexDefaultModel(ctx); e == nil {
+				name = resolved
+			}
+		}
+		contextMax = codexCachedContextWindow(name)
 	}
 	providerOptions := reasoningProviderOptions(reasoningProtocol(provider, protocol), req.Reasoning)
 	if req.Reasoning != "" && !strings.EqualFold(provider, "codex") {
@@ -573,53 +591,64 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 		}
 	}
 	if contextMax > 0 {
-		cap := contextMax * 4
-		reserve := maxOutput * 4
-		if reserve <= 0 {
-			reserve = 16000
-		}
-		if cap-reserve > 10000 && cap-reserve < int64(maxChars) {
-			maxChars = int(cap - reserve)
+		budget := contextInputBudget(contextMax, maxOutput) * 4
+		if budget > 0 && (maxChars <= 0 || budget < int64(maxChars)) {
+			maxChars = int(budget)
 		}
 	}
-	msgs, compacted, summary, dropped := contextMessages(req.History, req.Prompt, maxChars, req.ForceCompact)
+	if maxChars <= 0 {
+		maxChars = 120000
+	}
+	msgs, msgSeqs, compacted, summary, dropped, start := contextMessagesDetailed(req.History, req.Prompt, req.PromptSeq, maxChars, req.ForceCompact)
 	digest := summaryDigest(dropped)
 	revisions := newRevisionState(msgs, req.CWD)
 	if req.ReadRevision == nil {
 		req.ReadRevision = revisions.Read
 	}
 	if compacted {
+		newSummary := false
 		if persisted := persistedSummary(req.History, digest); persisted != "" {
 			summary = persisted
-		} else if generated, e := summarize(ctx, lm, dropped); e == nil && generated != "" {
-			summary = generated
 		} else {
-			summary += " Summary unavailable."
+			newSummary = true
+			emit(session.Event{Type: "status", Text: "Compacting context…"})
+			if generated, e := summarize(ctx, lm, dropped); e == nil && generated != "" {
+				summary = compactUserRequests(req.History) + "\n\n" + generated
+			} else {
+				summary += "\n" + compactUserRequests(req.History)
+			}
 		}
 		// Keep the durable event separate from the model view, then include the
 		// resolved digest in the compacted prompt.  The original history remains
 		// untouched while the model still receives the decisions from the
 		// omitted prefix on every subsequent step.
 		summaryText := "[context-summary digest=" + digest + "] " + summary
-		emit(session.Event{Type: "summary", Text: summaryText})
+		if newSummary {
+			var covered uint64
+			if start > 0 {
+				covered = req.History[start-1].Seq
+			}
+			emit(session.Event{Type: "summary", Text: summaryText, Data: mustJSON(map[string]uint64{"covered_seq": covered})})
+		}
 		msgs = append([]fantasy.Message{{Role: fantasy.MessageRoleSystem, Content: []fantasy.MessagePart{fantasy.TextPart{Text: summaryText}}}}, msgs...)
+		msgSeqs = append([]uint64{0}, msgSeqs...)
 	}
 	if r.tools != nil {
 		ts, e := r.tools(ctx, req)
 		if e != nil {
 			return e
 		}
-		agent := fantasy.NewAgent(lm, fantasy.WithTools(ts...), fantasy.WithStopConditions(fantasy.StepCountIs(32)))
-		return r.stream(ctx, agent, req, msgs, contextMax, maxOutput, providerOptions, revisions, emit)
+		agent := fantasy.NewAgent(lm, fantasy.WithTools(ts...))
+		return r.stream(ctx, agent, req, msgs, msgSeqs, contextMax, maxOutput, providerOptions, revisions, discoverContext, emit)
 	}
-	return r.stream(ctx, fantasy.NewAgent(lm, fantasy.WithStopConditions(fantasy.StepCountIs(32))), req, msgs, contextMax, maxOutput, providerOptions, revisions, emit)
+	return r.stream(ctx, fantasy.NewAgent(lm), req, msgs, msgSeqs, contextMax, maxOutput, providerOptions, revisions, discoverContext, emit)
 }
 
 func summaryDigest(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:8]) }
 func persistedSummary(history []session.Message, digest string) string {
 	for i := len(history) - 1; i >= 0; i-- {
 		prefix := "[context-summary digest=" + digest + "] "
-		if history[i].Role == "assistant" && strings.HasPrefix(history[i].Text, prefix) {
+		if (history[i].Role == "assistant" || history[i].Role == "system") && strings.HasPrefix(history[i].Text, prefix) {
 			return strings.TrimSpace(strings.TrimPrefix(history[i].Text, prefix))
 		}
 	}
@@ -648,13 +677,33 @@ func reasoningProviderOptions(provider, reasoning string) fantasy.ProviderOption
 	}
 }
 
-func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, req session.Request, msgs []fantasy.Message, contextMax, maxOutput int64, providerOptions fantasy.ProviderOptions, revisions *revisionState, emit func(session.Event)) error {
+func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, req session.Request, msgs []fantasy.Message, msgSeqs []uint64, contextMax, maxOutput int64, providerOptions fantasy.ProviderOptions, revisions *revisionState, discoverContext func() int64, emit func(session.Event)) error {
 	var mu sync.Mutex
 	var metricMu sync.Mutex
 	started := time.Now()
 	var first time.Time
 	var steerHistory []fantasy.Message
 	providerUsage := false
+	compaction := &stepCompaction{initialSeqs: msgSeqs}
+	type reasoningPart struct {
+		id, text string
+		started  time.Time
+	}
+	reasoningParts := make(map[string]*reasoningPart)
+	reasoningSeq := 0
+	var stepReasoningIDs []string
+	startReasoning := func(id string) *reasoningPart {
+		reasoningSeq++
+		part := &reasoningPart{id: fmt.Sprint(reasoningSeq), started: time.Now().UTC()}
+		reasoningParts[id] = part
+		stepReasoningIDs = append(stepReasoningIDs, part.id)
+		emit(session.Event{Type: "reasoning_start", Timestamp: &part.started, Data: raw(map[string]string{"id": part.id})})
+		return part
+	}
+	finishReasoning := func(part *reasoningPart) {
+		ended := time.Now().UTC()
+		emit(session.Event{Type: "reasoning_end", Text: part.text, Timestamp: &ended, Data: mustJSON(map[string]any{"id": part.id, "startedAt": part.started, "endedAt": ended})})
+	}
 	steers := func() []fantasy.Message {
 		if req.DrainSteer == nil {
 			return nil
@@ -692,6 +741,33 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, req session.Re
 			emit(session.Event{Type: "delta", Text: text})
 			return nil
 		},
+		OnReasoningStart: func(id string, initial fantasy.ReasoningContent) error {
+			part := startReasoning(id)
+			if initial.Text != "" {
+				part.text = initial.Text
+				emit(session.Event{Type: "reasoning_delta", Text: initial.Text, Data: raw(map[string]string{"id": part.id})})
+			}
+			return nil
+		},
+		OnReasoningDelta: func(id, text string) error {
+			part := reasoningParts[id]
+			if part == nil {
+				part = startReasoning(id)
+			}
+			part.text += text
+			emit(session.Event{Type: "reasoning_delta", Text: text, Data: raw(map[string]string{"id": part.id})})
+			return nil
+		},
+		OnReasoningEnd: func(id string, reasoning fantasy.ReasoningContent) error {
+			if part := reasoningParts[id]; part != nil {
+				if reasoning.Text != "" {
+					part.text = reasoning.Text
+				}
+				finishReasoning(part)
+				delete(reasoningParts, id)
+			}
+			return nil
+		},
 		OnToolInputStart: func(id, name string) error {
 			emit(session.Event{Type: "tool_start", Text: name, Data: raw(map[string]string{"id": id, "name": name})})
 			return nil
@@ -705,6 +781,10 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, req session.Re
 			return nil
 		},
 		OnStreamFinish: func(u fantasy.Usage, _ fantasy.FinishReason, _ fantasy.ProviderMetadata) error {
+			if contextMax == 0 && discoverContext != nil {
+				contextMax = discoverContext()
+				discoverContext = nil
+			}
 			metricMu.Lock()
 			if first.IsZero() {
 				first = started
@@ -720,10 +800,17 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, req session.Re
 			metricMu.Lock()
 			known := providerUsage
 			metricMu.Unlock()
-			emit(session.Event{Type: "usage", Data: mustJSON(Usage{Input: u.InputTokens, Output: u.OutputTokens, Total: u.TotalTokens, Reasoning: u.ReasoningTokens, CacheRead: u.CacheReadTokens, CacheWrite: u.CacheCreationTokens, TTFTMS: f.Sub(s).Milliseconds(), TPS: tps, ContextUsed: u.InputTokens, ContextMax: contextMax, InputKnown: known && u.InputTokens > 0, OutputKnown: known && u.OutputTokens > 0, ReasoningKnown: known && u.ReasoningTokens > 0, CacheKnown: known && (u.CacheReadTokens > 0 || u.CacheCreationTokens > 0)})})
+			mu.Lock()
+			compaction.lastUsed = u.InputTokens + u.CacheReadTokens + u.CacheCreationTokens
+			mu.Unlock()
+			emit(session.Event{Type: "usage", Data: mustJSON(Usage{Input: u.InputTokens, Output: u.OutputTokens, Total: u.TotalTokens, Reasoning: u.ReasoningTokens, CacheRead: u.CacheReadTokens, CacheWrite: u.CacheCreationTokens, TTFTMS: f.Sub(s).Milliseconds(), TPS: tps, ContextUsed: u.InputTokens + u.CacheReadTokens + u.CacheCreationTokens, ContextMax: contextMax, InputKnown: known && (u.InputTokens > 0 || u.CacheReadTokens > 0 || u.CacheCreationTokens > 0), OutputKnown: known && u.OutputTokens > 0, ReasoningKnown: known && u.ReasoningTokens > 0, CacheKnown: known && (u.CacheReadTokens > 0 || u.CacheCreationTokens > 0)})})
+			if u.ReasoningTokens > 0 && len(stepReasoningIDs) == 1 {
+				emit(session.Event{Type: "reasoning_usage", Data: mustJSON(map[string]any{"id": stepReasoningIDs[0], "tokens": u.ReasoningTokens})})
+			}
 			return nil
 		},
 		OnStepStart: func(int) error {
+			stepReasoningIDs = nil
 			metricMu.Lock()
 			started = time.Now()
 			first = time.Time{}
@@ -733,12 +820,31 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, req session.Re
 		PrepareStep: func(stepCtx context.Context, in fantasy.PrepareStepFunctionOptions) (context.Context, fantasy.PrepareStepResult, error) {
 			mu.Lock()
 			defer mu.Unlock()
-			in.Messages = pruneMessages(in.Messages, contextMax, maxOutput)
-			in.Messages = append(in.Messages, steers()...)
+			steerMessages := steers()
+			view := compaction.view(in.Messages)
+			view = pruneMessages(view, contextMax, maxOutput)
+			view = append(view, steerMessages...)
+			if compaction.needsCompaction(view, contextMax, maxOutput) {
+				compacted, err := compaction.compact(stepCtx, in.Model, in.Messages, req, steerMessages, emit)
+				if err != nil {
+					return stepCtx, fantasy.PrepareStepResult{}, err
+				}
+				if !compacted {
+					return stepCtx, fantasy.PrepareStepResult{}, errors.New("context is nearly full and no earlier messages can be compacted")
+				}
+				view = compaction.view(in.Messages)
+				view = pruneMessages(view, contextMax, maxOutput)
+				view = append(view, steerMessages...)
+			}
+			compaction.lastSize = messageChars(view)
+			in.Messages = view
 			revisions.Set(in.Messages)
 			return stepCtx, fantasy.PrepareStepResult{Model: in.Model, Messages: in.Messages}, nil
 		},
 	})
+	for _, part := range reasoningParts {
+		finishReasoning(part)
+	}
 	if err != nil {
 		return err
 	}
@@ -853,6 +959,11 @@ func raw(v any) json.RawMessage      { b, _ := json.Marshal(v); return b }
 func mustJSON(v any) json.RawMessage { return raw(v) }
 
 func contextMessages(history []session.Message, prompt string, limit int, force bool) ([]fantasy.Message, bool, string, string) {
+	msgs, _, compacted, summary, dropped, _ := contextMessagesDetailed(history, prompt, 0, limit, force)
+	return msgs, compacted, summary, dropped
+}
+
+func contextMessagesDetailed(history []session.Message, prompt string, promptSeq uint64, limit int, force bool) ([]fantasy.Message, []uint64, bool, string, string, int) {
 	var total int
 	for _, m := range history {
 		total += len(m.Text) + len(m.ToolInput) + len(m.ToolName)
@@ -890,10 +1001,11 @@ func contextMessages(history []session.Message, prompt string, limit int, force 
 			b.WriteString(m.Text)
 			b.WriteString("\n")
 		}
-		dropped = b.String()
+		dropped = compactUserRequests(history[:start]) + "\n\n" + b.String()
 		summary = fmt.Sprintf("Earlier conversation context omitted; %d recent messages retained (summary unavailable).", len(history)-start)
 	}
 	msgs := make([]fantasy.Message, 0, len(history)-start+1)
+	var seqs []uint64
 	for _, m := range history[start:] {
 		if m.Role == "tool" && m.ToolID != "" && m.ToolName != "" {
 			msgs = append(msgs, fantasy.Message{Role: fantasy.MessageRoleAssistant, Content: []fantasy.MessagePart{fantasy.ToolCallPart{ToolCallID: m.ToolID, ToolName: m.ToolName, Input: m.ToolInput}}})
@@ -902,6 +1014,7 @@ func contextMessages(history []session.Message, prompt string, limit int, force 
 				output = fantasy.ToolResultOutputContentError{Error: errors.New(m.Text)}
 			}
 			msgs = append(msgs, fantasy.Message{Role: fantasy.MessageRoleTool, Content: []fantasy.MessagePart{fantasy.ToolResultPart{ToolCallID: m.ToolID, Output: output}}})
+			seqs = append(seqs, m.Seq, m.Seq)
 			continue
 		}
 		role := fantasy.MessageRoleUser
@@ -911,23 +1024,66 @@ func contextMessages(history []session.Message, prompt string, limit int, force 
 			role = fantasy.MessageRoleSystem
 		}
 		msgs = append(msgs, fantasy.Message{Role: role, Content: []fantasy.MessagePart{fantasy.TextPart{Text: m.Text}}})
+		seqs = append(seqs, m.Seq)
 	}
 	if prompt != "" {
 		msgs = append(msgs, fantasy.NewUserMessage(prompt))
+		seqs = append(seqs, promptSeq)
 	}
-	return msgs, compacted, summary, dropped
+	return msgs, seqs, compacted, summary, dropped, start
 }
 
 func summarize(ctx context.Context, model fantasy.LanguageModel, dropped string) (string, error) {
 	if len(dropped) > 24000 {
-		dropped = dropped[len(dropped)-24000:]
+		// Retain the explicit user requests at the front and the most recent
+		// activity at the end; tool output in the middle is less useful.
+		dropped = dropped[:12000] + "\n[earlier activity omitted]\n" + dropped[len(dropped)-12000:]
 	}
 	agent := fantasy.NewAgent(model, fantasy.WithStopConditions(fantasy.StepCountIs(1)))
-	res, err := agent.Generate(ctx, fantasy.AgentCall{Prompt: "Summarize the following earlier agent context for continuity. Keep decisions, files, errors, and pending work concise:\n\n" + dropped})
+	res, err := agent.Generate(ctx, fantasy.AgentCall{Prompt: "Summarize the following earlier agent context for continuity. Preserve the user's requests and active task, decisions, files, errors, and pending work concisely:\n\n" + dropped})
 	if err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(res.Response.Content.Text()), nil
+}
+
+func compactUserRequests(history []session.Message) string {
+	var requests []string
+	for _, m := range history {
+		if m.Role != "user" || strings.TrimSpace(m.Text) == "" {
+			continue
+		}
+		text := m.Text
+		if len(text) > 2000 {
+			text = text[:2000] + "…"
+		}
+		requests = append(requests, text)
+	}
+	var b strings.Builder
+	b.WriteString("User requests (in order):\n")
+	if len(requests) == 0 {
+		return b.String()
+	}
+	// Preserve both the first request and the newest requests when there are
+	// too many to fit, so an old task cannot crowd out the active one.
+	selected := []string{requests[0]}
+	size := len(requests[0])
+	for i := len(requests) - 1; i > 0; i-- {
+		if size+len(requests[i]) > 10000 {
+			break
+		}
+		selected = append(selected, requests[i])
+		size += len(requests[i])
+	}
+	for i := 1; i < (len(selected)+1)/2; i++ {
+		selected[i], selected[len(selected)-i] = selected[len(selected)-i], selected[i]
+	}
+	for _, text := range selected {
+		b.WriteString("- ")
+		b.WriteString(text)
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 // CredentialStore is separate from ordinary config/history and writes with
