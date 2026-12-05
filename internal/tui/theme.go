@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // The palette intentionally stays small and high contrast. Lip Gloss handles
@@ -69,19 +70,4 @@ func stylePaletteLine(line string, index, total int) string {
 	}
 }
 
-func stripANSI(s string) string {
-	// The TUI only emits SGR sequences through Lip Gloss. Counting visible
-	// width without the escape bytes keeps header truncation deterministic.
-	var b strings.Builder
-	for i := 0; i < len(s); i++ {
-		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '[' {
-			i += 2
-			for i < len(s) && (s[i] < '@' || s[i] > '~') {
-				i++
-			}
-			continue
-		}
-		b.WriteByte(s[i])
-	}
-	return b.String()
-}
+func stripANSI(s string) string { return ansi.Strip(s) }
