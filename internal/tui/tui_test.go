@@ -273,15 +273,15 @@ func TestComposerShowsSessionModelAndReasoning(t *testing.T) {
 	m := New(Options{SessionID: "s", Model: "old/model"})
 	m.Update(sessionInfoMsg{snapshot: session.Snapshot{ID: "s", Model: "openai/gpt-4.1", Reasoning: "high"}, epoch: m.epoch})
 	view := stripANSI(m.View().Content)
-	if !strings.Contains(view, "gpt-4.1 high openai") {
+	if !strings.Contains(view, "openai/gpt-4.1 high") {
 		t.Fatalf("composer metadata missing: %q", view)
 	}
 	m.Update(reasoningMsg{value: "low", epoch: m.epoch})
-	if view = stripANSI(m.View().Content); !strings.Contains(view, "gpt-4.1 low openai") {
+	if view = stripANSI(m.View().Content); !strings.Contains(view, "openai/gpt-4.1 low") {
 		t.Fatalf("reasoning not updated: %q", view)
 	}
 	m.Update(sessionMsg{snapshot: session.Snapshot{ID: "other", Model: "anthropic/claude", Reasoning: "medium"}, epoch: m.epoch})
-	if view = stripANSI(m.View().Content); !strings.Contains(view, "claude medium anthropic") {
+	if view = stripANSI(m.View().Content); !strings.Contains(view, "anthropic/claude medium") {
 		t.Fatalf("session metadata not updated: %q", view)
 	}
 }
@@ -305,25 +305,21 @@ func TestComposerMetadataAndContentSpacing(t *testing.T) {
 	m.input = "hello"
 	v := m.View()
 	lines := strings.Split(stripANSI(v.Content), "\n")
-	content, metadata := -1, -1
+	content := -1
 	for i, line := range lines {
 		if strings.Contains(line, ">>> hello") {
 			content = i
-			if !strings.HasPrefix(line, "  >>>") {
-				t.Fatalf("content inset: %q", line)
-			}
-		}
-		if strings.Contains(line, "gpt openai") {
-			metadata = i
-			if !strings.HasPrefix(line, "  gpt") {
-				t.Fatalf("metadata inset: %q", line)
-			}
 		}
 	}
-	if content < 1 || metadata-content != 2 || strings.TrimSpace(lines[content-1]) != "" {
-		t.Fatalf("composer spacing: content=%d metadata=%d", content, metadata)
+	if content < 0 || !strings.HasPrefix(lines[len(lines)-1], "openai/gpt") {
+		t.Fatalf("unexpected layout: %q", lines)
 	}
 	if v.Cursor == nil || v.Cursor.Y != content {
-		t.Fatalf("cursor does not align with content")
+		t.Fatal("cursor does not align with content")
+	}
+	m.browsing = true
+	status := strings.Split(stripANSI(m.View().Content), "\n")
+	if !strings.HasPrefix(status[len(status)-1], "NORMAL") || strings.Contains(status[len(status)-1], "openai/gpt") {
+		t.Fatalf("browse status: %q", status[len(status)-1])
 	}
 }

@@ -310,7 +310,6 @@ func (m *Manager) Get(id string) (Snapshot, error) {
 
 func (s *sessionState) snapshot() Snapshot {
 	hadEntries := s.entries != nil
-	countKnown := s.compactCountKnown
 	usageKnown := s.contextUsageKnown
 	s.ensureCompactCountLocked()
 	if !usageKnown {
@@ -318,9 +317,10 @@ func (s *sessionState) snapshot() Snapshot {
 			s.contextUsage, s.contextUsageKnown = usage, true
 		}
 	}
-	if (!countKnown && s.compactCountKnown) || (!usageKnown && s.contextUsageKnown) {
-		_ = s.saveMeta()
-	}
+	// Lazy reconstruction is a read operation. Persisting it here would update
+	// session.json's modification time, changing session ordering and the
+	// default model simply by listing sessions. The next normal metadata save
+	// persists the reconstructed values without altering activity semantics.
 	if !hadEntries && !s.busy {
 		s.releaseLocked()
 	}

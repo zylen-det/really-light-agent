@@ -1621,11 +1621,8 @@ func (m *Model) scroll(delta int) tea.Cmd {
 	defer m.mu.Unlock()
 	rows := m.transcriptWithPermission()
 	page := m.height - len(composerLines(m.input, m.width)) - 2
-	topPadding, gapPadding, bottomPadding := composerPadding(m.height, m.model != "")
+	topPadding, gapPadding, bottomPadding := composerPadding(m.height, false)
 	page -= topPadding + gapPadding + bottomPadding
-	if m.model != "" {
-		page--
-	}
 	if page < 1 {
 		page = 1
 	}
@@ -1728,7 +1725,7 @@ func (m *Model) View() tea.View {
 	header := headerLine(m.sessionTitle, m.sessionCWD, m.width)
 	inputLines := composerLines(m.input, m.width)
 	maxInput := m.height - 6
-	topPadding, gapPadding, bottomPadding := composerPadding(m.height, m.model != "")
+	topPadding, gapPadding, bottomPadding := composerPadding(m.height, false)
 	maxInput -= topPadding + gapPadding + bottomPadding
 	if maxInput < 1 {
 		maxInput = 1
@@ -1757,6 +1754,12 @@ func (m *Model) View() tea.View {
 	}
 	if m.browsing {
 		status = "NORMAL · " + status
+	} else if m.model != "" {
+		model := strings.Join(strings.Fields(sanitize(m.model)), " ")
+		if reasoning := strings.Join(strings.Fields(sanitize(m.reasoning)), " "); reasoning != "" {
+			model += " " + reasoning
+		}
+		status = model + " · " + status
 	}
 	if m.searchNotice != "" && m.browsing {
 		status = m.searchNotice + " · n/N next/previous"
@@ -1774,12 +1777,6 @@ func (m *Model) View() tea.View {
 	}
 	for _, line := range inputLines {
 		footer = append(footer, fillStyledLine(inputBlockStyle, line, m.width))
-	}
-	if m.model != "" {
-		for i := 0; i < gapPadding; i++ {
-			footer = append(footer, fillStyledLine(inputBlockStyle, "", m.width))
-		}
-		footer = append(footer, composerModelLine(m.model, m.reasoning, m.width))
 	}
 	for i := 0; i < bottomPadding; i++ {
 		footer = append(footer, fillStyledLine(inputBlockStyle, "", m.width))
