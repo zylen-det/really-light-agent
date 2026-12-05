@@ -157,7 +157,7 @@ func TestCtrlKOpensCommandPalette(t *testing.T) {
 	f := &slashFake{fakeClient: fakeClient{ch: make(chan session.Event, 1)}}
 	m := New(Options{Client: f, SessionID: "s"})
 	m.Update(tea.KeyPressMsg(tea.Key{Code: 'k', Mod: tea.ModCtrl}))
-	if !m.palette.open || m.input != "/" {
+	if !m.palette.open || m.input != "" {
 		t.Fatalf("ctrl+k did not open palette: open=%v input=%q", m.palette.open, m.input)
 	}
 	if !strings.Contains(m.View().Content, "commands") {

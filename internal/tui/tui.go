@@ -1023,7 +1023,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.connectDialog.paste(content)
 		}
 		if m.palette.open {
-			m.input += content
+			m.palette.query += strings.ReplaceAll(content, "\n", " ")
 			m.paletteClamp()
 			return m, nil
 		}
@@ -1232,7 +1232,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.searchEditing {
 			return m, m.searchKey(k)
 		}
-		if k.Mod&tea.ModCtrl != 0 && (k.Code == 'k' || k.Code == 'K') && strings.TrimSpace(m.input) == "" {
+		if k.Mod&tea.ModCtrl != 0 && (k.Code == 'k' || k.Code == 'K') && !m.palette.open {
 			m.openPalette()
 			return m, nil
 		}

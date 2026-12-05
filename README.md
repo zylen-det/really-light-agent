@@ -51,7 +51,7 @@ commands. `/compact` schedules a durable context compaction before the next
 turn; ecosystem commands list trusted metadata without starting MCP processes.
 For discoverable interaction, press `/` on an empty composer or `Ctrl+K` to open
 the command palette; type to filter, use `↑/↓` to select, `Enter` to run, `Tab`
-to insert, and `Esc` to close. `Shift+Enter` (or `Alt+Enter`) inserts a newline,
+to complete the selection, and `Esc` to close. The palette has its own search input and preserves the composer draft. `Shift+Enter` (or `Alt+Enter`) inserts a newline,
 `↑/↓` recalls prompt history when the composer is empty, and the footer keeps
 the cancel/scroll/send shortcuts plus TPS, TTFT, and context usage visible.
 `/connect` opens a model-provider BYOK modal with an embedded provider-template

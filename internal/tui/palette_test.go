@@ -11,7 +11,7 @@ func TestSlashOpensAndFiltersCommandPalette(t *testing.T) {
 	f := &slashFake{fakeClient: fakeClient{ch: make(chan session.Event, 1)}}
 	m := New(Options{Client: f, SessionID: "s"})
 	m.Update(tea.KeyPressMsg(tea.Key{Text: "/"}))
-	if !m.palette.open || m.input != "/" {
+	if !m.palette.open || m.input != "" {
 		t.Fatalf("palette did not open: open=%v input=%q", m.palette.open, m.input)
 	}
 	m.Update(tea.KeyPressMsg(tea.Key{Text: "co"}))
@@ -39,7 +39,7 @@ func TestCommandPaletteEnterExecutesAndEscapeCloses(t *testing.T) {
 	f := &slashFake{fakeClient: fakeClient{ch: make(chan session.Event, 1)}}
 	m := New(Options{Client: f, SessionID: "s"})
 	m.Update(tea.KeyPressMsg(tea.Key{Text: "/"}))
-	m.input = "/mcp"
+	m.palette.query = "mcp"
 	m.paletteClamp()
 	_, cmd := m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
 	if cmd == nil {
@@ -65,9 +65,47 @@ func TestCommandPaletteEnterExecutesAndEscapeCloses(t *testing.T) {
 
 func TestPalettePrioritizesTitleBeforeDescription(t *testing.T) {
 	m := New(Options{})
-	m.input = "/model"
+	m.palette.query = "model"
 	got := m.paletteMatches()
 	if len(got) == 0 || got[0].name != "model" {
 		t.Fatalf("matches: %+v", got)
+	}
+}
+
+func TestPalettePreservesDraftInBrowseMode(t *testing.T) {
+	m := New(Options{})
+	m.input, m.inputCursor, m.browsing = "unfinished prompt", 4, true
+	m.Update(tea.KeyPressMsg(tea.Key{Code: 'k', Mod: tea.ModCtrl}))
+	if !m.palette.open || m.input != "unfinished prompt" {
+		t.Fatal("palette did not open")
+	}
+	m.Update(tea.KeyPressMsg(tea.Key{Text: "help"}))
+	m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEscape}))
+	if m.input != "unfinished prompt" || m.inputCursor != 4 || !m.browsing {
+		t.Fatal("draft not restored")
+	}
+	m.Update(tea.KeyPressMsg(tea.Key{Code: 'k', Mod: tea.ModCtrl}))
+	m.Update(tea.KeyPressMsg(tea.Key{Text: "help"}))
+	_, cmd := m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
+	if cmd == nil || m.input != "unfinished prompt" || m.inputCursor != 4 {
+		t.Fatal("command lost draft")
+	}
+}
+
+func TestPaletteQueryIndependentFromComposer(t *testing.T) {
+	m := New(Options{})
+	m.input, m.inputCursor = "/unfinished draft", 3
+	m.Update(tea.KeyPressMsg(tea.Key{Code: 'k', Mod: tea.ModCtrl}))
+	m.Update(tea.KeyPressMsg(tea.Key{Text: "mod"}))
+	if m.input != "/unfinished draft" || m.inputCursor != 3 || m.paletteQuery() != "mod" {
+		t.Fatal("palette modified composer")
+	}
+	m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyTab}))
+	if m.input != "/unfinished draft" || m.paletteQuery() != "model" {
+		t.Fatal("tab modified composer or failed to complete")
+	}
+	m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEscape}))
+	if m.input != "/unfinished draft" || m.inputCursor != 3 {
+		t.Fatal("escape modified composer")
 	}
 }

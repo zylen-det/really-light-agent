@@ -19,6 +19,7 @@ type paletteItem struct {
 type paletteState struct {
 	open     bool
 	selected int
+	query    string
 }
 
 var paletteItems = []paletteItem{
@@ -44,26 +45,19 @@ var paletteItems = []paletteItem{
 }
 
 func (m *Model) openPalette() {
-	m.inputCursor = -1
 	m.palette.open = true
 	m.palette.selected = 0
-	if !strings.HasPrefix(m.input, "/") {
-		m.input = "/"
-	}
-	m.paletteClamp()
+	m.palette.query = ""
 }
 
 func (m *Model) closePalette() {
-	m.inputCursor = -1
 	m.palette.open = false
 	m.palette.selected = 0
-	if m.input == "/" {
-		m.input = ""
-	}
+	m.palette.query = ""
 }
 
 func (m *Model) paletteQuery() string {
-	return strings.TrimSpace(strings.TrimPrefix(m.input, "/"))
+	return strings.TrimSpace(m.palette.query)
 }
 
 func (m *Model) paletteMatches() []paletteItem {
@@ -133,8 +127,11 @@ func (m *Model) paletteKey(k tea.Key) (tea.Cmd, bool) {
 		}
 		name := items[m.palette.selected].name
 		m.closePalette()
+		draft, cursor := m.input, m.inputCursor
 		m.input = "/" + name
-		return m.commandInput(), true
+		cmd := m.commandInput()
+		m.input, m.inputCursor = draft, cursor
+		return cmd, true
 	case tea.KeyUp:
 		m.paletteMove(-1)
 		return nil, true
@@ -146,21 +143,19 @@ func (m *Model) paletteKey(k tea.Key) (tea.Cmd, bool) {
 		if len(items) == 0 {
 			return nil, true
 		}
-		m.input = "/" + items[m.palette.selected].name + " "
-		m.closePalette()
+		m.palette.query = items[m.palette.selected].name
+		m.palette.selected = 0
 		return nil, true
 	case tea.KeyBackspace:
-		runes := []rune(m.input)
-		if len(runes) > 1 {
-			m.input = string(runes[:len(runes)-1])
-		} else {
-			m.input = "/"
+		runes := []rune(m.palette.query)
+		if len(runes) > 0 {
+			m.palette.query = string(runes[:len(runes)-1])
 		}
 		m.paletteClamp()
 		return nil, true
 	}
 	if k.Text != "" {
-		m.input += k.Text
+		m.palette.query += k.Text
 		m.paletteClamp()
 		return nil, true
 	}
@@ -196,6 +191,6 @@ func (m *Model) paletteLines() []string {
 			lines = append(lines, marker+fmt.Sprintf("/%-10s %s", item.name, item.description))
 		}
 	}
-	lines = append(lines, "╰─ ↑/↓ choose · enter run · tab insert · esc close")
+	lines = append(lines, "╰─ ↑/↓ choose · enter run · tab complete · esc close")
 	return lines
 }
