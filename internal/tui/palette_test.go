@@ -109,3 +109,33 @@ func TestPaletteQueryIndependentFromComposer(t *testing.T) {
 		t.Fatal("escape modified composer")
 	}
 }
+
+func TestComposerHistoryRestoresSessionAndStashedDraft(t *testing.T) {
+	f := &pagingClient{entries: []session.Entry{{Seq: 1, Type: "message", Role: "user", Text: "first"}, {Seq: 2, Type: "message", Role: "user", Text: "second"}}}
+	m := New(Options{Client: f, SessionID: "s"})
+	_, cmd := m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyUp}))
+	if cmd == nil {
+		t.Fatal("history not requested")
+	}
+	m.Update(cmd())
+	if m.input != "second" {
+		t.Fatalf("latest=%q", m.input)
+	}
+	m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyUp}))
+	if m.input != "first" {
+		t.Fatalf("older=%q", m.input)
+	}
+	m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyDown}))
+	if m.input != "second" {
+		t.Fatalf("newer=%q", m.input)
+	}
+	m.input = "draft\nuntouched"
+	m.Update(tea.KeyPressMsg(tea.Key{Code: 'u', Mod: tea.ModCtrl}))
+	if m.input != "" {
+		t.Fatal("did not clear")
+	}
+	m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyUp}))
+	if m.input != "draft\nuntouched" {
+		t.Fatalf("draft=%q", m.input)
+	}
+}

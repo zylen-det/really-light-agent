@@ -120,6 +120,10 @@ type Model struct {
 	scrolled              bool
 	promptHistory         []string
 	historyIndex          int
+	historyBefore         uint64
+	historyExhausted      bool
+	historyLoading        bool
+	historyGeneration     uint64
 	cursor, width, height int
 	after                 uint64
 	active                bool
@@ -447,6 +451,45 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, nil
+	case composerHistoryMsg:
+		if v.epoch != m.epoch || v.generation != m.historyGeneration {
+			return m, nil
+		}
+		m.historyLoading = false
+		if v.err != nil {
+			m.recordError(v.err)
+			return m, nil
+		}
+		m.historyBefore = v.before
+		m.historyExhausted = len(v.entries) < 200 || v.before <= 1
+		var older []string
+		for _, entry := range v.entries {
+			ev := entry.Event()
+			if ev.Type == "message" && ev.Role == "user" && strings.TrimSpace(ev.Text) != "" {
+				if len(older) == 0 || older[len(older)-1] != ev.Text {
+					older = append(older, ev.Text)
+				}
+			}
+		}
+		if len(older) > 0 && len(m.promptHistory) > 0 && older[len(older)-1] == m.promptHistory[0] {
+			older = older[:len(older)-1]
+		}
+		oldIndex := m.historyIndex
+		m.promptHistory = append(older, m.promptHistory...)
+		if oldIndex >= 0 {
+			m.historyIndex = oldIndex + len(older)
+		}
+		if len(m.promptHistory) > maxPromptHistory {
+			m.promptHistory = m.promptHistory[len(m.promptHistory)-maxPromptHistory:]
+			m.historyExhausted = true
+		}
+		if m.input == "" || (oldIndex >= 0 && len(older) > 0 && m.canNavigatePromptHistory()) {
+			m.historyMove(-1)
+		}
+		if len(older) == 0 && !m.historyExhausted && m.input == "" {
+			return m, m.loadComposerHistory()
+		}
+		return m, nil
 	case historyPageMsg:
 		if v.epoch != m.epoch || v.seq != m.pastSeq {
 			return m, nil
@@ -573,6 +616,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Tick(2*time.Second, func(time.Time) tea.Msg { return retryListenMsg{epoch: v.epoch} })
 		}
 		old := m.client
+		m.promptHistory = nil
+		m.historyIndex = -1
+		m.historyBefore, m.historyExhausted, m.historyLoading = 0, false, false
+		m.historyGeneration++
 		m.client = v.client
 		m.sub = nil
 		m.err = nil
@@ -818,6 +865,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.mu.Lock()
+		m.promptHistory = nil
+		m.historyIndex = -1
+		m.historyBefore, m.historyExhausted, m.historyLoading = 0, false, false
+		m.historyGeneration++
 		m.sessionID = v.snapshot.ID
 		m.networkErrorRecorded = false
 		m.sessionTitle = clipText(v.snapshot.Title, 30)
@@ -884,6 +935,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.mu.Lock()
 		old := m.client
+		m.promptHistory = nil
+		m.historyIndex = -1
+		m.historyBefore, m.historyExhausted, m.historyLoading = 0, false, false
+		m.historyGeneration++
 		m.client = v.client
 		m.networkErrorRecorded = false
 		m.epoch++
@@ -1278,47 +1333,25 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return promptResultMsg{err: e, prompt: draft, epoch: epoch}
 				}
 			}
-		case tea.KeyBackspace:
-			r := []rune(m.input)
-			pos := m.cursorPos()
-			if pos > 0 {
-				m.input = string(r[:pos-1]) + string(r[pos:])
-				m.inputCursor = pos - 1
-			}
-		case tea.KeyDelete:
-			r := []rune(m.input)
-			pos := m.cursorPos()
-			if pos < len(r) {
-				m.input = string(r[:pos]) + string(r[pos+1:])
-				m.inputCursor = pos
-			}
-		case tea.KeyLeft:
-			pos := m.cursorPos()
-			if pos > 0 {
-				pos--
-			}
-			m.inputCursor = pos
-		case tea.KeyRight:
-			pos := m.cursorPos()
-			if pos < len([]rune(m.input)) {
-				pos++
-			}
-			m.inputCursor = pos
-		case tea.KeyHome:
-			m.inputCursor = 0
-		case tea.KeyEnd:
-			m.inputCursor = -1
+		case tea.KeyBackspace, tea.KeyDelete, tea.KeyLeft, tea.KeyRight, tea.KeyHome, tea.KeyEnd:
+			return m, m.editComposer(v)
 		case tea.KeyUp:
-			if m.input == "" && len(m.promptHistory) > 0 {
+			if m.historyIndex == 0 && m.canNavigatePromptHistory() && !m.historyExhausted && m.historyBefore != 0 {
+				return m, m.loadComposerHistory()
+			}
+			if m.input == "" && len(m.promptHistory) == 0 && !m.historyExhausted {
+				return m, m.loadComposerHistory()
+			}
+			if m.canNavigatePromptHistory() {
 				m.historyMove(-1)
 			} else {
-				return m, m.scroll(-1)
+				return m, m.editComposer(v)
 			}
 		case tea.KeyDown:
-			if m.historyIndex >= 0 {
+			if m.canNavigatePromptHistory() && m.historyIndex >= 0 {
 				m.historyMove(1)
 			} else {
-				return m, m.scroll(1)
+				return m, m.editComposer(v)
 			}
 		case tea.KeyPgUp:
 			return m, m.scroll(-(m.height - 4))
@@ -1326,27 +1359,18 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.scroll(m.height - 4)
 		default:
 			if k.Mod&tea.ModCtrl != 0 && (k.Code == 'u' || k.Code == 'U') {
-				m.input = ""
-				m.inputCursor = -1
-				m.historyIndex = -1
-				return m, nil
-			}
-			if k.Mod&tea.ModCtrl != 0 && (k.Code == 'w' || k.Code == 'W') {
-				r := []rune(m.input)
-				pos := m.cursorPos()
-				prefix := trimLastWord(string(r[:pos]))
-				m.input = prefix + string(r[pos:])
-				m.inputCursor = len([]rune(prefix))
+				if m.input != "" {
+					m.addPromptHistory(m.input)
+				}
+				m.input, m.inputCursor = "", -1
 				return m, nil
 			}
 			if k.Text == "/" && strings.TrimSpace(m.input) == "" {
 				m.openPalette()
 				return m, nil
 			}
-			if k.Text != "" {
-				m.insertInput(k.Text)
-				m.historyIndex = -1
-			}
+			m.historyIndex = -1
+			return m, m.editComposer(v)
 		}
 		return m, nil
 	}

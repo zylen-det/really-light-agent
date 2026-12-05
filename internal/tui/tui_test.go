@@ -323,3 +323,17 @@ func TestComposerMetadataAndContentSpacing(t *testing.T) {
 		t.Fatalf("browse status: %q", status[len(status)-1])
 	}
 }
+
+func TestComposerCtrlArrowWordNavigation(t *testing.T) {
+	m := New(Options{})
+	m.input = "hello world again"
+	m.inputCursor = -1
+	m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyLeft, Mod: tea.ModCtrl}))
+	if m.cursorPos() != 12 {
+		t.Fatalf("ctrl-left: %d", m.cursorPos())
+	}
+	m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyRight, Mod: tea.ModCtrl}))
+	if m.cursorPos() != len([]rune(m.input)) {
+		t.Fatalf("ctrl-right: %d", m.cursorPos())
+	}
+}

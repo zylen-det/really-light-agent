@@ -1,7 +1,12 @@
 package tui
 
 import (
+	"context"
+	"really-light-agent/internal/session"
 	"strings"
+
+	"charm.land/bubbles/v2/textarea"
+	tea "charm.land/bubbletea/v2"
 
 	"github.com/mattn/go-runewidth"
 )
@@ -46,8 +51,7 @@ func composerModelLine(model, reasoning string, width int) string {
 }
 
 func (m *Model) addPromptHistory(prompt string) {
-	prompt = strings.TrimSpace(prompt)
-	if prompt == "" {
+	if strings.TrimSpace(prompt) == "" {
 		return
 	}
 	if n := len(m.promptHistory); n > 0 && m.promptHistory[n-1] == prompt {
@@ -187,4 +191,73 @@ func clipText(s string, width int) string {
 		used += w
 	}
 	return b.String()
+}
+
+// editComposer delegates standard text editing and word navigation to the
+// Bubble Tea textarea. The surrounding TUI retains its own layout and shortcuts.
+func (m *Model) editComposer(msg tea.KeyPressMsg) tea.Cmd {
+	editor := textarea.New()
+	editor.CharLimit = 0
+	editor.MaxHeight = 0
+	editor.SetWidth(maxInt(16, m.width-8))
+	editor.SetValue(m.input)
+	editor.MoveToBegin()
+	pos := m.cursorPos()
+	prefix := []rune(m.input)[:pos]
+	row, col := 0, 0
+	for _, r := range prefix {
+		if r == '\n' {
+			row++
+			col = 0
+		} else {
+			col++
+		}
+	}
+	for i := 0; i < row; i++ {
+		editor.CursorDown()
+	}
+	editor.SetCursorColumn(col)
+	editor.Focus()
+	editor, _ = editor.Update(msg)
+	m.input = editor.Value()
+	lines := strings.Split(m.input, "\n")
+	offset := 0
+	for i := 0; i < editor.Line() && i < len(lines); i++ {
+		offset += len([]rune(lines[i])) + 1
+	}
+	m.inputCursor = offset + editor.Column()
+	return nil
+}
+
+type composerHistoryMsg struct {
+	entries           []session.Entry
+	before            uint64
+	epoch, generation uint64
+	err               error
+}
+
+func (m *Model) loadComposerHistory() tea.Cmd {
+	client, ok := m.client.(HistoryBeforeControls)
+	if !ok || m.historyLoading || m.historyExhausted {
+		return nil
+	}
+	id, epoch, before := m.sessionID, m.epoch, m.historyBefore
+	m.historyGeneration++
+	generation := m.historyGeneration
+	m.historyLoading = true
+	return func() tea.Msg {
+		entries, err := client.HistoryBefore(context.Background(), id, before, 200)
+		next := uint64(0)
+		if len(entries) > 0 {
+			next = entries[0].Event().Seq
+		}
+		return composerHistoryMsg{entries: entries, before: next, epoch: epoch, generation: generation, err: err}
+	}
+}
+
+func (m *Model) canNavigatePromptHistory() bool {
+	if m.input == "" {
+		return true
+	}
+	return m.historyIndex >= 0 && m.historyIndex < len(m.promptHistory) && m.input == m.promptHistory[m.historyIndex] && (m.cursorPos() == 0 || m.cursorPos() == len([]rune(m.input)))
 }
