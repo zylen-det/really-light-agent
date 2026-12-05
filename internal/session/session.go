@@ -933,6 +933,10 @@ func (s *sessionState) appendLocked(e Entry) {
 			e.EventData.TurnID = s.turnID
 		}
 	}
+	if e.EventData.Timestamp == nil && (e.Type == "message" || e.Type == "turn_end") {
+		now := time.Now().UTC()
+		e.EventData.Timestamp = &now
+	}
 	e.EventData.Seq = s.eventSeq
 	if s.file == nil {
 		if s.writeErr == nil {

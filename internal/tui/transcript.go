@@ -142,6 +142,21 @@ func (m *Model) applyEvent(e session.Event) {
 		m.upsertBlock("steer:"+eventIdentity(e), blockUser, e.TurnID).text = e.Text
 		m.markTranscriptDirty()
 	case "turn_end":
+		if e.Timestamp != nil && e.TurnID != "" {
+			var start time.Time
+			for _, b := range m.blocks {
+				if b.kind == blockUser && b.turnID == e.TurnID && !b.startedAt.IsZero() {
+					start = b.startedAt
+					break
+				}
+			}
+			indices := m.assistantBlocks(e.TurnID)
+			if len(indices) > 0 && !start.IsZero() && !e.Timestamp.Before(start) {
+				b := &m.blocks[indices[len(indices)-1]]
+				b.startedAt, b.endedAt = start, *e.Timestamp
+				m.markTranscriptDirty()
+			}
+		}
 		m.active = false
 		m.interrupting = false
 		m.pending, m.pendingName = "", ""
@@ -232,6 +247,9 @@ func (m *Model) applyMessage(e session.Event) {
 			m.sessionTitle = clipText(strings.Join(strings.Fields(e.Text), " "), 30)
 		}
 		b := m.upsertBlock(messageIdentity(e, "user"), blockUser, e.TurnID)
+		if e.Timestamp != nil {
+			b.startedAt = *e.Timestamp
+		}
 		b.text = e.Text
 		b.streaming = false
 		m.markTranscriptDirty()
@@ -648,14 +666,32 @@ func (m *Model) transcriptRows(width int) []string {
 	return rows
 }
 
+func formatMessageDuration(d time.Duration) string {
+	seconds := int64(d / time.Second)
+	if seconds >= 3600 {
+		return fmt.Sprintf("%dh %dm %ds", seconds/3600, seconds%3600/60, seconds%60)
+	}
+	if seconds >= 60 {
+		return fmt.Sprintf("%dm %ds", seconds/60, seconds%60)
+	}
+	return fmt.Sprintf("%ds", seconds)
+}
+
 func renderMessageBlock(block messageBlock, width int) []string {
 	switch block.kind {
 	case blockUser:
 		return renderUserBlock(block.text, width)
 	case blockAssistant:
 		out := renderAssistantBlock(block.text, width, block.streaming)
+		var metadata []string
 		if block.metrics.tps > 0 || block.metrics.ttft > 0 {
-			out[len(out)-1] = "  " + mutedStyle.Render(clipText(formatTPS(block.metrics.tps)+" · "+formatTTFT(block.metrics.ttft), width-2))
+			metadata = append(metadata, formatTPS(block.metrics.tps), formatTTFT(block.metrics.ttft))
+		}
+		if !block.startedAt.IsZero() && !block.endedAt.IsZero() && !block.endedAt.Before(block.startedAt) {
+			metadata = append(metadata, formatMessageDuration(block.endedAt.Sub(block.startedAt)))
+		}
+		if len(metadata) > 0 {
+			out[len(out)-1] = "  " + mutedStyle.Render(clipText(strings.Join(metadata, " · "), width-2))
 		}
 		return out
 	case blockTool:
