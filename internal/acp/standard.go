@@ -698,11 +698,16 @@ func (h *StandardHandler) notifyWith(ctx context.Context, id string, ev session.
 		method = "session/request_permission"
 	}
 	updateType := ev.Type
+	if ev.Type == "reasoning_start" || ev.Type == "reasoning_usage" || ev.Type == "reasoning_end" && !replay || ev.Type == "reasoning_delta" && replay {
+		return
+	}
 	if c.ProtocolVersion() >= 2 {
 		if ev.Type == "message" || ev.Type == "summary" {
 			return
 		}
 		switch ev.Type {
+		case "reasoning_delta", "reasoning_end":
+			updateType = "agent_thought_chunk"
 		case "delta", "text":
 			updateType = "agent_message_chunk"
 		case "message":
@@ -724,7 +729,9 @@ func (h *StandardHandler) notifyWith(ctx context.Context, id string, ev session.
 		}
 	}
 	if c.ProtocolVersion() < 2 {
-		if ev.Type == "delta" || ev.Type == "text" {
+		if ev.Type == "reasoning_delta" || ev.Type == "reasoning_end" {
+			updateType = "agent_thought_chunk"
+		} else if ev.Type == "delta" || ev.Type == "text" {
 			updateType = "agent_message_chunk"
 		} else if ev.Type == "turn_end" {
 			updateType = "agent_turn_complete"
@@ -736,7 +743,7 @@ func (h *StandardHandler) notifyWith(ctx context.Context, id string, ev session.
 	if updateType == "agent_turn_complete" && c.ProtocolVersion() < 2 {
 		return
 	}
-	if updateType == "agent_message_chunk" {
+	if updateType == "agent_message_chunk" || updateType == "agent_thought_chunk" {
 		update["content"] = map[string]any{"type": "text", "text": ev.Text}
 		update["messageId"] = ev.TurnID
 		update["role"] = "assistant"

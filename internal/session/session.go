@@ -20,6 +20,8 @@ type Message struct {
 	Role, Text                  string
 	ToolID, ToolName, ToolInput string
 	ToolError                   bool
+	Seq                         uint64
+	Summary                     bool
 }
 
 type Event struct {
@@ -35,6 +37,7 @@ type Event struct {
 
 type Request struct {
 	SessionID, CWD, Model, Reasoning, Prompt string
+	PromptSeq                                uint64
 	History                                  []Message
 	ForceCompact                             bool
 	DrainSteer                               func() []string
@@ -47,20 +50,23 @@ type Runner interface {
 }
 
 type Snapshot struct {
-	ID             string       `json:"id"`
-	CWD            string       `json:"cwd"`
-	Model          string       `json:"model"`
-	Reasoning      string       `json:"reasoning"`
-	PermissionMode string       `json:"permissionMode"`
-	Leaf           string       `json:"leaf"`
-	TurnID         string       `json:"turnId,omitempty"`
-	Text           string       `json:"text,omitempty"`
-	Seq            uint64       `json:"seq"`
-	Active         bool         `json:"active"`
-	Queued         int          `json:"queued"`
-	Pending        []Permission `json:"pending,omitempty"`
-	Title          string       `json:"title,omitempty"`
-	UpdatedAt      time.Time    `json:"updatedAt,omitempty"`
+	ID                string          `json:"id"`
+	CWD               string          `json:"cwd"`
+	Model             string          `json:"model"`
+	Reasoning         string          `json:"reasoning"`
+	PermissionMode    string          `json:"permissionMode"`
+	Leaf              string          `json:"leaf"`
+	TurnID            string          `json:"turnId,omitempty"`
+	Text              string          `json:"text,omitempty"`
+	Seq               uint64          `json:"seq"`
+	Active            bool            `json:"active"`
+	Queued            int             `json:"queued"`
+	Pending           []Permission    `json:"pending,omitempty"`
+	Title             string          `json:"title,omitempty"`
+	UpdatedAt         time.Time       `json:"updatedAt,omitempty"`
+	CompactCount      int             `json:"compactCount"`
+	ContextUsage      json.RawMessage `json:"contextUsage,omitempty"`
+	ContextUsageKnown bool            `json:"contextUsageKnown"`
 }
 
 type Permission struct {
@@ -76,25 +82,30 @@ type sessionState struct {
 	// eventSeq is the frontend event cursor. Unlike seq (durable history
 	// entries), it also advances for transient streaming deltas, so persisted
 	// entries carry their event cursor explicitly for reconnect replay.
-	eventSeq       uint64
-	entries        []Entry
-	file           *History
-	historyPath    string
-	busy           bool
-	cancel         context.CancelFunc
-	queue          []queued
-	steers         []string
-	forceCompact   bool
-	permissionMode string
-	subs           map[uint64]chan Event
-	nextSub        uint64
-	done           bool
-	stopping       bool
-	seen           map[string]string
-	pending        map[string]*permissionWait
-	runner         Runner
-	wg             sync.WaitGroup
-	writeErr       error
+	eventSeq          uint64
+	entries           []Entry
+	file              *History
+	historyPath       string
+	busy              bool
+	cancel            context.CancelFunc
+	queue             []queued
+	steers            []string
+	forceCompact      bool
+	compactCount      int
+	compactCountKnown bool
+	contextUsage      json.RawMessage
+	contextUsageKnown bool
+	turnText          string
+	permissionMode    string
+	subs              map[uint64]chan Event
+	nextSub           uint64
+	done              bool
+	stopping          bool
+	seen              map[string]string
+	pending           map[string]*permissionWait
+	runner            Runner
+	wg                sync.WaitGroup
+	writeErr          error
 }
 type queued struct{ id, prompt string }
 type permissionWait struct {
@@ -111,18 +122,21 @@ type Manager struct {
 }
 
 type sessionMeta struct {
-	ID        string            `json:"id"`
-	CWD       string            `json:"cwd"`
-	Model     string            `json:"model"`
-	Reasoning string            `json:"reasoning"`
-	Leaf      string            `json:"leaf"`
-	Seq       uint64            `json:"seq"`
-	EventSeq  uint64            `json:"eventSeq,omitempty"`
-	Text      string            `json:"text,omitempty"`
-	Seen      map[string]string `json:"seen,omitempty"`
-	Queued    []queuedPersist   `json:"queued,omitempty"`
-	Steers    []string          `json:"steers,omitempty"`
-	Compact   bool              `json:"compact,omitempty"`
+	ID                string            `json:"id"`
+	CWD               string            `json:"cwd"`
+	Model             string            `json:"model"`
+	Reasoning         string            `json:"reasoning"`
+	Leaf              string            `json:"leaf"`
+	Seq               uint64            `json:"seq"`
+	EventSeq          uint64            `json:"eventSeq,omitempty"`
+	Text              string            `json:"text,omitempty"`
+	Seen              map[string]string `json:"seen,omitempty"`
+	Queued            []queuedPersist   `json:"queued,omitempty"`
+	Steers            []string          `json:"steers,omitempty"`
+	Compact           bool              `json:"compact,omitempty"`
+	CompactCount      *int              `json:"compactCount,omitempty"`
+	ContextUsage      json.RawMessage   `json:"contextUsage,omitempty"`
+	ContextUsageKnown bool              `json:"contextUsageKnown,omitempty"`
 }
 type queuedPersist struct {
 	ID     string `json:"id"`
@@ -163,6 +177,10 @@ func New(root string, runner Runner) (*Manager, error) {
 				}
 				s.steers = append(s.steers, meta.Steers...)
 				s.forceCompact = meta.Compact
+				s.contextUsage, s.contextUsageKnown = meta.ContextUsage, meta.ContextUsageKnown
+				if meta.CompactCount != nil {
+					s.compactCount, s.compactCountKnown = *meta.CompactCount, true
+				}
 			}
 		}
 		m.sessions[id] = s
@@ -188,7 +206,7 @@ func (m *Manager) Create(cwd, model, reasoning string) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 	dir := filepath.Join(m.root, id)
-	s := &sessionState{id: id, cwd: cwd, model: model, reasoning: reasoning, historyPath: filepath.Join(dir, "history.jsonl"), subs: make(map[uint64]chan Event), seen: make(map[string]string), pending: make(map[string]*permissionWait), runner: m.runner}
+	s := &sessionState{id: id, cwd: cwd, model: model, reasoning: reasoning, historyPath: filepath.Join(dir, "history.jsonl"), subs: make(map[uint64]chan Event), seen: make(map[string]string), pending: make(map[string]*permissionWait), runner: m.runner, compactCountKnown: true, contextUsageKnown: true}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
@@ -285,10 +303,27 @@ func (m *Manager) Get(id string) (Snapshot, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.snapshot(), nil
+	snapshot := s.snapshot()
+	snapshot.Title = strings.Join(strings.Fields(firstPrompt(s.historyPath)), " ")
+	return snapshot, nil
 }
 
 func (s *sessionState) snapshot() Snapshot {
+	hadEntries := s.entries != nil
+	countKnown := s.compactCountKnown
+	usageKnown := s.contextUsageKnown
+	s.ensureCompactCountLocked()
+	if !usageKnown {
+		if usage, err := latestContextUsage(s.historyPath, s.leaf, s.model); err == nil {
+			s.contextUsage, s.contextUsageKnown = usage, true
+		}
+	}
+	if (!countKnown && s.compactCountKnown) || (!usageKnown && s.contextUsageKnown) {
+		_ = s.saveMeta()
+	}
+	if !hadEntries && !s.busy {
+		s.releaseLocked()
+	}
 	p := make([]Permission, 0, len(s.pending))
 	for _, w := range s.pending {
 		p = append(p, w.p)
@@ -297,7 +332,27 @@ func (s *sessionState) snapshot() Snapshot {
 	if mode == "" {
 		mode = "ask"
 	}
-	return Snapshot{ID: s.id, CWD: s.cwd, Model: s.model, Reasoning: s.reasoning, PermissionMode: mode, Leaf: s.leaf, TurnID: s.turnID, Text: s.text, Seq: s.eventSeq, Active: s.busy, Queued: len(s.queue), Pending: p}
+	return Snapshot{ID: s.id, CWD: s.cwd, Model: s.model, Reasoning: s.reasoning, PermissionMode: mode, Leaf: s.leaf, TurnID: s.turnID, Text: s.text, Seq: s.eventSeq, Active: s.busy, Queued: len(s.queue), Pending: p, CompactCount: s.compactCount, ContextUsage: append(json.RawMessage(nil), s.contextUsage...), ContextUsageKnown: s.contextUsageKnown}
+}
+
+func (s *sessionState) ensureCompactCountLocked() {
+	if s.compactCountKnown {
+		return
+	}
+	if err := s.loadLocked(); err != nil {
+		return
+	}
+	s.recountCompactionsLocked()
+}
+
+func (s *sessionState) recountCompactionsLocked() {
+	s.compactCount = 0
+	for _, entry := range s.activeChain() {
+		if entry.Type == "summary" {
+			s.compactCount++
+		}
+	}
+	s.compactCountKnown = true
 }
 func (s *sessionState) loadLocked() error {
 	if s.entries != nil {
@@ -336,7 +391,12 @@ func (s *sessionState) saveMeta() error {
 	for _, q := range s.queue {
 		qp = append(qp, queuedPersist{q.id, q.prompt})
 	}
-	b, _ := json.Marshal(sessionMeta{ID: s.id, CWD: s.cwd, Model: s.model, Reasoning: s.reasoning, Leaf: s.leaf, Seq: s.seq, EventSeq: s.eventSeq, Text: s.text, Seen: s.seen, Queued: qp, Steers: s.steers, Compact: s.forceCompact})
+	s.ensureCompactCountLocked()
+	var compactCount *int
+	if s.compactCountKnown {
+		compactCount = &s.compactCount
+	}
+	b, _ := json.Marshal(sessionMeta{ID: s.id, CWD: s.cwd, Model: s.model, Reasoning: s.reasoning, Leaf: s.leaf, Seq: s.seq, EventSeq: s.eventSeq, Text: s.text, Seen: s.seen, Queued: qp, Steers: s.steers, Compact: s.forceCompact, CompactCount: compactCount, ContextUsage: s.contextUsage, ContextUsageKnown: s.contextUsageKnown})
 	p := filepath.Join(filepath.Dir(s.historyPath), "session.json")
 	tmp := p + ".tmp"
 	if e := os.WriteFile(tmp, append(b, '\n'), 0600); e != nil {
@@ -356,6 +416,36 @@ func (m *Manager) SubscribeRecent(id string, limit int) (Snapshot, <-chan Event,
 		limit = 200
 	}
 	return m.subscribe(id, 0, limit)
+}
+
+// SubscribeWindow captures a small recent viewport and installs the live
+// subscriber while holding the same session lock, so no event is lost at
+// the boundary between the snapshot and subsequent notifications.
+func (m *Manager) SubscribeWindow(id string, width, height int) (Snapshot, []Event, <-chan Event, func(), error) {
+	s, err := m.state(id)
+	if err != nil {
+		return Snapshot{}, nil, nil, nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	events, err := recentWindow(s.historyPath, width, height)
+	if err != nil {
+		return Snapshot{}, nil, nil, nil, err
+	}
+	ch := make(chan Event, 512)
+	s.nextSub++
+	n := s.nextSub
+	s.subs[n] = ch
+	snapshot := s.snapshot()
+	snapshot.Title = strings.Join(strings.Fields(firstPrompt(s.historyPath)), " ")
+	return snapshot, events, ch, func() {
+		s.mu.Lock()
+		if current := s.subs[n]; current != nil {
+			delete(s.subs, n)
+			close(current)
+		}
+		s.mu.Unlock()
+	}, nil
 }
 
 func (m *Manager) subscribe(id string, after uint64, recent int) (Snapshot, <-chan Event, func(), error) {
@@ -524,6 +614,7 @@ func (s *sessionState) startLocked(tid, prompt string) {
 	s.busy = true
 	s.turnID = tid
 	s.text = ""
+	s.turnText = ""
 	s.appendLocked(Entry{ID: tid, ParentID: s.leaf, Role: "user", Text: prompt, Type: "message"})
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
@@ -544,10 +635,12 @@ func (s *sessionState) run(ctx context.Context, tid, prompt string) {
 		s.finish(tid, nil)
 		return
 	}
+	var promptSeq uint64
 	if len(hist) > 0 && hist[len(hist)-1].Role == "user" && hist[len(hist)-1].Text == prompt {
+		promptSeq = hist[len(hist)-1].Seq
 		hist = hist[:len(hist)-1]
 	}
-	req := Request{SessionID: s.id, CWD: cwd, Model: model, Reasoning: reasoning, Prompt: prompt, History: hist, ForceCompact: forceCompact, DrainSteer: func() []string {
+	req := Request{SessionID: s.id, CWD: cwd, Model: model, Reasoning: reasoning, Prompt: prompt, PromptSeq: promptSeq, History: hist, ForceCompact: forceCompact, DrainSteer: func() []string {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		x := append([]string(nil), s.steers...)
@@ -561,12 +654,27 @@ func (s *sessionState) run(ctx context.Context, tid, prompt string) {
 		defer s.mu.Unlock()
 		e.SessionID = s.id
 		e.TurnID = tid
+		if e.Type == "usage" {
+			var data map[string]any
+			if json.Unmarshal(e.Data, &data) == nil && data != nil {
+				data["usage_model"] = model
+				e.Data, _ = json.Marshal(data)
+			}
+		}
 		if (e.Type == "tool_start" || e.Type == "tool_end" || e.Type == "tool") && e.Timestamp == nil {
 			now := time.Now().UTC()
 			e.Timestamp = &now
 		}
 		if e.Type == "text" || e.Type == "delta" || e.Type == "token" {
 			s.text += e.Text
+			s.turnText += e.Text
+			s.publishLocked(e)
+			return
+		}
+		if e.Type == "tool_start" || e.Type == "reasoning_start" || e.Type == "steer" || e.Type == "status" || e.Type == "summary" {
+			s.flushTextLocked()
+		}
+		if e.Type == "reasoning_start" || e.Type == "reasoning_delta" {
 			s.publishLocked(e)
 			return
 		}
@@ -574,6 +682,16 @@ func (s *sessionState) run(ctx context.Context, tid, prompt string) {
 	})
 	s.finish(tid, err)
 }
+
+func (s *sessionState) flushTextLocked() {
+	if s.text == "" {
+		return
+	}
+	text := s.text
+	s.text = ""
+	s.appendLocked(Entry{Role: "assistant", Text: text, Type: "message", Data: json.RawMessage(`{"segment":true}`)})
+}
+
 func (s *sessionState) finish(tid string, err error) {
 	s.mu.Lock()
 	if s.turnID != tid {
@@ -586,9 +704,8 @@ func (s *sessionState) finish(tid string, err error) {
 	} else if err != nil {
 		status = "error"
 	}
-	if s.text != "" {
-		s.appendLocked(Entry{Role: "assistant", Text: s.text, Type: "message"})
-	}
+	s.flushTextLocked()
+	s.text = s.turnText
 	if err != nil {
 		s.appendLocked(Entry{Role: "system", Text: err.Error(), Type: "error"})
 	}
@@ -606,7 +723,7 @@ func (s *sessionState) finish(tid string, err error) {
 	_ = s.saveMeta()
 	s.mu.Unlock()
 }
-func (s *sessionState) messages() []Message {
+func (s *sessionState) activeChain() []Entry {
 	byID := make(map[string][]int, len(s.entries))
 	for i, e := range s.entries {
 		byID[e.ID] = append(byID[e.ID], i)
@@ -626,6 +743,11 @@ func (s *sessionState) messages() []Message {
 		chain = append(chain, e)
 		id = e.ParentID
 	}
+	return chain
+}
+
+func (s *sessionState) messages() []Message {
+	chain := s.activeChain()
 	out := make([]Message, 0, len(chain))
 	type toolCall struct{ Name, Input string }
 	calls := make(map[string]toolCall)
@@ -657,7 +779,7 @@ func (s *sessionState) messages() []Message {
 					if failed {
 						content = result.Data.Result.Data.Error
 					}
-					out = append(out, Message{Role: "tool", Text: content, ToolID: result.Data.ID, ToolName: call.Name, ToolInput: call.Input, ToolError: failed})
+					out = append(out, Message{Role: "tool", Text: content, ToolID: result.Data.ID, ToolName: call.Name, ToolInput: call.Input, ToolError: failed, Seq: e.Seq})
 					delete(calls, result.Data.ID)
 				}
 			}
@@ -665,14 +787,29 @@ func (s *sessionState) messages() []Message {
 			if e.Role == "" {
 				continue
 			}
-			out = append(out, Message{Role: e.Role, Text: e.Text})
+			out = append(out, Message{Role: e.Role, Text: e.Text, Seq: e.Seq})
 		case "summary":
 			if e.Text != "" {
-				out = append(out, Message{Role: "assistant", Text: e.Text})
+				var data struct {
+					CoveredSeq uint64 `json:"covered_seq"`
+				}
+				_ = json.Unmarshal(e.Event().Data, &data)
+				filtered := make([]Message, 0, len(out)+1)
+				for _, msg := range out {
+					if msg.Summary || (data.CoveredSeq > 0 && msg.Seq > 0 && msg.Seq <= data.CoveredSeq) {
+						continue
+					}
+					filtered = append(filtered, msg)
+				}
+				if data.CoveredSeq > 0 {
+					out = append([]Message{{Role: "system", Text: e.Text, Seq: data.CoveredSeq, Summary: true}}, filtered...)
+				} else {
+					out = append(filtered, Message{Role: "assistant", Text: e.Text, Summary: true})
+				}
 			}
 		case "steer":
 			if e.Text != "" {
-				out = append(out, Message{Role: "user", Text: e.Text})
+				out = append(out, Message{Role: "user", Text: e.Text, Seq: e.Seq})
 			}
 		}
 	}
@@ -752,6 +889,32 @@ func (s *sessionState) appendLocked(e Entry) {
 			return
 		}
 	}
+	if e.Type == "summary" {
+		s.contextUsage, s.contextUsageKnown = nil, true
+		s.ensureCompactCountLocked()
+		s.compactCount++
+		var data map[string]json.RawMessage
+		_ = json.Unmarshal(e.Data, &data)
+		if data == nil {
+			data = make(map[string]json.RawMessage)
+		}
+		data["compactCount"], _ = json.Marshal(s.compactCount)
+		e.Data, _ = json.Marshal(data)
+		if e.EventData != nil {
+			e.EventData.Data = e.Data
+		}
+	}
+	if e.Type == "usage" {
+		var u struct {
+			Model string `json:"usage_model"`
+			Used  *int64 `json:"context_used"`
+			Max   int64  `json:"context_max"`
+		}
+		if json.Unmarshal(e.Data, &u) == nil && u.Used != nil && *u.Used > 0 && (u.Model == "" || u.Model == s.model) {
+			s.contextUsage = encodeContextUsage(*u.Used, u.Max)
+			s.contextUsageKnown = true
+		}
+	}
 	s.seq++
 	e.Seq = s.seq
 	if e.ID == "" {
@@ -821,6 +984,9 @@ func (m *Manager) Configure(id, model, reasoning string) error {
 		return e
 	}
 	s.mu.Lock()
+	if s.model != model {
+		s.contextUsage, s.contextUsageKnown = nil, true
+	}
 	s.model = model
 	s.reasoning = reasoning
 	_ = s.saveMeta()
@@ -873,6 +1039,8 @@ func (m *Manager) Switch(id, leaf string) error {
 		}
 	}
 	s.leaf = leaf
+	s.recountCompactionsLocked()
+	s.contextUsage, s.contextUsageKnown = nil, true
 	_ = s.saveMeta()
 	return nil
 }

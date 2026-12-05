@@ -21,9 +21,12 @@ func NewHandler(m *session.Manager, ext Handler) Handler {
 }
 
 type EventSource struct {
-	Snapshot Snapshot
-	Events   <-chan session.Event
-	Close    func()
+	Snapshot       Snapshot
+	Initial        []session.Event
+	Window         bool
+	SubscriptionID string
+	Events         <-chan session.Event
+	Close          func()
 }
 
 func (h *RuntimeHandler) Handle(ctx context.Context, r Request) (any, error) {
@@ -45,20 +48,25 @@ func (h *RuntimeHandler) Handle(ctx context.Context, r Request) (any, error) {
 		}
 	}
 	var p struct {
-		SessionID    string `json:"sessionId"`
-		CWD          string `json:"cwd"`
-		Model        string `json:"model"`
-		Reasoning    string `json:"reasoning"`
-		Prompt       string `json:"prompt"`
-		RequestID    string `json:"requestId"`
-		Mode         string `json:"mode"`
-		Leaf         string `json:"leaf"`
-		Offset       int    `json:"offset"`
-		Limit        int    `json:"limit"`
-		After        uint64 `json:"after"`
-		Before       uint64 `json:"before"`
-		PermissionID string `json:"permissionId"`
-		Allow        bool   `json:"allow"`
+		SessionID      string `json:"sessionId"`
+		CWD            string `json:"cwd"`
+		Model          string `json:"model"`
+		Reasoning      string `json:"reasoning"`
+		Prompt         string `json:"prompt"`
+		RequestID      string `json:"requestId"`
+		Mode           string `json:"mode"`
+		Leaf           string `json:"leaf"`
+		Offset         int    `json:"offset"`
+		Limit          int    `json:"limit"`
+		After          uint64 `json:"after"`
+		Before         uint64 `json:"before"`
+		PermissionID   string `json:"permissionId"`
+		Allow          bool   `json:"allow"`
+		Width          int    `json:"width"`
+		Height         int    `json:"height"`
+		SubscriptionID string `json:"subscriptionId"`
+		Query          string `json:"query"`
+		Backward       bool   `json:"backward"`
 	}
 	if len(r.Params) > 0 {
 		if e := json.Unmarshal(r.Params, &p); e != nil {
@@ -96,18 +104,30 @@ func (h *RuntimeHandler) Handle(ctx context.Context, r Request) (any, error) {
 		return h.Manager.HistoryBefore(p.SessionID, p.Before, p.Limit)
 	case "_rla/session/history-after":
 		return h.Manager.HistoryAfter(p.SessionID, p.After, p.Limit)
+	case "_rla/session/history-search":
+		seq, wrapped, e := h.Manager.SearchHistory(p.SessionID, p.Query, p.After, p.Backward)
+		if e != nil {
+			return nil, e
+		}
+		return map[string]any{"seq": seq, "wrapped": wrapped}, nil
 	case "session/subscribe":
 		snap, ch, closeFn, e := h.Manager.Subscribe(p.SessionID, p.After)
 		if e != nil {
 			return nil, e
 		}
-		return &EventSource{Snapshot: snap, Events: ch, Close: closeFn}, nil
+		return &EventSource{Snapshot: snap, Events: ch, Close: closeFn, SubscriptionID: p.SubscriptionID}, nil
 	case "_rla/session/subscribe-recent":
 		snap, ch, closeFn, e := h.Manager.SubscribeRecent(p.SessionID, p.Limit)
 		if e != nil {
 			return nil, e
 		}
-		return &EventSource{Snapshot: snap, Events: ch, Close: closeFn}, nil
+		return &EventSource{Snapshot: snap, Events: ch, Close: closeFn, SubscriptionID: p.SubscriptionID}, nil
+	case "_rla/session/subscribe-window":
+		snap, events, ch, closeFn, e := h.Manager.SubscribeWindow(p.SessionID, p.Width, p.Height)
+		if e != nil {
+			return nil, e
+		}
+		return &EventSource{Snapshot: snap, Initial: events, Window: true, Events: ch, Close: closeFn, SubscriptionID: p.SubscriptionID}, nil
 	case "session/switch", "switch":
 		return nil, h.Manager.Switch(p.SessionID, p.Leaf)
 	case "session/fork", "fork":

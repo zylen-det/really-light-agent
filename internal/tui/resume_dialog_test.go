@@ -140,3 +140,28 @@ func TestResumeSearchPrioritizesTitle(t *testing.T) {
 		t.Fatalf("ranked sessions: %+v", got)
 	}
 }
+
+func TestResumeDialogAlignedWithoutDotsAndLongTitle(t *testing.T) {
+	d := newResumeDialog()
+	d.open = true
+	d.items = []SessionItem{
+		{Title: strings.Repeat("a", 100)},
+		{Title: "short", UpdatedAt: time.Now()},
+	}
+	lines := d.lines(80, 24)
+	first, second := stripANSI(lines[2]), stripANSI(lines[3])
+	if strings.Contains(first, "·") || strings.Contains(second, "·") {
+		t.Fatalf("unexpected separators: %q / %q", first, second)
+	}
+	if runewidth.StringWidth(first[:strings.Index(first, "aaaa")]) != runewidth.StringWidth(second[:strings.Index(second, "short")]) {
+		t.Fatalf("titles are not aligned: %q / %q", first, second)
+	}
+	if strings.Count(first, "a") <= 30 || !strings.HasSuffix(first, "时间未知 │") || !strings.HasSuffix(second, "刚刚 │") {
+		t.Fatalf("titles or right-aligned times incorrect: %q / %q", first, second)
+	}
+	for _, line := range lines {
+		if runewidth.StringWidth(stripANSI(line)) != 80 {
+			t.Fatalf("unexpected width: %q", line)
+		}
+	}
+}

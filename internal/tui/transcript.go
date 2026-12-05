@@ -21,26 +21,29 @@ const (
 	blockUser messageBlockKind = iota
 	blockAssistant
 	blockTool
+	blockReasoning
 	blockSystem
 	blockError
 )
 
 type messageBlock struct {
-	key       string
-	kind      messageBlockKind
-	turnID    string
-	text      string
-	toolID    string
-	toolName  string
-	detail    string
-	input     string
-	toolState string
-	streaming bool
-	expanded  bool
-	metrics   usage
-	firstSeq  uint64
-	startedAt time.Time
-	endedAt   time.Time
+	key                  string
+	kind                 messageBlockKind
+	turnID               string
+	text                 string
+	toolID               string
+	toolName             string
+	detail               string
+	input                string
+	toolState            string
+	streaming            bool
+	expanded             bool
+	metrics              usage
+	firstSeq             uint64
+	startedAt            time.Time
+	endedAt              time.Time
+	reasoningTokens      int64
+	reasoningTokensKnown bool
 }
 
 const maxTranscriptBlocks = 1000
@@ -51,6 +54,7 @@ func (m *Model) resetTranscript() {
 	m.blockIndex = make(map[string]int)
 	m.seenEventSeq = make(map[uint64]struct{})
 	m.transcriptCache = nil
+	m.windowOldest = 0
 	m.transcriptWidth = 0
 	m.transcriptRevision++
 }
@@ -68,7 +72,13 @@ func (m *Model) applyEvent(e session.Event) {
 	}
 	switch e.Type {
 	case "usage":
-		m.metrics = mergeUsage(m.metrics, e.Data, m.contextMax)
+		var source struct {
+			Model string `json:"usage_model"`
+		}
+		_ = json.Unmarshal(e.Data, &source)
+		if source.Model == "" || m.model == "" || source.Model == m.model {
+			m.metrics = mergeUsage(m.metrics, e.Data, m.contextMax)
+		}
 		if m.turnUsage == nil {
 			m.turnUsage = make(map[string]usage)
 		}
@@ -78,6 +88,19 @@ func (m *Model) applyEvent(e session.Event) {
 		m.appendAssistantDelta(e)
 	case "message":
 		m.applyMessage(e)
+	case "reasoning_start", "reasoning_delta", "reasoning_end":
+		m.applyReasoningEvent(e)
+	case "reasoning_usage":
+		var data struct {
+			ID     string `json:"id"`
+			Tokens int64  `json:"tokens"`
+		}
+		if json.Unmarshal(e.Data, &data) == nil && data.ID != "" && data.Tokens > 0 {
+			key := "reasoning:" + turnIdentity(e) + ":" + data.ID
+			block := m.upsertBlock(key, blockReasoning, e.TurnID)
+			block.reasoningTokens, block.reasoningTokensKnown = data.Tokens, true
+			m.markTranscriptDirty()
+		}
 	case "tool_start":
 		m.applyToolStart(e)
 	case "tool_input":
@@ -102,18 +125,83 @@ func (m *Model) applyEvent(e session.Event) {
 		}
 	case "error":
 		m.appendSystemBlock(blockError, "error:"+eventIdentity(e), e.Text, e.TurnID)
+	case "status":
+		m.appendSystemBlock(blockSystem, "status:"+eventIdentity(e), e.Text, e.TurnID)
 	case "summary":
+		m.metrics.used, m.metrics.usedKnown = 0, false
+		var data struct {
+			CompactCount *int `json:"compactCount"`
+		}
+		if json.Unmarshal(e.Data, &data) == nil && data.CompactCount != nil {
+			m.compactCount = *data.CompactCount
+		} else {
+			m.compactCount++
+		}
 		m.appendSystemBlock(blockSystem, "summary:"+eventIdentity(e), e.Text, e.TurnID)
 	case "steer":
 		m.upsertBlock("steer:"+eventIdentity(e), blockUser, e.TurnID).text = e.Text
 		m.markTranscriptDirty()
 	case "turn_end":
+		m.active = false
+		m.interrupting = false
+		m.pending, m.pendingName = "", ""
+		if e.Text == "cancelled" {
+			m.appendSystemBlock(blockSystem, "interrupted:"+eventIdentity(e), "Interrupted", e.TurnID)
+		}
 		m.attachTurnUsage(e.TurnID)
 		delete(m.turnUsage, e.TurnID)
 		m.finishTurn(e.TurnID)
 	case "command", "context", "settings", "help":
 		m.appendSystemBlock(blockSystem, e.Type+":"+eventIdentity(e), e.Text, e.TurnID)
 	}
+}
+
+func (m *Model) applyReasoningEvent(e session.Event) {
+	var data struct {
+		ID        string    `json:"id"`
+		StartedAt time.Time `json:"startedAt"`
+		EndedAt   time.Time `json:"endedAt"`
+	}
+	_ = json.Unmarshal(e.Data, &data)
+	if data.ID == "" {
+		data.ID = "default"
+	}
+	key := "reasoning:" + turnIdentity(e) + ":" + data.ID
+	if e.Type == "reasoning_start" {
+		for _, idx := range m.assistantBlocks(e.TurnID) {
+			m.blocks[idx].streaming = false
+		}
+	}
+	b := m.upsertBlock(key, blockReasoning, e.TurnID)
+	switch e.Type {
+	case "reasoning_start":
+		b.streaming = true
+		b.toolState = "running"
+		if e.Timestamp != nil {
+			b.startedAt = *e.Timestamp
+		} else {
+			b.startedAt = time.Now()
+		}
+	case "reasoning_delta":
+		b.text += e.Text
+		b.streaming = true
+		b.toolState = "running"
+	case "reasoning_end":
+		b.text = e.Text
+		b.streaming = false
+		b.toolState = "done"
+		if !data.StartedAt.IsZero() {
+			b.startedAt = data.StartedAt
+		}
+		if !data.EndedAt.IsZero() {
+			b.endedAt = data.EndedAt
+		} else if e.Timestamp != nil {
+			b.endedAt = *e.Timestamp
+		} else if !b.startedAt.IsZero() {
+			b.endedAt = time.Now()
+		}
+	}
+	m.markTranscriptDirty()
 }
 
 func (m *Model) applyToolInput(e session.Event) {
@@ -139,6 +227,7 @@ func (m *Model) applyMessage(e session.Event) {
 	role := strings.ToLower(strings.TrimSpace(e.Role))
 	switch role {
 	case "user":
+		m.active = true
 		if m.sessionTitle == "" {
 			m.sessionTitle = clipText(strings.Join(strings.Fields(e.Text), " "), 30)
 		}
@@ -148,6 +237,18 @@ func (m *Model) applyMessage(e session.Event) {
 		m.markTranscriptDirty()
 	case "assistant", "":
 		defer m.attachTurnUsage(e.TurnID)
+		var metadata struct {
+			Segment bool `json:"segment"`
+		}
+		if json.Unmarshal(e.Data, &metadata) == nil && metadata.Segment {
+			b := m.streamingAssistant(e.TurnID)
+			if b == nil {
+				b = m.upsertBlock("assistant:segment:"+turnIdentity(e)+":"+eventIdentity(e), blockAssistant, e.TurnID)
+			}
+			b.text, b.streaming = e.Text, false
+			m.markTranscriptDirty()
+			return
+		}
 		if e.TurnID != "" {
 			assistantBlocks := m.assistantBlocks(e.TurnID)
 			if len(assistantBlocks) > 0 {
@@ -374,8 +475,11 @@ func (m *Model) finishTurn(turnID string) {
 	for i := range m.blocks {
 		if turnID == "" || m.blocks[i].turnID == turnID {
 			m.blocks[i].streaming = false
-			if m.blocks[i].kind == blockTool && m.blocks[i].toolState == "running" {
+			if (m.blocks[i].kind == blockTool || m.blocks[i].kind == blockReasoning) && m.blocks[i].toolState == "running" {
 				m.blocks[i].toolState = "done"
+				if m.blocks[i].kind == blockReasoning && !m.blocks[i].startedAt.IsZero() && m.blocks[i].endedAt.IsZero() {
+					m.blocks[i].endedAt = time.Now()
+				}
 			}
 		}
 	}
@@ -391,7 +495,18 @@ func (m *Model) upsertBlock(key string, kind messageBlockKind, turnID string) *m
 	}
 	m.blocks = append(m.blocks, messageBlock{key: key, kind: kind, turnID: turnID, firstSeq: m.currentEventSeq})
 	if len(m.blocks) > maxTranscriptBlocks {
+		if m.past != nil {
+			m.pastConnectLive = false
+		}
 		m.blocks = append([]messageBlock(nil), m.blocks[len(m.blocks)-maxTranscriptBlocks:]...)
+		if m.windowOldest != 0 {
+			for _, block := range m.blocks {
+				if block.firstSeq > 0 {
+					m.windowOldest = block.firstSeq
+					break
+				}
+			}
+		}
 		m.blockIndex = make(map[string]int, len(m.blocks))
 		for i := range m.blocks {
 			m.blockIndex[m.blocks[i].key] = i
@@ -409,7 +524,7 @@ func (m *Model) markTranscriptDirty() {
 
 func (m *Model) hasRunningToolTimer() bool {
 	for _, b := range m.blocks {
-		if b.kind == blockTool && b.toolState == "running" && !b.startedAt.IsZero() {
+		if (b.kind == blockTool || b.kind == blockReasoning) && b.toolState == "running" && !b.startedAt.IsZero() {
 			return true
 		}
 	}
@@ -512,12 +627,16 @@ func (m *Model) transcriptRows(width int) []string {
 	}
 	rows := make([]string, 0, len(m.blocks)*2)
 	m.toolRowOffsets = make(map[int]string)
+	m.messageRowOffsets = make(map[int]uint64)
 	for i := range m.blocks {
 		if i > 0 {
 			rows = append(rows, "")
 		}
 		blockRows := renderMessageBlock(m.blocks[i], width)
-		if m.blocks[i].kind == blockTool {
+		for row := range blockRows {
+			m.messageRowOffsets[len(rows)+row] = m.blocks[i].firstSeq
+		}
+		if m.blocks[i].kind == blockTool || m.blocks[i].kind == blockReasoning {
 			for row := range blockRows {
 				m.toolRowOffsets[len(rows)+row] = m.blocks[i].key
 			}
@@ -541,11 +660,59 @@ func renderMessageBlock(block messageBlock, width int) []string {
 		return out
 	case blockTool:
 		return renderToolBlock(block, width)
+	case blockReasoning:
+		return renderReasoningBlock(block, width)
 	case blockError:
 		return renderSystemBlock("error", block.text, width, errorStyle)
 	default:
 		return renderSystemBlock("", block.text, width, mutedStyle)
 	}
+}
+
+func renderReasoningBlock(block messageBlock, width int) []string {
+	marker := "▸"
+	if block.expanded {
+		marker = "▾"
+	}
+	state := "done"
+	if block.streaming {
+		state = "thinking"
+	}
+	tokens := block.reasoningTokens
+	approx := ""
+	if !block.reasoningTokensKnown {
+		tokens = estimateReasoningTokens(block.text)
+		approx = "~"
+	}
+	right := state + " · " + approx + formatCount(tokens) + " tokens"
+	if elapsed := toolElapsed(block, time.Now()); elapsed != "" {
+		right += " · " + elapsed
+	}
+	header := marker + " reasoning"
+	if space := width - runewidth.StringWidth(header) - runewidth.StringWidth(right); space > 0 {
+		header += strings.Repeat(" ", space) + right
+	}
+	out := []string{fillStyledLine(toolBlockStyle, clipText(header, width), width)}
+	if block.expanded {
+		for _, line := range strings.Split(sanitize(block.text), "\n") {
+			for _, part := range wrapCodeLine(line, width-4) {
+				out = append(out, fillStyledLine(toolBlockStyle, "  "+part, width))
+			}
+		}
+	}
+	return out
+}
+
+func estimateReasoningTokens(text string) int64 {
+	var ascii, other int64
+	for _, r := range text {
+		if r < 128 {
+			ascii++
+		} else {
+			other++
+		}
+	}
+	return (ascii+3)/4 + (other*2+2)/3
 }
 
 func renderUserBlock(text string, width int) []string {

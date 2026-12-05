@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"really-light-agent/internal/session"
@@ -71,6 +72,9 @@ func TestHistoryPagingBackAndForwardWhileLiveContinues(t *testing.T) {
 	if m.past == nil || m.pastOldest != 51 || m.pastNewest != 250 {
 		t.Fatalf("page: %d-%d", m.pastOldest, m.pastNewest)
 	}
+	if rows := strings.Join(m.transcriptWithPermission(), "\n"); !strings.Contains(rows, "message 250") || !strings.Contains(rows, "message 251") {
+		t.Fatal("history and live messages must remain visible across the page boundary")
+	}
 	// Live events continue to update the live transcript, not the page being read.
 	m.applyEvent(session.Event{Seq: 451, Type: "message", Role: "user", Text: "new live message"})
 	if m.past.blocks[0].text != "message 51" {
@@ -82,19 +86,14 @@ func TestHistoryPagingBackAndForwardWhileLiveContinues(t *testing.T) {
 		t.Fatal("oldest page not requested")
 	}
 	m.Update(cmd())
-	if m.pastOldest != 1 || m.pastNewest != 50 {
-		t.Fatalf("oldest page: %d-%d", m.pastOldest, m.pastNewest)
+	if m.pastOldest != 1 || m.pastNewest != 250 || !m.pastConnectLive {
+		t.Fatalf("loaded history: %d-%d, connected=%v", m.pastOldest, m.pastNewest, m.pastConnectLive)
 	}
-	cmd = m.scroll(100000)
-	if cmd == nil {
-		cmd = m.scroll(1)
-	}
-	if cmd == nil {
-		t.Fatal("newer page not requested")
-	}
-	m.Update(cmd())
-	if m.pastOldest != 51 || m.pastNewest != 250 {
-		t.Fatalf("newer page: %d-%d", m.pastOldest, m.pastNewest)
+	rows := strings.Join(m.transcriptWithPermission(), "\n")
+	for _, message := range []string{"message 1", "message 50", "message 51", "message 250", "message 251", "new live message"} {
+		if !strings.Contains(rows, message) {
+			t.Fatalf("missing %s", message)
+		}
 	}
 	m.scroll(100000)
 	if m.past != nil {
@@ -123,5 +122,46 @@ func TestJumpDoesNotReplaceLiveTranscript(t *testing.T) {
 	m.Update(cmd())
 	if m.past == nil || m.past.blocks[0].text != "message 1" || m.blocks[len(m.blocks)-1].text != "live" {
 		t.Fatal("jump replaced or lost live history")
+	}
+}
+
+func TestHistoryPagingKeepsBoundedWindowAndReconnectsLive(t *testing.T) {
+	f := &pagingClient{}
+	for i := 1; i <= 1500; i++ {
+		f.entries = append(f.entries, session.Entry{Seq: uint64(i * 2), ID: fmt.Sprint(i), Type: "message", Role: "user", Text: fmt.Sprintf("message %d", i)})
+	}
+	m := New(Options{Client: f, SessionID: "s"})
+	m.width, m.height = 80, 15
+	for _, entry := range f.entries[1400:] {
+		m.applyEvent(entry.Event())
+	}
+	for i := 0; i < 4; i++ {
+		m.scroll(-100000)
+		cmd := m.scroll(-1)
+		if cmd == nil {
+			t.Fatalf("older page %d not requested", i)
+		}
+		m.Update(cmd())
+	}
+	if len(m.pastEvents) != maxHistoryWindowEvents || m.pastConnectLive {
+		t.Fatalf("bounded history: %d, connected=%v", len(m.pastEvents), m.pastConnectLive)
+	}
+	for i := 0; i < 4 && !m.pastConnectLive; i++ {
+		m.scroll(100000)
+		cmd := m.scroll(1)
+		if cmd == nil {
+			t.Fatal("newer page not requested")
+		}
+		m.Update(cmd())
+	}
+	if !m.pastConnectLive {
+		t.Fatal("failed to reconnect live window across sequence gaps")
+	}
+	if len(m.pastEvents) > maxHistoryWindowEvents {
+		t.Fatal("history window exceeded limit")
+	}
+	rows := strings.Join(m.transcriptWithPermission(), "\n")
+	if !strings.Contains(rows, "message 1400") || !strings.Contains(rows, "message 1401") {
+		t.Fatal("messages missing at live boundary")
 	}
 }

@@ -139,3 +139,34 @@ func TestModelSearchPrioritizesPrefix(t *testing.T) {
 		t.Fatalf("ranked models: %v", got)
 	}
 }
+
+type modelContextFake struct{ modelDialogFake }
+
+func (f *modelContextFake) ModelContextWindow(_ context.Context, model string) (int64, error) {
+	if model == "local/a" {
+		return 65536, nil
+	}
+	return 131072, nil
+}
+
+func TestModelSelectionLoadsContextAndRejectsStaleResults(t *testing.T) {
+	f := &modelContextFake{modelDialogFake: modelDialogFake{fakeClient: fakeClient{ch: make(chan session.Event, 1)}}}
+	m := New(Options{Client: f, SessionID: "s", Model: "old/model", ContextMax: 4096})
+	m.metrics.used, m.metrics.usedKnown = 100, true
+	m.modelDialog.open = true
+	_, first := m.Update(modelApplyMsg{model: "local/a", epoch: m.epoch})
+	if first == nil || m.metrics.maxKnown || m.metrics.usedKnown {
+		t.Fatal("model change did not clear old context and request new limit")
+	}
+	firstResult := first()
+	m.modelDialog.open = true
+	_, second := m.Update(modelApplyMsg{model: "local/b", epoch: m.epoch})
+	m.Update(firstResult)
+	if m.metrics.maxKnown {
+		t.Fatal("stale lookup applied to new model")
+	}
+	m.Update(second())
+	if !m.metrics.maxKnown || m.metrics.max != 131072 {
+		t.Fatalf("context limit: %+v", m.metrics)
+	}
+}

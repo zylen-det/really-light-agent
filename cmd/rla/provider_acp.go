@@ -54,6 +54,16 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 		defer cancel()
 		models = append(models, engine.CodexModels(ctx)...)
 		return map[string]any{"models": models}, nil
+	case "_rla/provider/model-context":
+		var params struct {
+			Model string `json:"model"`
+		}
+		if json.Unmarshal(r.Params, &params) != nil || strings.TrimSpace(params.Model) == "" {
+			return nil, &acp.Error{Code: acp.InvalidParams, Message: "model is required"}
+		}
+		ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		defer cancel()
+		return map[string]int64{"contextMax": engine.ModelContextWindow(ctx, p.catalog, p.creds, params.Model)}, nil
 	case "_rla/session/set-permission-mode":
 		if p.manager == nil {
 			return nil, &acp.Error{Code: acp.InternalError, Message: "session manager unavailable"}

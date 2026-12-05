@@ -726,3 +726,72 @@ func TestReasoningPersistsAndRejectsStaleModel(t *testing.T) {
 		t.Fatalf("reasoning=%q", s.Reasoning)
 	}
 }
+
+type reasoningStreamRunner struct{}
+
+func (reasoningStreamRunner) Run(_ context.Context, _ Request, emit func(Event)) error {
+	data := []byte(`{"id":"1"}`)
+	emit(Event{Type: "reasoning_start", Data: data})
+	emit(Event{Type: "reasoning_delta", Data: data, Text: "partial"})
+	emit(Event{Type: "reasoning_end", Data: data, Text: "partial"})
+	return nil
+}
+func TestReasoningStreamPersistsCompletedContent(t *testing.T) {
+	root := t.TempDir()
+	m, err := New(root, reasoningStreamRunner{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := m.Create(root, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, events, unsubscribe, err := m.Subscribe(s.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsubscribe()
+	if _, err = m.Submit(s.ID, "turn", "hello", ""); err != nil {
+		t.Fatal(err)
+	}
+	var gotDelta, gotEnd bool
+	for !gotEnd {
+		select {
+		case e := <-events:
+			if e.Type == "reasoning_delta" && e.Text == "partial" {
+				gotDelta = true
+			}
+			if e.Type == "reasoning_end" && e.Text == "partial" {
+				gotEnd = true
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("reasoning events timed out")
+		}
+	}
+	if !gotDelta {
+		t.Fatal("missing live reasoning delta")
+	}
+	waitBusy(t, m, false)
+	m.Close()
+	m, err = New(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	entries, err := m.History(s.ID, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, e := range entries {
+		if e.Type == "reasoning_delta" || e.Type == "reasoning_start" {
+			t.Fatal("transient reasoning persisted")
+		}
+		if e.Type == "reasoning_end" && e.Text == "partial" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("persisted reasoning count=%d", count)
+	}
+}

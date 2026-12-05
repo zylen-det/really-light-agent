@@ -3,6 +3,8 @@ package tui
 import (
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"context"
 	"fmt"
@@ -118,7 +120,7 @@ func (d *resumeDialog) lines(width, height int) []string {
 	if !d.open {
 		return nil
 	}
-	w, _, lines, line := selectorFrame(width, "Select session", &d.query)
+	w, inner, lines, line := selectorFrame(width, "Select session", &d.query)
 	switch {
 	case d.loading:
 		lines = append(lines, line("Loading sessions…"))
@@ -140,6 +142,7 @@ func (d *resumeDialog) lines(width, height int) []string {
 		if end > len(items) {
 			end = len(items)
 		}
+		now := time.Now()
 		for i := start; i < end; i++ {
 			item := items[i]
 			marker := "  "
@@ -150,8 +153,22 @@ func (d *resumeDialog) lines(width, height int) []string {
 			if title == "" {
 				title = "（新对话）"
 			}
-			title = clipText(sanitize(title), 30)
-			label := fmt.Sprintf("%s%s  ·  %s  ·  %s", marker, title, relativeTime(item.UpdatedAt, time.Now()), sanitize(item.CWD))
+			title = strings.Join(strings.Fields(sanitize(title)), " ")
+			path := strings.Join(strings.Fields(sanitize(item.CWD)), " ")
+			when := relativeTime(item.UpdatedAt, now)
+			text := title
+			if path != "" {
+				text += "  " + path
+			}
+			// Reserve the right edge for the timestamp, even for long titles.
+			available := inner - lipgloss.Width(marker) - lipgloss.Width(when) - 2
+			var label string
+			if available < 0 {
+				label = marker + ansi.Truncate(when, maxInt(0, inner-lipgloss.Width(marker)), "")
+			} else {
+				text = ansi.Truncate(text, available, "")
+				label = marker + text + strings.Repeat(" ", inner-lipgloss.Width(marker)-lipgloss.Width(text)-lipgloss.Width(when)) + when
+			}
 			if i == d.selected {
 				label = paletteSelectedStyle.Render(label)
 			}

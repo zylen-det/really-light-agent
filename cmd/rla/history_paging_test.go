@@ -83,4 +83,37 @@ func TestHistoryPagingRPCAndRecentSubscription(t *testing.T) {
 			t.Fatalf("missing replay event %d", want)
 		}
 	}
+	snapshot, initial, live, err := x.SubscribeWindow(context.Background(), s.ID, 80, 24)
+	if err != nil || snapshot.Seq != 220 || snapshot.Title != "hello" || len(initial) == 0 || len(initial) >= 200 || initial[0].Role != "user" {
+		t.Fatalf("window snapshot=%+v events=%d error=%v", snapshot, len(initial), err)
+	}
+	if initial[len(initial)-1].Seq != snapshot.Seq {
+		t.Fatal("initial window did not include the latest persisted event")
+	}
+	older, err := x.HistoryBefore(context.Background(), s.ID, initial[0].Seq, 200)
+	if err != nil || len(older) == 0 || older[len(older)-1].Event().Seq+1 != initial[0].Seq {
+		t.Fatalf("history boundary: len=%d err=%v", len(older), err)
+	}
+	match, wrapped, err := x.SearchHistory(context.Background(), s.ID, "message 50", 0, false)
+	if err != nil || wrapped || match != 99 {
+		t.Fatalf("search match=%d wrapped=%v err=%v", match, wrapped, err)
+	}
+	if _, err = m.Submit(s.ID, "", "after snapshot", ""); err != nil {
+		t.Fatal(err)
+	}
+	for want := uint64(221); want <= 222; want++ {
+		select {
+		case event, ok := <-live:
+			if !ok || event.Seq != want {
+				t.Fatalf("live want %d: %+v (open=%v)", want, event, ok)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("missing live event %d", want)
+		}
+	}
+	select {
+	case event := <-live:
+		t.Fatalf("duplicate live event after resubscribing: %+v", event)
+	case <-time.After(50 * time.Millisecond):
+	}
 }

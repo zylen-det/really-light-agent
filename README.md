@@ -11,7 +11,13 @@ go run ./cmd/rla --resume SESSION_ID "continue"
 Run the ACP WebSocket daemon on loopback with `go run ./cmd/rla --serve --listen 127.0.0.1:4317`, or use `--stdio` for a process-hosted ACP client. State and append-only session history default to `$XDG_STATE_HOME/rla` (or `~/.local/state/rla`); override with `--state` or `RLA_STATE`.
 
 Coding tools require runtime permission and are denied automatically in non-interactive headless mode.
+When `rtk` is available on the backend's PATH, the command tool uses it to rewrite supported commands for shorter output. Unsupported commands or unavailable RTK run normally. The permission prompt shows both the original and rewritten command. Set `RTK_DISABLED=1` in the backend environment to disable rewriting; output files contain the output produced by the executed command, including any RTK filtering.
 In the TUI, approve a permission request with Ctrl+Y or deny it with Ctrl+N.
+Press Esc to leave the composer and browse without losing the draft. In browse
+mode, `j`/`k` scroll, `gg`/`G` go to the first/latest message, `/` searches
+saved messages, and `n`/`N` move between matches. Press `i` or Enter to return
+to the composer. Ctrl+C interrupts the current turn in either mode; queued turns
+remain queued. `/exit` exits the TUI.
 Use `/permission` to choose Ask or YOLO for the current session. YOLO automatically approves subsequent tool permission requests, including commands and network or MCP operations; it does not add a sandbox or bypass tool validation and trust checks. Pending requests still need an answer. The mode returns to Ask when the backend restarts.
 The `/resume` picker searches session titles and paths; titles use the first user prompt.
 `/reasoning` opens the current model's supported effort choices; choose `default` to clear the override. Models without advertised reasoning controls show no choices. `/reasoning high` remains available as a direct, validated command.

@@ -19,8 +19,18 @@ type rpcClient struct {
 	url, token string
 	mu         sync.Mutex
 	subs       map[string]chan session.Event
+	subIDs     map[string]string
+	nextSub    uint64
 	closeOnce  sync.Once
 	closeErr   error
+}
+
+func (x *rpcClient) ModelContextWindow(ctx context.Context, model string) (int64, error) {
+	var result struct {
+		ContextMax int64 `json:"contextMax"`
+	}
+	err := x.call(ctx, "_rla/provider/model-context", map[string]string{"model": model}, &result)
+	return result.ContextMax, err
 }
 
 func newRPCClient(ctx context.Context, url, token string) (*rpcClient, error) {
@@ -28,20 +38,22 @@ func newRPCClient(ctx context.Context, url, token string) (*rpcClient, error) {
 	if e != nil {
 		return nil, e
 	}
-	x := &rpcClient{c: c, url: url, token: token, subs: map[string]chan session.Event{}}
+	x := &rpcClient{c: c, url: url, token: token, subs: map[string]chan session.Event{}, subIDs: map[string]string{}}
 	c.SetHandler(acp.HandlerFunc(func(_ context.Context, r acp.Request) (any, error) {
 		if r.Method == "_rla/event" {
 			var p struct {
-				Event session.Event `json:"event"`
+				Event          session.Event `json:"event"`
+				SubscriptionID string        `json:"subscriptionId"`
 			}
 			if json.Unmarshal(r.Params, &p) == nil {
 				x.mu.Lock()
-				if ch := x.subs[p.Event.SessionID]; ch != nil {
+				if ch := x.subs[p.Event.SessionID]; ch != nil && (p.SubscriptionID == "" || p.SubscriptionID == x.subIDs[p.Event.SessionID]) {
 					select {
 					case ch <- p.Event:
 					default:
 						close(ch)
 						delete(x.subs, p.Event.SessionID)
+						delete(x.subIDs, p.Event.SessionID)
 					}
 				}
 				x.mu.Unlock()
@@ -55,6 +67,7 @@ func newRPCClient(ctx context.Context, url, token string) (*rpcClient, error) {
 		for id, ch := range x.subs {
 			close(ch)
 			delete(x.subs, id)
+			delete(x.subIDs, id)
 		}
 		x.mu.Unlock()
 	}()
@@ -81,6 +94,39 @@ func (x *rpcClient) Subscribe(ctx context.Context, id string, after uint64) (<-c
 func (x *rpcClient) SubscribeRecent(ctx context.Context, id string) (<-chan session.Event, error) {
 	return x.subscribe(ctx, id, 0, true)
 }
+func (x *rpcClient) SubscribeWindow(ctx context.Context, id string, width, height int) (session.Snapshot, []session.Event, <-chan session.Event, error) {
+	x.mu.Lock()
+	ch := make(chan session.Event, 512)
+	if old := x.subs[id]; old != nil {
+		close(old)
+	}
+	x.subs[id] = ch
+	x.nextSub++
+	subscriptionID := fmt.Sprint(x.nextSub)
+	x.subIDs[id] = subscriptionID
+	x.mu.Unlock()
+	var result struct {
+		Snapshot session.Snapshot `json:"snapshot"`
+		Events   []session.Event  `json:"events"`
+	}
+	err := x.call(ctx, "_rla/session/subscribe-window", map[string]any{"sessionId": id, "width": width, "height": height, "subscriptionId": subscriptionID}, &result)
+	if err == nil {
+		return result.Snapshot, result.Events, ch, nil
+	}
+	x.mu.Lock()
+	if x.subs[id] == ch {
+		delete(x.subs, id)
+		delete(x.subIDs, id)
+		close(ch)
+	}
+	x.mu.Unlock()
+	var rpcErr *acp.Error
+	if errors.As(err, &rpcErr) && rpcErr.Code == acp.MethodNotFound {
+		fallback, e := x.SubscribeRecent(ctx, id)
+		return session.Snapshot{}, nil, fallback, e
+	}
+	return session.Snapshot{}, nil, nil, err
+}
 func (x *rpcClient) subscribe(ctx context.Context, id string, after uint64, recent bool) (<-chan session.Event, error) {
 	x.mu.Lock()
 	ch := make(chan session.Event, 512)
@@ -91,10 +137,13 @@ func (x *rpcClient) subscribe(ctx context.Context, id string, after uint64, rece
 		close(old)
 	}
 	x.subs[id] = ch
+	x.nextSub++
+	subscriptionID := fmt.Sprint(x.nextSub)
+	x.subIDs[id] = subscriptionID
 	x.mu.Unlock()
 	var s session.Snapshot
 	method := "session/subscribe"
-	params := map[string]any{"sessionId": id, "after": after}
+	params := map[string]any{"sessionId": id, "after": after, "subscriptionId": subscriptionID}
 	if recent {
 		method = "_rla/session/subscribe-recent"
 		params["limit"] = 200
@@ -110,6 +159,7 @@ func (x *rpcClient) subscribe(ctx context.Context, id string, after uint64, rece
 		x.mu.Lock()
 		if x.subs[id] == ch {
 			delete(x.subs, id)
+			delete(x.subIDs, id)
 			close(ch)
 		}
 		x.mu.Unlock()
@@ -304,6 +354,14 @@ func (x *rpcClient) HistoryAfter(ctx context.Context, id string, after uint64, l
 	var out []session.Entry
 	err := x.call(ctx, "_rla/session/history-after", map[string]any{"sessionId": id, "after": after, "limit": limit}, &out)
 	return out, err
+}
+func (x *rpcClient) SearchHistory(ctx context.Context, id, query string, from uint64, backward bool) (uint64, bool, error) {
+	var result struct {
+		Seq     uint64 `json:"seq"`
+		Wrapped bool   `json:"wrapped"`
+	}
+	err := x.call(ctx, "_rla/session/history-search", map[string]any{"sessionId": id, "query": query, "after": from, "backward": backward}, &result)
+	return result.Seq, result.Wrapped, err
 }
 
 func (x *rpcClient) Slash(ctx context.Context, id, method, arg string) (string, error) {

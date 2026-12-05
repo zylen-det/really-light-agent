@@ -2,10 +2,177 @@ package session
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
+	"strings"
 	"sync"
+
+	"github.com/mattn/go-runewidth"
 )
+
+func encodeContextUsage(used, max int64) json.RawMessage {
+	data := map[string]int64{"context_used": used}
+	if max > 0 {
+		data["context_max"] = max
+	}
+	encoded, _ := json.Marshal(data)
+	return encoded
+}
+
+// latestContextUsage migrates older sessions without loading their full history.
+// Only follow the tail when it is the active branch; switched branches are
+// deliberately left unknown rather than using another branch's token count.
+func latestContextUsage(path, leaf, model string) (json.RawMessage, error) {
+	f, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	remaining := info.Size()
+	var carry []byte
+	first := true
+	for remaining > 0 {
+		size := min(int64(64*1024), remaining)
+		remaining -= size
+		chunk := make([]byte, size)
+		if _, err = f.ReadAt(chunk, remaining); err != nil && err != io.EOF {
+			return nil, err
+		}
+		parts := bytes.Split(append(chunk, carry...), []byte{'\n'})
+		start := 1
+		if remaining == 0 {
+			start = 0
+		}
+		for i := len(parts) - 1; i >= start; i-- {
+			if len(bytes.TrimSpace(parts[i])) == 0 {
+				continue
+			}
+			var entry Entry
+			if json.Unmarshal(parts[i], &entry) != nil {
+				continue
+			}
+			if first {
+				first = false
+				if leaf != "" && entry.ID != leaf {
+					return nil, nil
+				}
+			}
+			event := entry.Event()
+			if event.Type == "summary" {
+				return nil, nil
+			}
+			if event.Type != "usage" {
+				continue
+			}
+			var u struct {
+				Model string `json:"usage_model"`
+				Used  *int64 `json:"context_used"`
+				Max   int64  `json:"context_max"`
+			}
+			if json.Unmarshal(event.Data, &u) != nil {
+				continue
+			}
+			if u.Model != "" && u.Model != model {
+				return nil, nil
+			}
+			if u.Used == nil || *u.Used <= 0 {
+				continue
+			}
+			return encodeContextUsage(*u.Used, u.Max), nil
+		}
+		if remaining > 0 {
+			carry = append(carry[:0], parts[0]...)
+			if len(carry) > 16*1024*1024 {
+				return nil, fmt.Errorf("history entry exceeds 16 MiB")
+			}
+		}
+	}
+	return nil, nil
+}
+
+// recentWindow reads backward in fixed-sized chunks and stops once the
+// estimated viewport is filled, without loading the entire history.
+func recentWindow(path string, width, height int) ([]Event, error) {
+	f, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	remaining := info.Size()
+	var carry []byte
+	var newest []Event
+	rows := 0
+	budget := max(12, min(height, 200)+5)
+	columns := max(16, width-12)
+	const maxEntries = 500
+	consume := func(line []byte) bool {
+		if len(bytes.TrimSpace(line)) == 0 {
+			return false
+		}
+		var entry Entry
+		if json.Unmarshal(line, &entry) != nil {
+			return false
+		}
+		ev := entry.Event()
+		newest = append(newest, ev)
+		switch ev.Type {
+		case "message", "steer", "summary", "error":
+			if ev.Type != "message" || ev.Role == "user" || ev.Role == "assistant" || ev.Role == "system" || ev.Role == "" {
+				rows += 3 + runewidth.StringWidth(ev.Text)/columns + strings.Count(ev.Text, "\n")
+			}
+		case "tool_start", "reasoning_end":
+			rows += 2
+		}
+		return len(newest) >= maxEntries || (rows >= budget && ev.Type == "message" && ev.Role == "user")
+	}
+	for remaining > 0 {
+		size := min(int64(64*1024), remaining)
+		remaining -= size
+		chunk := make([]byte, size)
+		if _, err := f.ReadAt(chunk, remaining); err != nil && err != io.EOF {
+			return nil, err
+		}
+		data := append(chunk, carry...)
+		parts := bytes.Split(data, []byte{'\n'})
+		first := 1
+		if remaining == 0 {
+			first = 0
+		}
+		for i := len(parts) - 1; i >= first; i-- {
+			if consume(parts[i]) {
+				remaining = 0
+				break
+			}
+		}
+		if remaining > 0 {
+			carry = append(carry[:0], parts[0]...)
+			if len(carry) > 16*1024*1024 {
+				return nil, fmt.Errorf("history entry exceeds 16 MiB")
+			}
+		}
+	}
+	for i, j := 0, len(newest)-1; i < j; i, j = i+1, j-1 {
+		newest[i], newest[j] = newest[j], newest[i]
+	}
+	return newest, nil
+}
 
 type Entry struct {
 	Seq       uint64          `json:"seq"`
@@ -186,6 +353,72 @@ func (m *Manager) HistoryAfter(id string, after uint64, limit int) ([]Entry, err
 		}
 	}
 	return out, scanner.Err()
+}
+
+// SearchHistory searches displayed message text in durable chronological
+// history. It wraps once, like Vim, and retains no history-wide index.
+func (m *Manager) SearchHistory(id, query string, from uint64, backward bool) (uint64, bool, error) {
+	query = strings.ToLower(strings.TrimSpace(query))
+	if query == "" {
+		return 0, false, nil
+	}
+	s, err := m.state(id)
+	if err != nil {
+		return 0, false, err
+	}
+	s.mu.Lock()
+	path := s.historyPath
+	s.mu.Unlock()
+	f, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	defer f.Close()
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	var first, last, next, previous uint64
+	for scanner.Scan() {
+		var entry Entry
+		if json.Unmarshal(scanner.Bytes(), &entry) != nil {
+			continue
+		}
+		ev := entry.Event()
+		switch ev.Type {
+		case "message", "steer", "summary", "error":
+		default:
+			continue
+		}
+		if !strings.Contains(strings.ToLower(ev.Text), query) {
+			continue
+		}
+		seq := entryEventSeq(entry)
+		if first == 0 {
+			first = seq
+		}
+		last = seq
+		if seq > from && next == 0 {
+			next = seq
+		}
+		if seq < from {
+			previous = seq
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return 0, false, err
+	}
+	if backward {
+		if previous != 0 {
+			return previous, false, nil
+		}
+		return last, last != 0, nil
+	}
+	if next != 0 {
+		return next, false, nil
+	}
+	return first, first != 0, nil
 }
 
 func firstPrompt(path string) string {

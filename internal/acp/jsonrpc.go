@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"sync"
 	"sync/atomic"
 )
@@ -75,6 +76,46 @@ type Conn struct {
 	touched     atomic.Bool
 	closedMu    sync.Mutex
 	closed      map[string]bool
+	subMu       sync.Mutex
+	sources     map[string]*EventSource
+}
+
+// registerSource replaces an older subscription from the same frontend. The
+// sequence prevents a slower, superseded subscribe request winning the race.
+func (c *Conn) registerSource(source *EventSource) bool {
+	if source.SubscriptionID == "" || source.Snapshot.ID == "" {
+		return true
+	}
+	c.subMu.Lock()
+	if c.sources == nil {
+		c.sources = make(map[string]*EventSource)
+	}
+	old := c.sources[source.Snapshot.ID]
+	if old != nil {
+		next, e1 := strconv.ParseUint(source.SubscriptionID, 10, 64)
+		prior, e2 := strconv.ParseUint(old.SubscriptionID, 10, 64)
+		if e1 == nil && e2 == nil && next < prior {
+			c.subMu.Unlock()
+			return false
+		}
+	}
+	c.sources[source.Snapshot.ID] = source
+	c.subMu.Unlock()
+	if old != nil {
+		old.Close()
+	}
+	return true
+}
+
+func (c *Conn) releaseSource(source *EventSource) {
+	if source.SubscriptionID != "" && source.Snapshot.ID != "" {
+		c.subMu.Lock()
+		if c.sources[source.Snapshot.ID] == source {
+			delete(c.sources, source.Snapshot.ID)
+		}
+		c.subMu.Unlock()
+	}
+	source.Close()
 }
 
 func (c *Conn) ProtocolVersion() uint32 {
@@ -228,7 +269,16 @@ func (c *Conn) dispatch(ctx context.Context, r Request) {
 	var sub *EventSource
 	if source, ok := v.(*EventSource); ok {
 		sub = source
-		v = sub.Snapshot
+		if !c.registerSource(sub) {
+			sub.Close()
+			_ = c.send(Response{JSONRPC: Version, ID: r.ID, Error: &Error{Code: ServerError, Message: "subscription superseded"}})
+			return
+		}
+		if sub.Window {
+			v = map[string]any{"snapshot": sub.Snapshot, "events": sub.Initial}
+		} else {
+			v = sub.Snapshot
+		}
 	}
 	o := Response{JSONRPC: Version, ID: r.ID, Result: v}
 	if e != nil {
@@ -241,20 +291,20 @@ func (c *Conn) dispatch(ctx context.Context, r Request) {
 	}
 	if err := c.send(o); err != nil {
 		if sub != nil {
-			sub.Close()
+			c.releaseSource(sub)
 		}
 		return
 	}
 	if sub != nil {
 		go func() {
-			defer sub.Close()
+			defer c.releaseSource(sub)
 			for {
 				select {
 				case ev, ok := <-sub.Events:
 					if !ok {
 						return
 					}
-					if c.Notify("_rla/event", map[string]any{"seq": ev.Seq, "cursor": ev.Seq, "event": ev}) != nil {
+					if c.Notify("_rla/event", map[string]any{"seq": ev.Seq, "cursor": ev.Seq, "event": ev, "subscriptionId": sub.SubscriptionID}) != nil {
 						return
 					}
 				case <-c.done:
