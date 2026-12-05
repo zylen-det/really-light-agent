@@ -74,13 +74,13 @@ func TestReasoningTimingTokensAndReplay(t *testing.T) {
 		t.Fatal("reasoning timer still running")
 	}
 	header := stripANSI(renderReasoningBlock(m.blocks[0], 80)[0])
-	if !strings.Contains(header, "done · 42 tokens · 1m 12s") {
+	if !strings.Contains(header, "42 tokens · done · 1m 12s") {
 		t.Fatalf("completed header=%q", header)
 	}
 	replay := New(Options{})
 	replay.applyEvent(finished)
 	replay.applyEvent(session.Event{Type: "reasoning_usage", TurnID: "turn", Data: []byte(`{"id":"1","tokens":42}`)})
-	if got := stripANSI(renderReasoningBlock(replay.blocks[0], 80)[0]); !strings.Contains(got, "done · 42 tokens · 1m 12s") {
+	if got := stripANSI(renderReasoningBlock(replay.blocks[0], 80)[0]); !strings.Contains(got, "42 tokens · done · 1m 12s") {
 		t.Fatalf("replay header=%q", got)
 	}
 }

@@ -21,6 +21,8 @@ var (
 	paletteHintStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("243"))
 	userBlockStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("250")).Background(lipgloss.Color("236"))
 	codeBlockStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("249")).Background(lipgloss.Color("235"))
+	diffAddedStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("#8fce8f")).Background(lipgloss.Color("234"))
+	diffRemovedStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("#e08080")).Background(lipgloss.Color("234"))
 	toolBlockStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("246")).Background(lipgloss.Color("234"))
 	inputBlockStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("250")).Background(lipgloss.Color("235"))
 	inputMutedStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("243")).Background(lipgloss.Color("235"))

@@ -254,11 +254,12 @@ func (s *Set) Tools(_ context.Context, req session.Request) ([]fantasy.AgentTool
 		if bytes.Count(b, []byte(in.Old)) != 1 {
 			return fantasy.NewTextErrorResponse("old text must occur exactly once"), nil
 		}
+		startLine := 1 + bytes.Count(b[:bytes.Index(b, []byte(in.Old))], []byte("\n"))
 		b = bytes.Replace(b, []byte(in.Old), []byte(in.New), 1)
 		if e = os.WriteFile(p, b, 0600); e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
-		return fantasy.NewTextResponse("edited"), nil
+		return fantasy.NewTextResponse(fmt.Sprintf("edited (start line %d)", startLine)), nil
 	})
 	grep := fantasy.NewAgentTool("grep", "Search text recursively inside the session workspace", func(ctx context.Context, in grepInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		p := work.root

@@ -720,7 +720,7 @@ func renderReasoningBlock(block messageBlock, width int) []string {
 		tokens = estimateReasoningTokens(block.text)
 		approx = "~"
 	}
-	right := state + " · " + approx + formatCount(tokens) + " tokens"
+	right := approx + formatCount(tokens) + " tokens · " + state
 	if elapsed := toolElapsed(block, time.Now()); elapsed != "" {
 		right += " · " + elapsed
 	}
@@ -799,8 +799,21 @@ func renderToolBlock(block messageBlock, width int) []string {
 		name = "tool"
 	}
 	header := fmt.Sprintf("%s %s", marker, name)
+	var diff []editDiffLine
+	var hasDiff bool
+	var specific string
+	if name == "edit" {
+		var added, removed int
+		diff, added, removed, hasDiff = editDiff(block.input)
+		if hasDiff {
+			specific = editDiffLabel(added, removed)
+		}
+	}
 	timing := toolElapsed(block, time.Now())
 	right := state
+	if specific != "" {
+		right = specific + " · " + right
+	}
 	if timing != "" {
 		right += " · " + timing
 	}
@@ -820,7 +833,40 @@ func renderToolBlock(block messageBlock, width int) []string {
 	}
 	out := []string{fillStyledLine(toolBlockStyle, header, width)}
 	if block.expanded {
-		if input := toolInputLines(block.input); len(input) > 0 {
+		if hasDiff {
+			start := editStartLine(block.detail)
+			digits := 1
+			if start > 0 {
+				for _, change := range diff {
+					digits = max(digits, len(strconv.Itoa(start-1+max(change.oldLine, change.newLine))))
+				}
+			} else {
+				out = append(out, fillStyledLine(toolBlockStyle, "  file line numbers unavailable", width))
+			}
+			for _, change := range diff {
+				style := toolBlockStyle
+				if change.prefix == "+" {
+					style = diffAddedStyle
+				} else if change.prefix == "-" {
+					style = diffRemovedStyle
+				}
+				oldNum, newNum := "", ""
+				if start > 0 && change.oldLine > 0 {
+					oldNum = strconv.Itoa(start + change.oldLine - 1)
+				}
+				if start > 0 && change.newLine > 0 {
+					newNum = strconv.Itoa(start + change.newLine - 1)
+				}
+				prefix := fmt.Sprintf(" %*s %*s %s ", digits, oldNum, digits, newNum, change.prefix)
+				for i, part := range wrapCodeLine(sanitize(change.text), max(1, width-runewidth.StringWidth(prefix))) {
+					p := prefix
+					if i > 0 {
+						p = strings.Repeat(" ", runewidth.StringWidth(prefix))
+					}
+					out = append(out, fillStyledLine(style, p+part, width))
+				}
+			}
+		} else if input := toolInputLines(block.input); len(input) > 0 {
 			for i, line := range input {
 				for j, part := range wrapCodeLine(line, width-4) {
 					prefix := "    "

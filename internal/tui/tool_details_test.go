@@ -6,6 +6,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/mattn/go-runewidth"
 	"really-light-agent/internal/session"
 )
 
@@ -100,5 +101,81 @@ func TestLegacyConcurrentCommandsNotGuessed(t *testing.T) {
 	m.applyEvent(session.Event{Type: "permission", TurnID: "t", Data: []byte(`{"id":"p","tool":"Run command in .: git status"}`)})
 	if m.blocks[0].input != "" || m.blocks[1].input != "" {
 		t.Fatal("ambiguous command was assigned")
+	}
+}
+
+func TestEditToolShowsDiffAndCounts(t *testing.T) {
+	block := messageBlock{toolName: "edit", toolState: "done", expanded: true, input: `{"path":"file.go","old":"same\nold\n","new":"same\nnew\nextra\n"}`}
+	lines := renderToolBlock(block, 80)
+	text := stripANSI(strings.Join(lines, "\n"))
+	for _, want := range []string{"(+2 -1) · done", "file.go", "- old", "+ new", "+ extra", "  same"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %q in %q", want, text)
+		}
+	}
+	block.expanded = false
+	if got := renderToolBlock(block, 80); len(got) != 1 || !strings.Contains(stripANSI(got[0]), "(+2 -1)") {
+		t.Fatalf("collapsed: %q", got)
+	}
+}
+
+func TestEditDiffMissingArgumentsAndEmptyReplacement(t *testing.T) {
+	if _, _, _, ok := editDiff(`{"old":"foo"}`); ok {
+		t.Fatal("incomplete edit should not be treated as diff")
+	}
+	_, added, removed, ok := editDiff(`{"old":"foo\nbar\n","new":""}`)
+	if !ok || added != 0 || removed != 2 {
+		t.Fatalf("counts: %v +%d -%d", ok, added, removed)
+	}
+}
+
+func TestEditDiffRelativeLineNumbers(t *testing.T) {
+	lines, _, _, ok := editDiff(`{"old":"same\nold\ntail\n","new":"same\nnew\nextra\ntail\n"}`)
+	if !ok || len(lines) != 5 {
+		t.Fatalf("diff: %+v", lines)
+	}
+	for i, want := range [][2]int{{1, 1}, {2, 0}, {0, 2}, {0, 3}, {3, 4}} {
+		if lines[i].oldLine != want[0] || lines[i].newLine != want[1] {
+			t.Fatalf("line %d: %+v", i, lines[i])
+		}
+	}
+}
+
+func TestEditDiffAbsoluteLines(t *testing.T) {
+	block := messageBlock{toolName: "edit", toolState: "done", expanded: true, input: `{"path":"a","old":"old\ntail\n","new":"new\ntail\n"}`, detail: `{"data":{"result":{"data":{"text":"edited (start line 42)"}}}}`}
+	text := stripANSI(strings.Join(renderToolBlock(block, 80), "\n"))
+	for _, want := range []string{"42    - old", "   42 + new", "43 43   tail"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %q: %q", want, text)
+		}
+	}
+	block.detail = "edited"
+	text = stripANSI(strings.Join(renderToolBlock(block, 80), "\n"))
+	if !strings.Contains(text, "file line numbers unavailable") {
+		t.Fatalf("missing fallback: %q", text)
+	}
+}
+
+func TestExpandedToolUsesFullTerminalWidth(t *testing.T) {
+	m := New(Options{})
+	m.width, m.height = 80, 30
+	m.applyEvent(session.Event{Seq: 1, Type: "tool_start", TurnID: "t", Data: []byte(`{"id":"a","name":"command"}`)})
+	m.blocks[0].expanded = true
+	rows := m.transcriptRows(m.contentWidth())
+	if len(rows) == 0 || runewidth.StringWidth(stripANSI(rows[0])) != 80 {
+		t.Fatalf("expanded width: %q", rows)
+	}
+	m.View()
+	var y int = -1
+	for row := range m.toolClickRows {
+		y = row
+		break
+	}
+	if y < 0 {
+		t.Fatal("missing clickable tool")
+	}
+	m.Update(tea.MouseClickMsg{X: 79, Y: y, Button: tea.MouseLeft})
+	if m.blocks[0].expanded {
+		t.Fatal("right edge did not collapse tool")
 	}
 }
