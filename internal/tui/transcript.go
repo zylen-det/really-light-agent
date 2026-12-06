@@ -549,8 +549,17 @@ func (m *Model) hasRunningToolTimer() bool {
 	return false
 }
 
-func toolTimerCmd(epoch uint64) tea.Cmd {
-	return tea.Tick(time.Second, func(time.Time) tea.Msg { return toolTickMsg{epoch: epoch} })
+var turbineFrames = [...]string{
+	"⠋⠸⠦", "⠙⠼⠧", "⠹⠴⠇", "⠸⠦⠏", "⠼⠧⠋",
+	"⠴⠇⠙", "⠦⠏⠹", "⠧⠋⠸", "⠇⠙⠼", "⠏⠹⠴",
+}
+
+func toolTimerCmd(epoch uint64, active bool) tea.Cmd {
+	interval := time.Second
+	if active {
+		interval = 45 * time.Millisecond
+	}
+	return tea.Tick(interval, func(time.Time) tea.Msg { return toolTickMsg{epoch: epoch} })
 }
 
 func eventIdentity(e session.Event) string {

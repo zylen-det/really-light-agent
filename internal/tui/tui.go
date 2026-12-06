@@ -137,6 +137,8 @@ type Model struct {
 	initialSizePending    bool
 	mu                    sync.Mutex
 	metrics               usage
+	animationFrame        int
+	timerSecond           int64
 	turnUsage             map[string]usage
 	err                   error
 	errorSequence         uint64
@@ -835,9 +837,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.scheduled = true
 		}
 		var timer tea.Cmd
-		if !m.toolTimer && m.hasRunningToolTimer() {
+		if !m.toolTimer && (m.active || m.hasRunningToolTimer()) {
 			m.toolTimer = true
-			timer = toolTimerCmd(m.epoch)
+			m.timerSecond = time.Now().Unix()
+			timer = toolTimerCmd(m.epoch, m.active)
 		}
 		m.mu.Unlock()
 		if burst {
@@ -913,11 +916,18 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.resumeDialog.close()
 		m.jumptoDialog.close()
 		m.mu.Unlock()
-		return m, tea.Batch(m.listen(), m.loadSessionInfo())
+		return m, tea.Batch(m.listen(), m.loadSessionInfo(), timer)
 	case connectionMsg:
 		if v.connectSeq != 0 && v.connectSeq != m.connectSeq {
 			// A slower, superseded connect attempt must not leak its socket.
 			if v.client != nil {
+		var timer tea.Cmd
+		if m.active {
+			m.toolTimer = true
+			m.animationFrame = 0
+			m.timerSecond = time.Now().Unix()
+			timer = toolTimerCmd(m.epoch, true)
+		}
 				if cc, ok := v.client.(ConnectionControls); ok {
 					_ = cc.Disconnect(context.Background())
 				}
@@ -1138,10 +1148,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.toolTimer = false
-		m.markTranscriptDirty()
-		if m.hasRunningToolTimer() {
+		now := time.Now().Unix()
+		if now != m.timerSecond && m.hasRunningToolTimer() {
+			m.markTranscriptDirty()
+		}
+		m.timerSecond = now
+		if m.active {
+			m.animationFrame = (m.animationFrame + 1) % len(turbineFrames)
+		}
+		if m.active || m.hasRunningToolTimer() {
 			m.toolTimer = true
-			return m, toolTimerCmd(m.epoch)
+			return m, toolTimerCmd(m.epoch, m.active)
 		}
 		return m, nil
 	case tea.KeyPressMsg:
@@ -1896,6 +1913,9 @@ func (m *Model) View() tea.View {
 	}
 	if len(popup) == 0 {
 		popup = m.modelDialog.lines(m.width)
+	}
+	if m.active {
+		status = turbineFrames[m.animationFrame] + " Thinking · " + status
 	}
 	if len(popup) == 0 {
 		popup = m.connectDialog.lines(m.width)
