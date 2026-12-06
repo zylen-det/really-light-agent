@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
+	"really-light-agent/internal/process"
 	"time"
 )
 
@@ -61,7 +61,7 @@ func ensureDaemon(root, ecoConfig string) (string, string, error) {
 		cmd = append(cmd, "--ecosystem-config", ecoConfig)
 	}
 	_ = os.WriteFile(tokFile, []byte(tok), 0600)
-	p, e := os.StartProcess(exe, append([]string{exe}, cmd...), &os.ProcAttr{Files: []*os.File{nil, nil, nil}, Sys: &syscall.SysProcAttr{Setsid: true}})
+	p, e := os.StartProcess(exe, append([]string{exe}, cmd...), &os.ProcAttr{Files: []*os.File{nil, nil, nil}, Sys: process.DaemonAttr()})
 	if e != nil {
 		return "", "", e
 	}

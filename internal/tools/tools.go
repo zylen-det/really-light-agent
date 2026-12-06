@@ -14,12 +14,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"charm.land/fantasy"
 	"really-light-agent/internal/ecosystem"
+	"really-light-agent/internal/process"
 	"really-light-agent/internal/session"
 )
 
@@ -333,10 +333,10 @@ func (s *Set) Tools(_ context.Context, req session.Request) ([]fantasy.AgentTool
 		if e := guard(ctx, description); e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
-		cmd := exec.CommandContext(ctx, "sh", "-c", actual)
+		cmd := process.Shell(ctx, actual)
 		cmd.Dir = work.root
 		cmd.Env = safeEnv()
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		process.Configure(cmd)
 		outDir := filepath.Join(work.root, ".rla-outputs")
 		if err := os.MkdirAll(outDir, 0700); err != nil {
 			return fantasy.NewTextErrorResponse("cannot create command output directory: " + err.Error()), nil
@@ -354,12 +354,6 @@ func (s *Set) Tools(_ context.Context, req session.Request) ([]fantasy.AgentTool
 		preview := &limitedWriter{w: &b, n: commandInlineBytes}
 		writer := io.MultiWriter(artifact, preview)
 		cmd.Stdout, cmd.Stderr = writer, writer
-		cmd.Cancel = func() error {
-			if cmd.Process == nil {
-				return nil
-			}
-			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
 		runErr := cmd.Run()
 		info, statErr := artifact.Stat()
 		if statErr != nil {

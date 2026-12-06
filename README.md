@@ -112,3 +112,12 @@ Press `Esc` to enter Vim browse mode for friction-free transcript navigation; pr
 | `gg` / `G` | Scroll to top / bottom |
 | `/` | Search transcript |
 | `n` / `N` | Next / previous search result |
+
+## Manual release
+
+Run **Actions → Manual release → Run workflow**, select the source branch,
+enter a new tag such as `v1.0.0`, and optionally mark it as a prerelease. The
+workflow runs the Linux test suite, builds Linux and Windows amd64 executables,
+and publishes them with SHA-256 checksums to a GitHub Release. The repository
+must allow the workflow to write contents. Windows binaries are cross-compiled;
+this workflow does not yet run the application or tests on Windows.

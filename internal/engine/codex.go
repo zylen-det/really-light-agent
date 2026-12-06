@@ -10,8 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"really-light-agent/internal/process"
 	"strings"
-	"syscall"
 )
 
 // Read the CLI's model metadata; do not guess limits when it is unavailable.
@@ -65,13 +65,7 @@ type codexMessage struct {
 
 func startCodex(ctx context.Context) (*codexClient, error) {
 	cmd := exec.CommandContext(ctx, "codex", "app-server", "--listen", "stdio://")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
+	process.Configure(cmd)
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -101,7 +95,7 @@ func startCodex(ctx context.Context) (*codexClient, error) {
 func (c *codexClient) close() {
 	_ = c.input.Close()
 	if c.cmd.Process != nil {
-		_ = syscall.Kill(-c.cmd.Process.Pid, syscall.SIGKILL)
+		_ = process.Kill(c.cmd)
 	}
 	_ = c.cmd.Wait()
 }
