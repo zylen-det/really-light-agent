@@ -60,6 +60,13 @@ func runtime(root string, ecoPath string) (*session.Manager, *tools.Set, error) 
 }
 func main() {
 	fs := flag.NewFlagSet(os.Args[0], flag.ExitOnError)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: %s [options] [prompt]\n\n", fs.Name())
+		fmt.Fprintln(fs.Output(), "Without a prompt, start the interactive TUI. With a prompt, run non-interactively and print the response.")
+		fmt.Fprintln(fs.Output(), "Place options before the prompt. Permission requests in non-interactive mode are denied.")
+		fmt.Fprintf(fs.Output(), "\nExamples:\n  %s \"Summarize this project\"\n  %s --json \"Summarize this project\"\n\nOptions:\n", fs.Name(), fs.Name())
+		fs.PrintDefaults()
+	}
 	root := fs.String("state", stateRoot(), "state directory")
 	resume := fs.String("resume", "", "session id")
 	model := fs.String("model", "", "provider/model (defaults to the most recently used model)")
