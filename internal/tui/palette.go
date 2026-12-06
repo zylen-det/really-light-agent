@@ -44,6 +44,36 @@ var paletteItems = []paletteItem{
 	{name: "exit", description: "quit the TUI"},
 }
 
+func helpText() string {
+	var lines []string
+	lines = append(lines, "Commands")
+	for _, item := range paletteItems {
+		lines = append(lines, fmt.Sprintf("  %-16s %s", "/"+item.name, item.description))
+	}
+	lines = append(lines, "", "Shortcuts")
+	for _, item := range []paletteItem{
+		{"Ctrl+K", "open command palette"},
+		{"Ctrl+E", "edit a long prompt"},
+		{"Shift+Enter", "insert a newline"},
+		{"Ctrl+C", "interrupt the active turn"},
+		{"Esc", "enter Vim mode"},
+	} {
+		lines = append(lines, fmt.Sprintf("  %-16s %s", item.name, item.description))
+	}
+	lines = append(lines, "", "Vim mode")
+	for _, item := range []paletteItem{
+		{"i / a / Enter", "return to input"},
+		{"j / k", "scroll transcript"},
+		{"Ctrl+D / Ctrl+U", "scroll half a page"},
+		{"gg / G", "scroll to top / bottom"},
+		{"/", "search transcript"},
+		{"n / N", "next / previous search result"},
+	} {
+		lines = append(lines, fmt.Sprintf("  %-16s %s", item.name, item.description))
+	}
+	return strings.Join(lines, "\n")
+}
+
 func (m *Model) openPalette() {
 	m.palette.open = true
 	m.palette.selected = 0

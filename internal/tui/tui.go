@@ -1532,7 +1532,7 @@ func (m *Model) commandInput() tea.Cmd {
 			return func() tea.Msg { return tea.Quit() }
 		case "help":
 			return func() tea.Msg {
-				return eventsMsg{events: []session.Event{{Type: "help", Text: "/new /resume /fork /jumpto /tree /model /reasoning /compact /context /mcp /skills /plugins /connect(provider) /backend /disconnect /settings /exit · ctrl+k commands · shift+enter newline · esc browse · i insert · j/k scroll · gg/G top/bottom · / search · n/N next/previous · ctrl+c interrupt"}}}
+				return eventsMsg{events: []session.Event{{Type: "help", Text: helpText()}}}
 			}
 		case "context":
 			m.mu.Lock()

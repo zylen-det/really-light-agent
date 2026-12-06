@@ -24,6 +24,7 @@ const (
 	blockReasoning
 	blockSystem
 	blockError
+	blockHelp
 )
 
 type messageBlock struct {
@@ -166,7 +167,9 @@ func (m *Model) applyEvent(e session.Event) {
 		m.attachTurnUsage(e.TurnID)
 		delete(m.turnUsage, e.TurnID)
 		m.finishTurn(e.TurnID)
-	case "command", "context", "settings", "help":
+	case "help":
+		m.appendSystemBlock(blockHelp, e.Type+":"+eventIdentity(e), e.Text, e.TurnID)
+	case "command", "context", "settings":
 		m.appendSystemBlock(blockSystem, e.Type+":"+eventIdentity(e), e.Text, e.TurnID)
 	}
 }
@@ -709,6 +712,14 @@ func renderMessageBlock(block messageBlock, width int) []string {
 		return renderReasoningBlock(block, width)
 	case blockError:
 		return renderSystemBlock("error", block.text, width, errorStyle)
+	case blockHelp:
+		var out []string
+		for _, line := range strings.Split(sanitize(block.text), "\n") {
+			for _, part := range wrapCodeLine(line, width-2) {
+				out = append(out, mutedStyle.Render("  "+part))
+			}
+		}
+		return out
 	default:
 		return renderSystemBlock("", block.text, width, mutedStyle)
 	}
