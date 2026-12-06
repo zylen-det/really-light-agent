@@ -123,3 +123,25 @@ func TestMarkdownCJKParagraphWithLinkWrapsNaturally(t *testing.T) {
 		}
 	}
 }
+
+func TestMarkdownRemovesProviderTerminalControlsBeforeParsing(t *testing.T) {
+	source := "圖片位於 [\x1b[38;2;205;155;104;48;5;235martifacts/tui/current-commands.png\x1b[m](artifacts/tui/current-commands.png)。"
+	m := New(Options{})
+	m.applyEvent(session.Event{Seq: 1, Type: "message", Role: "assistant", Text: source})
+	visible := stripANSI(m.View().Content)
+	if !strings.Contains(visible, "圖片位於 artifacts/tui/current-commands.png。") || strings.Contains(visible, "38;2;205") || strings.Contains(visible, "[m") {
+		t.Fatalf("control sequence leaked into output: %q", visible)
+	}
+}
+
+func TestMarkdownCodeInsideLinkDoesNotLeakStyleCodes(t *testing.T) {
+	for _, dest := range []string{"artifacts/tui/current-commands.png", "https://example.com/file"} {
+		source := "圖片位於 [`artifacts/tui/current-commands.png`](" + dest + ")。"
+		m := New(Options{})
+		m.applyEvent(session.Event{Seq: 1, Type: "message", Role: "assistant", Text: source})
+		visible := stripANSI(m.View().Content)
+		if !strings.Contains(visible, "圖片位於 artifacts/tui/current-commands.png。") || strings.Contains(visible, "38;2;205") || strings.Contains(visible, "[m") {
+			t.Fatalf("nested link style leaked into output: %q", visible)
+		}
+	}
+}

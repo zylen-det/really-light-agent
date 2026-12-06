@@ -20,7 +20,10 @@ import (
 var markdownParser = goldmark.New(goldmark.WithExtensions(extension.GFM))
 
 func renderMarkdownLines(input string, width int) []string {
-	source := []byte(strings.ReplaceAll(input, "\r\n", "\n"))
+	// Provider output can already contain terminal styling. Strip complete
+	// control sequences before parsing, so their parameters never become text
+	// when individual Markdown nodes are sanitized.
+	source := []byte(strings.ReplaceAll(ansi.Strip(input), "\r\n", "\n"))
 	doc := markdownParser.Parser().Parse(text.NewReader(source))
 	r := markdownTerminal{source: source, width: max(8, width)}
 	r.blocks(doc, "")
@@ -186,7 +189,9 @@ func (r *markdownTerminal) inline(parent ast.Node) string {
 
 // OSC 8 links are handled by the terminal; only web URLs are exposed as clickable.
 func markdownLink(label, dest string) string {
-	styled := accentStyle.Underline(true).Render(label)
+	// Nested inline styles may already contain ANSI sequences; styling those
+	// bytes again corrupts them. Apply the link style to the visible label.
+	styled := accentStyle.Underline(true).Render(ansi.Strip(label))
 	u, err := url.Parse(dest)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || strings.ContainsAny(dest, "\x1b\x07\r\n") {
 		return styled
