@@ -36,9 +36,8 @@ func runtime(root string, ecoPath string) (*session.Manager, *tools.Set, error) 
 	ts := tools.New(root)
 	if ecoPath != "" {
 		var cfg struct {
-			Skills  []string              `json:"skills"`
-			Plugins []ecosystem.Plugin    `json:"plugins"`
-			MCP     []ecosystem.MCPServer `json:"mcp"`
+			Skills []string              `json:"skills"`
+			MCP    []ecosystem.MCPServer `json:"mcp"`
 		}
 		b, e := os.ReadFile(ecoPath)
 		if e != nil {
@@ -49,7 +48,7 @@ func runtime(root string, ecoPath string) (*session.Manager, *tools.Set, error) 
 			_ = ts.Close()
 			return nil, nil, e
 		}
-		ts.Configure(cfg.Skills, cfg.Plugins, cfg.MCP)
+		ts.Configure(cfg.Skills, cfg.MCP)
 	}
 	r := engine.New(root, engine.Config{Tools: ts.Tools})
 	m, e := session.New(filepath.Join(root, "sessions"), r)
@@ -69,7 +68,7 @@ func main() {
 	fps := fs.Int("fps", 20, "TUI streaming refresh rate (1-120)")
 	listen := fs.String("listen", "127.0.0.1:0", "serve address")
 	connect := fs.String("connect", "", "ACP WebSocket URL (use an existing daemon)")
-	ecoConfig := fs.String("ecosystem-config", "", "explicit trusted skills/plugins/MCP JSON")
+	ecoConfig := fs.String("ecosystem-config", "", "explicit trusted skills/MCP JSON")
 	token := fs.String("token", "", "ACP bearer token")
 	tokenFile := fs.String("token-file", "", "read daemon token from mode-0600 file")
 	urlFile := fs.String("url-file", "", "write effective daemon URL to file")
@@ -97,10 +96,6 @@ func main() {
 	}
 	if a := fs.Args(); len(a) > 0 && a[0] == "provider" {
 		providerCLI(*root, a[1:])
-		return
-	}
-	if a := fs.Args(); len(a) > 0 && a[0] == "plugin" {
-		pluginCommand(*root, a[1:])
 		return
 	}
 	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
@@ -414,24 +409,4 @@ func providerCommand(root string, args []string) {
 			fatal(e)
 		}
 	}
-}
-
-func pluginCommand(root string, args []string) {
-	if len(args) == 0 || args[0] != "install" {
-		fatal(fmt.Errorf("usage: rla plugin install --source PATH_OR_HTTPS_URL [--name NAME]"))
-	}
-	f := flag.NewFlagSet("plugin install", flag.ExitOnError)
-	source := f.String("source", "", "local directory or HTTPS git URL")
-	name := f.String("name", "", "plugin name")
-	_ = f.Parse(args[1:])
-	if *source == "" {
-		fatal(fmt.Errorf("plugin install requires --source"))
-	}
-	m := ecosystem.New(root)
-	req := session.Request{Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}
-	p, e := m.InstallPlugin(context.Background(), req, *source, *name)
-	if e != nil {
-		fatal(e)
-	}
-	fmt.Printf("installed %s\n", p.Name)
 }

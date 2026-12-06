@@ -1124,28 +1124,49 @@ func (m *Manager) ForkAt(id, leaf, cwd string) (Snapshot, error) {
 		return Snapshot{}, e
 	}
 	sourceCWD, model, reasoning := src.cwd, src.model, src.reasoning
-	all := append([]Entry(nil), src.entries...)
+	if leaf == "" {
+		leaf = src.leaf
+	}
+	// Resolve the chosen branch while holding the same lock as the snapshot.
+	// activeChain handles older histories containing repeated IDs.
+	originalLeaf := src.leaf
+	src.leaf = leaf
+	chain := src.activeChain()
+	src.leaf = originalLeaf
+	if leaf != "" && len(chain) == 0 {
+		src.releaseLocked()
+		src.mu.Unlock()
+		return Snapshot{}, os.ErrNotExist
+	}
+	maxSeq := src.seq
+	src.releaseLocked()
 	src.mu.Unlock()
 	if cwd == "" {
 		cwd = sourceCWD
-	}
-	if leaf == "" {
-		src.mu.Lock()
-		leaf = src.leaf
-		src.mu.Unlock()
 	}
 	n, e := m.Create(cwd, model, reasoning)
 	if e != nil {
 		return Snapshot{}, e
 	}
-	dst := m.sessions[n.ID]
-	for _, x := range all {
-		dst.mu.Lock()
-		dst.appendLocked(x)
-		dst.mu.Unlock()
-		if x.ID == leaf {
+	dst, e := m.state(n.ID)
+	if e != nil {
+		return Snapshot{}, e
+	}
+	dst.mu.Lock()
+	// Copied IDs are retained. Keep new generated IDs above the source's
+	// sequence so a branch with gaps cannot later create duplicate IDs.
+	dst.seq = maxSeq
+	for i := len(chain) - 1; i >= 0; i-- {
+		dst.appendLocked(chain[i])
+		if dst.writeErr != nil {
+			e = dst.writeErr
 			break
 		}
+	}
+	dst.mu.Unlock()
+	if e != nil {
+		_ = m.Delete(n.ID)
+		return Snapshot{}, e
 	}
 	return m.Get(n.ID)
 }

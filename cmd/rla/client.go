@@ -380,8 +380,8 @@ func (x *rpcClient) Slash(ctx context.Context, id, method, arg string) (string, 
 			out.Message = "context compaction scheduled for the next turn"
 		}
 		return out.Message, nil
-	case "mcp", "skills", "plugins":
-		kind := map[string]string{"mcp": "mcp", "skills": "skill", "plugins": "plugin"}[method]
+	case "mcp", "skills":
+		kind := map[string]string{"mcp": "mcp", "skills": "skill"}[method]
 		var out struct {
 			Items []struct {
 				Kind        string `json:"kind"`
@@ -427,4 +427,12 @@ func (x *rpcClient) Disconnect(context.Context) error {
 	}
 	x.closeOnce.Do(func() { x.closeErr = x.c.Close() })
 	return x.closeErr
+}
+
+func (x *rpcClient) Ecosystem(ctx context.Context, id, kind, action, name, source, transport string, enabled, confirmed bool) ([]tui.EcosystemItem, error) {
+	var out struct {
+		Items []tui.EcosystemItem `json:"items"`
+	}
+	err := x.call(ctx, "_rla/ecosystem/manage", map[string]any{"sessionId": id, "kind": kind, "action": action, "name": name, "source": source, "transport": transport, "enabled": enabled, "confirmed": confirmed}, &out)
+	return out.Items, err
 }

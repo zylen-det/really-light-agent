@@ -139,3 +139,65 @@ func TestComposerHistoryRestoresSessionAndStashedDraft(t *testing.T) {
 		t.Fatalf("draft=%q", m.input)
 	}
 }
+
+func TestPaletteSubcommandsAreNested(t *testing.T) {
+	for _, parent := range []string{"skill", "mcp"} {
+		t.Run(parent, func(t *testing.T) {
+			m := New(Options{Client: &ecoFake{}, SessionID: "s"})
+			m.openPalette()
+			m.palette.query = parent
+			for _, item := range m.paletteMatches() {
+				if strings.Contains(item.name, " ") {
+					t.Fatalf("flattened command %q", item.name)
+				}
+			}
+			m.paletteKey(tea.Key{Code: ' ', Text: " "})
+			if !m.palette.open || m.palette.parent != parent {
+				t.Fatal("space did not open submenu")
+			}
+			items := m.paletteMatches()
+			if len(items) != 2 || items[0].name != "list" {
+				t.Fatalf("submenu: %+v", items)
+			}
+			m.paletteKey(tea.Key{Code: tea.KeyEscape})
+			if !m.palette.open || m.palette.parent != "" || m.palette.query != parent {
+				t.Fatal("escape did not return to parent")
+			}
+		})
+	}
+}
+func TestPaletteSubcommandEnter(t *testing.T) {
+	f := &ecoFake{}
+	m := New(Options{Client: f, SessionID: "s"})
+	m.openPalette()
+	m.palette.query = "skill"
+	m.paletteKey(tea.Key{Code: ' ', Text: " "})
+	cmd, _ := m.paletteKey(tea.Key{Code: tea.KeyEnter})
+	if cmd == nil || !m.jumptoDialog.open {
+		t.Fatal("list did not execute")
+	}
+	m.Update(cmd())
+	m.openPalette()
+	m.palette.query = "skill"
+	m.paletteKey(tea.Key{Code: ' ', Text: " "})
+	m.palette.selected = 1
+	m.paletteKey(tea.Key{Code: tea.KeyEnter})
+	if m.palette.open || !m.ecoForm.open {
+		t.Fatalf("input=%q", m.input)
+	}
+}
+
+func TestPaletteShowsSubcommandHintsAndNoSlashOnSubitems(t *testing.T) {
+	m := New(Options{})
+	m.openPalette()
+	m.palette.query = "skill"
+	lines := strings.Join(m.paletteLines(), "\n")
+	if !strings.Contains(lines, "/skill") || !strings.Contains(lines, "[list]") || !strings.Contains(lines, "[install]") {
+		t.Fatalf("missing submenu hint: %q", lines)
+	}
+	m.paletteKey(tea.Key{Code: ' ', Text: " "})
+	lines = strings.Join(m.paletteLines(), "\n")
+	if !strings.Contains(lines, "list") || !strings.Contains(lines, "install") || strings.Contains(lines, "/list") || strings.Contains(lines, "/install") {
+		t.Fatalf("submenu labels: %q", lines)
+	}
+}

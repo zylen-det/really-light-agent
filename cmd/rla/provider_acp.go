@@ -214,6 +214,66 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 			return nil, providerSessionError(e, x.SessionID)
 		}
 		return map[string]any{"sessionId": s.ID, "queued": true, "message": "context compaction scheduled for the next turn"}, nil
+	case "_rla/ecosystem/manage":
+		if !p.AllowMutation {
+			return nil, &acp.Error{Code: acp.ServerError, Message: "ecosystem management requires authenticated daemon"}
+		}
+		if p.toolset == nil || p.manager == nil {
+			return nil, &acp.Error{Code: acp.InternalError, Message: "ecosystem unavailable"}
+		}
+		var x struct {
+			SessionID string `json:"sessionId"`
+			Action    string `json:"action"`
+			Kind      string `json:"kind"`
+			Name      string `json:"name"`
+			Source    string `json:"source"`
+			Transport string `json:"transport"`
+			Enabled   bool   `json:"enabled"`
+			Confirmed bool   `json:"confirmed"`
+		}
+		if err := json.Unmarshal(r.Params, &x); err != nil || x.SessionID == "" || (x.Kind != "skill" && x.Kind != "mcp") {
+			return nil, &acp.Error{Code: acp.InvalidParams, Message: "sessionId and valid kind required"}
+		}
+		if _, err := p.manager.Get(x.SessionID); err != nil {
+			return nil, providerSessionError(err, x.SessionID)
+		}
+		if x.Action == "list" {
+			items, err := p.toolset.ManagedList(ctx, x.Kind)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"items": items}, nil
+		}
+		if !x.Confirmed {
+			return nil, &acp.Error{Code: acp.InvalidParams, Message: "explicit confirmation required"}
+		}
+		var err error
+		switch x.Action {
+		case "toggle":
+			err = p.toolset.SetEcosystemEnabled(x.Kind, x.Name, x.Enabled)
+		case "install":
+			if x.Kind != "skill" {
+				return nil, &acp.Error{Code: acp.InvalidParams, Message: "install supports skills only"}
+			}
+			err = p.toolset.InstallSkill(x.Source, x.Name)
+		case "connect":
+			if x.Kind != "mcp" {
+				return nil, &acp.Error{Code: acp.InvalidParams, Message: "connect supports MCP only"}
+			}
+			server := ecosystem.MCPServer{Name: x.Name, Transport: x.Transport}
+			if x.Transport == "stdio" {
+				server.Command = x.Source
+			} else {
+				server.URL = x.Source
+			}
+			err = p.toolset.RegisterMCP(server)
+		default:
+			return nil, &acp.Error{Code: acp.InvalidParams, Message: "unknown ecosystem action"}
+		}
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true}, nil
 	case "_rla/ecosystem/list":
 		if p.toolset == nil {
 			return nil, &acp.Error{Code: acp.InternalError, Message: "tool discovery unavailable"}

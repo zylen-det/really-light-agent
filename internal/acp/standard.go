@@ -56,7 +56,6 @@ func advertisedCommands() []map[string]any {
 		{"context", "Show context usage"},
 		{"mcp", "List configured MCP servers"},
 		{"skills", "List configured skills"},
-		{"plugins", "List configured plugins"},
 		{"connect", "Connect to another backend"},
 		{"disconnect", "Disconnect the current frontend"},
 		{"settings", "Show session settings"},

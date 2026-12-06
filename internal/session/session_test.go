@@ -795,3 +795,105 @@ func TestReasoningStreamPersistsCompletedContent(t *testing.T) {
 		t.Fatalf("persisted reasoning count=%d", count)
 	}
 }
+
+func TestForkCopiesOnlySelectedBranch(t *testing.T) {
+	d := t.TempDir()
+	m, err := New(d, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	s, err := m.Create(d, "m", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, _ := m.state(s.ID)
+	src.mu.Lock()
+	src.appendLocked(Entry{ID: "root", Type: "message", Text: "root"})
+	src.appendLocked(Entry{ID: "old", Type: "message", Text: "old branch"})
+	src.leaf = "root"
+	src.appendLocked(Entry{ID: "new", Type: "message", Text: "new branch"})
+	src.mu.Unlock()
+	for _, tc := range []struct {
+		leaf string
+		want string
+	}{{"", "new"}, {"old", "old"}} {
+		f, err := m.Fork(s.ID, tc.leaf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries, err := m.History(f.ID, 0, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 2 || entries[0].ID != "root" || entries[1].ID != tc.want || entries[1].ParentID != "root" {
+			t.Errorf("fork leaf %q: got %+v", tc.leaf, entries)
+		}
+	}
+}
+
+func TestForkNewEntryDoesNotReuseSourceID(t *testing.T) {
+	d := t.TempDir()
+	m, err := New(d, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	s, err := m.Create(d, "m", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, _ := m.state(s.ID)
+	src.mu.Lock()
+	src.appendLocked(Entry{Type: "message", Text: "root"})
+	src.appendLocked(Entry{Type: "message", Text: "old"})
+	src.leaf = "1"
+	src.appendLocked(Entry{Type: "message", Text: "new"})
+	src.mu.Unlock()
+	fork, err := m.Fork(s.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, _ := m.state(fork.ID)
+	dst.mu.Lock()
+	dst.appendLocked(Entry{Type: "message", Text: "next"})
+	dst.mu.Unlock()
+	entries, err := m.History(fork.ID, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, entry := range entries {
+		if seen[entry.ID] {
+			t.Fatalf("duplicate ID %q in %+v", entry.ID, entries)
+		}
+		seen[entry.ID] = true
+	}
+}
+
+func TestForkRejectsUnknownLeafWithoutCreatingSession(t *testing.T) {
+	d := t.TempDir()
+	m, err := New(d, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	s, err := m.Create(d, "m", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := m.List(0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Fork(s.ID, "missing"); !os.IsNotExist(err) {
+		t.Fatalf("expected not-exist error, got %v", err)
+	}
+	after, err := m.List(0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(before) {
+		t.Fatalf("created session on failure: before=%d after=%d", len(before), len(after))
+	}
+}

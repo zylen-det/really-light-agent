@@ -183,6 +183,9 @@ type Model struct {
 	modelDialog           modelDialog
 	reasoningDialog       reasoningDialog
 	permissionDialog      reasoningDialog
+	settingsParent        bool
+	ecoPending            ecosystemPending
+	ecoForm               ecosystemForm
 	resumeDialog          resumeDialog
 	jumptoDialog          jumptoDialog
 	model                 string
@@ -301,7 +304,7 @@ func New(o Options) *Model {
 	// Epoch zero is reserved for messages created synchronously by Update (for
 	// example help/context output).  Async commands carry the current epoch so
 	// a result from a connection/session that was replaced cannot be applied.
-	m := &Model{client: o.Client, sessionID: o.SessionID, model: strings.TrimSpace(o.Model), contextMax: o.ContextMax, width: 80, height: 24, epoch: 1, frame: time.Second / time.Duration(fps), historyIndex: -1, inputCursor: -1, connectDialog: newConnectDialog(), providerDialog: newProviderDialog(), modelDialog: newModelDialog(), resumeDialog: newResumeDialog(), jumptoDialog: newJumptoDialog()}
+	m := &Model{client: o.Client, sessionID: o.SessionID, model: strings.TrimSpace(o.Model), contextMax: o.ContextMax, width: 80, height: 24, epoch: 1, frame: time.Second / time.Duration(fps), historyIndex: -1, inputCursor: -1, connectDialog: newConnectDialog(), providerDialog: newProviderDialog(), modelDialog: newModelDialog(), resumeDialog: newResumeDialog(), jumptoDialog: newJumptoDialog(), ecoForm: newEcosystemForm()}
 	if o.ContextMax > 0 {
 		m.metrics.max, m.metrics.maxKnown = o.ContextMax, true
 	}
@@ -459,6 +462,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.permissionMode = v.value
 			if v.seq != 0 {
 				m.permissionDialog.close()
+				if m.settingsParent {
+					return m, m.returnToSettings()
+				}
 			}
 		}
 		return m, nil
@@ -558,6 +564,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.err = nil
 			if v.seq != 0 {
 				m.reasoningDialog.close()
+				if m.settingsParent {
+					return m, m.returnToSettings()
+				}
 			}
 		}
 		return m, nil
@@ -864,12 +873,41 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.resumeDialog.err = v.err.Error()
 		}
 		return m, nil
+	case ecosystemMsg:
+		d := &m.jumptoDialog
+		if v.epoch != m.epoch || !d.open || v.seq != d.seq {
+			return m, nil
+		}
+		d.loading = false
+		if v.err != nil {
+			d.err = v.err.Error()
+			return m, nil
+		}
+		d.ecosystem = v.kind
+		d.err = ""
+		d.items = nil
+		d.selected = 0
+		for _, item := range v.items {
+			state := "off"
+			if item.Enabled {
+				state = "on"
+			}
+			d.items = append(d.items, jumptoMessage{id: item.Name, parent: state, role: "[" + state + "]", text: item.Name + " " + item.Description})
+		}
+		return m, nil
 	case jumptoListMsg:
 		if v.epoch != m.epoch || !m.jumptoDialog.open || v.seq != m.jumptoDialog.seq {
 			return m, nil
 		}
 		m.jumptoDialog.loading = false
-		m.jumptoDialog.items = jumptoMessages(v.entries)
+		if m.jumptoDialog.tree {
+			m.jumptoDialog.items = nil
+			for _, e := range v.entries {
+				m.jumptoDialog.items = append(m.jumptoDialog.items, jumptoMessage{id: e.ID, parent: e.ParentID, seq: e.Seq, text: e.Type + " " + e.Text, role: e.Role})
+			}
+		} else {
+			m.jumptoDialog.items = jumptoMessages(v.entries)
+		}
 		if v.err != nil {
 			m.jumptoDialog.err = v.err.Error()
 		} else if len(m.jumptoDialog.items) == 0 {
@@ -915,12 +953,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.active, m.interrupting = v.snapshot.Active, false
 		m.browsing, m.vimG, m.searchEditing = false, false, false
 		m.searchQuery, m.searchInput, m.searchNotice, m.searchPos = "", "", "", 0
+		m.ecoForm.close()
 		m.providerDialog.close()
 		m.modelDialog.close()
 		m.reasoningDialog.close()
 		m.permissionDialog.close()
 		m.resumeDialog.close()
 		m.jumptoDialog.close()
+		m.settingsParent = false
 		var timer tea.Cmd
 		if m.active {
 			m.toolTimer = true
@@ -991,6 +1031,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.active, m.interrupting = false, false
 		m.browsing, m.vimG, m.searchEditing = false, false, false
 		m.searchQuery, m.searchInput, m.searchNotice, m.searchPos = "", "", "", 0
+		m.ecoForm.close()
 		m.providerDialog.close()
 		m.modelDialog.close()
 		m.reasoningDialog.close()
@@ -1074,6 +1115,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.model = v.model
 		m.modelDialog.close()
+		if m.settingsParent {
+			m.returnToSettings()
+		}
 		return m, m.loadModelContext()
 	case imagePasteMsg:
 		if m.images == nil {
@@ -1094,6 +1138,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.searchEditing {
 			m.searchInput += strings.ReplaceAll(content, "\n", " ")
 			return m, nil
+		}
+		if m.ecoForm.open {
+			return m, m.ecoForm.paste(content)
 		}
 		if m.reasoningDialog.open || m.permissionDialog.open {
 			return m, nil
@@ -1215,10 +1262,26 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 		}
+		if m.ecoForm.open {
+			cmd, submit := m.ecoForm.update(v)
+			if submit {
+				p, err := m.ecoForm.pending()
+				if err != nil {
+					m.ecoForm.err = err.Error()
+					return m, nil
+				}
+				m.ecoForm.close()
+				return m, m.confirmEcosystem(p)
+			}
+			return m, cmd
+		}
 		if d := &m.permissionDialog; d.open {
 			switch k.Code {
 			case tea.KeyEscape:
 				d.close()
+				if m.settingsParent {
+					return m, m.returnToSettings()
+				}
 			case tea.KeyUp:
 				if !d.loading && d.selected > 0 {
 					d.selected--
@@ -1238,6 +1301,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			switch k.Code {
 			case tea.KeyEscape:
 				d.close()
+				if m.settingsParent {
+					return m, m.returnToSettings()
+				}
 			case tea.KeyUp:
 				if !d.loading && d.selected > 0 {
 					d.selected--
@@ -1308,9 +1374,29 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if d.selected+1 < len(d.matches()) {
 					d.selected++
 				}
+			case tea.KeyPgUp:
+				if d.tree && d.offset > 0 {
+					return m, m.loadTreePage(d.offset - 200)
+				}
+			case tea.KeyPgDown:
+				if d.tree && len(d.items) == 200 {
+					return m, m.loadTreePage(d.offset + 200)
+				}
 			case tea.KeyEnter:
 				if !d.loading && len(d.matches()) > 0 {
 					item := d.matches()[d.selected]
+					if d.tree {
+						return m, m.switchTree(item.id)
+					}
+					if d.settings {
+						return m, m.editSetting(item.id)
+					}
+					if d.ecosystem == "confirm" {
+						return m, m.ecosystemConfirm(item)
+					}
+					if d.ecosystem != "" {
+						return m, m.ecosystemToggle(item)
+					}
 					return m, m.applyJumptoMessage(item)
 				}
 			default:
@@ -1331,6 +1417,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		if m.modelDialog.open {
+			if k.Code == tea.KeyEscape && m.settingsParent {
+				m.modelDialog.close()
+				return m, m.returnToSettings()
+			}
 			cmd, consumed, selected, value := m.modelDialog.update(v)
 			if selected {
 				return m, m.applyModel(value)
@@ -1535,9 +1625,17 @@ func (m *Model) commandInput() tea.Cmd {
 				return eventsMsg{events: []session.Event{{Type: "help", Text: helpText()}}}
 			}
 		case "settings":
-			return func() tea.Msg {
-				return eventsMsg{events: []session.Event{{Type: "settings", Text: "settings are managed by the active session"}}}
+			return m.openSettingsDialog()
+		case "skill", "skills", "mcp":
+			if _, ok := client.(EcosystemControls); !ok && method != "skill" {
+				break
 			}
+			kind := method
+			if kind == "skills" {
+				kind = "skill"
+			}
+			arg := strings.TrimSpace(strings.TrimPrefix(p, parts[0]))
+			return m.ecosystemCommand(kind, arg)
 		}
 	}
 	method := strings.TrimPrefix(parts[0], "/")
@@ -1577,7 +1675,7 @@ func (m *Model) commandInput() tea.Cmd {
 	case "model":
 		arg := strings.TrimSpace(strings.TrimPrefix(p, parts[0]))
 		return m.openModelDialog(arg)
-	case "compact", "mcp", "skills", "plugins":
+	case "compact", "mcp", "skills":
 		if sc, ok := client.(SlashControls); ok {
 			arg := strings.TrimSpace(strings.TrimPrefix(p, parts[0]))
 			return func() tea.Msg {
@@ -1634,15 +1732,14 @@ func (m *Model) commandInput() tea.Cmd {
 		return nil
 	}
 	if method == "tree" {
-		if hc, ok := client.(HistoryControls); ok {
-			m.pastSeq++
-			seq := m.pastSeq
-			m.pastLoading = true
-			return func() tea.Msg {
-				entries, e := hc.History(context.Background(), sessionID, 0, 200)
-				return historyPageMsg{entries: entries, epoch: epoch, seq: seq, err: e}
-			}
-		}
+		m.settingsParent = false
+		m.jumptoDialog.ecosystem = ""
+		m.jumptoDialog.tree = true
+		m.jumptoDialog.settings = false
+		m.jumptoDialog.open = true
+		m.jumptoDialog.query.SetValue("")
+		_ = m.jumptoDialog.query.Focus()
+		return m.loadTreePage(0)
 	}
 	if method == "new" || method == "resume" || method == "fork" {
 		if sc, ok := client.(SessionControls); ok {
@@ -1948,7 +2045,10 @@ func (m *Model) View() tea.View {
 	// The selector reserves two rows for its border; pass its actual available
 	// height so its list fits without clipping the bottom edge.
 	resumeHeight += 8
-	popup := m.resumeDialog.lines(m.width, resumeHeight)
+	popup := m.ecoForm.lines(m.width)
+	if len(popup) == 0 {
+		popup = m.resumeDialog.lines(m.width, resumeHeight)
+	}
 	if len(popup) == 0 {
 		popup = m.jumptoDialog.lines(m.width, resumeHeight)
 	}

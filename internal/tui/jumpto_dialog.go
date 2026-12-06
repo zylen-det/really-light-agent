@@ -17,13 +17,18 @@ import (
 // Seq identifies the transcript message; text is the preview shown in the
 // dialog and also the filter haystack.
 type jumptoMessage struct {
-	seq  uint64
-	role string
-	text string
+	seq        uint64
+	id, parent string
+	role       string
+	text       string
 }
 
 type jumptoDialog struct {
 	open, loading       bool
+	tree                bool
+	settings            bool
+	ecosystem           string
+	offset              int
 	seq                 uint64
 	items               []jumptoMessage
 	selected            int
@@ -99,6 +104,9 @@ func liveMessages(m *Model) []jumptoMessage {
 func (m *Model) openJumptoDialog(arg string) tea.Cmd {
 	d := &m.jumptoDialog
 	d.seq++
+	d.tree = false
+	d.settings = false
+	d.ecosystem = ""
 	d.open = true
 	d.loading = true
 	d.items = nil
@@ -157,14 +165,28 @@ func (d *jumptoDialog) lines(width, height int) []string {
 	if !d.open {
 		return nil
 	}
-	w, _, lines, line := selectorFrame(width, "Jump to message", &d.query)
+	title := "Jump to message"
+	if d.ecosystem != "" {
+		title = "Global " + d.ecosystem
+	}
+	if d.settings {
+		title = "Session settings"
+	}
+	if d.tree {
+		title = fmt.Sprintf("Session tree · page %d", d.offset/200+1)
+	}
+	w, _, lines, line := selectorFrame(width, title, &d.query)
 	switch {
 	case d.loading:
 		lines = append(lines, line("Loading messages…"))
 	case d.err != "":
 		lines = append(lines, line("Error: "+sanitize(d.err)))
 	case len(d.matches()) == 0:
-		lines = append(lines, line("No messages found"))
+		if d.ecosystem != "" {
+			lines = append(lines, line("No items found"))
+		} else {
+			lines = append(lines, line("No messages found"))
+		}
 	default:
 		count := d.visibleRows(height)
 		start := d.firstVisible(height)
@@ -186,11 +208,30 @@ func (d *jumptoDialog) lines(width, height int) []string {
 				marker = "› "
 			}
 			label := fmt.Sprintf("%s#%*d  %-10s %s", marker, seqWidth, item.seq, item.role+":", strings.Join(strings.Fields(sanitize(item.text)), " "))
+			if d.ecosystem != "" {
+				label = fmt.Sprintf("%s%-12s %s", marker, item.role, item.text)
+			}
+			if d.settings {
+				label = fmt.Sprintf("%s%-18s %s", marker, item.role, item.text)
+			}
+			if d.tree {
+				label = fmt.Sprintf("%s%s ← %s  %s", marker, item.id, item.parent, strings.Join(strings.Fields(sanitize(item.text)), " "))
+			}
 			if i == d.selected {
 				label = paletteSelectedStyle.Render(label)
 			}
 			lines = append(lines, line(label))
 		}
 	}
-	return append(lines, line(mutedStyle.Render("↑/↓ choose · enter jump · esc cancel")), "╰"+strings.Repeat("─", w-2)+"╯")
+	help := "↑/↓ choose · enter jump · esc cancel"
+	if d.ecosystem != "" {
+		help = "↑/↓ choose · enter select · esc cancel"
+	}
+	if d.settings {
+		help = "↑/↓ choose · enter edit · esc cancel"
+	}
+	if d.tree {
+		help = "↑/↓ choose · enter switch · pgup/pgdn page · esc cancel"
+	}
+	return append(lines, line(mutedStyle.Render(help)), "╰"+strings.Repeat("─", w-2)+"╯")
 }

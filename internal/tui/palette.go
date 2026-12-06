@@ -20,6 +20,7 @@ type paletteState struct {
 	open     bool
 	selected int
 	query    string
+	parent   string
 }
 
 var paletteItems = []paletteItem{
@@ -32,15 +33,21 @@ var paletteItems = []paletteItem{
 	{name: "reasoning", description: "change reasoning effort"},
 	{name: "permission", description: "choose ask or yolo"},
 	{name: "compact", description: "compact context before the next turn"},
-	{name: "mcp", description: "list configured MCP servers"},
-	{name: "skills", description: "list configured skills"},
-	{name: "plugins", description: "list configured plugins"},
+	{name: "mcp", description: "manage MCP servers"},
+	{name: "skill", description: "manage skills"},
+	{name: "skills", description: "manage skills"},
 	{name: "connect", description: "connect a model provider"},
 	{name: "backend", description: "connect to another ACP backend"},
 	{name: "disconnect", description: "disconnect this frontend"},
 	{name: "settings", description: "show session settings"},
 	{name: "help", description: "show keyboard shortcuts and commands"},
 	{name: "exit", description: "quit the TUI"},
+}
+
+var paletteSubcommands = map[string][]paletteItem{
+	"skill":  {{name: "list", description: "list and toggle skills"}, {name: "install", description: "install a local skill"}},
+	"skills": {{name: "list", description: "list and toggle skills"}, {name: "install", description: "install a local skill"}},
+	"mcp":    {{name: "list", description: "list and toggle MCP servers"}, {name: "connect", description: "register an MCP server"}},
 }
 
 func helpText() string {
@@ -77,12 +84,14 @@ func (m *Model) openPalette() {
 	m.palette.open = true
 	m.palette.selected = 0
 	m.palette.query = ""
+	m.palette.parent = ""
 }
 
 func (m *Model) closePalette() {
 	m.palette.open = false
 	m.palette.selected = 0
 	m.palette.query = ""
+	m.palette.parent = ""
 }
 
 func (m *Model) paletteQuery() string {
@@ -91,11 +100,15 @@ func (m *Model) paletteQuery() string {
 
 func (m *Model) paletteMatches() []paletteItem {
 	query := strings.ToLower(m.paletteQuery())
-	if query == "" {
-		return append([]paletteItem(nil), paletteItems...)
+	source := paletteItems
+	if m.palette.parent != "" {
+		source = paletteSubcommands[m.palette.parent]
 	}
-	items := make([]paletteItem, 0, len(paletteItems))
-	for _, item := range paletteItems {
+	if query == "" {
+		return append([]paletteItem(nil), source...)
+	}
+	items := make([]paletteItem, 0, len(source))
+	for _, item := range source {
 		if searchRank(query, []string{item.name}, []string{item.description}) >= 0 {
 			items = append(items, item)
 		}
@@ -147,6 +160,12 @@ func (m *Model) paletteKey(k tea.Key) (tea.Cmd, bool) {
 	}
 	switch k.Code {
 	case tea.KeyEscape:
+		if m.palette.parent != "" {
+			m.palette.query = m.palette.parent
+			m.palette.parent = ""
+			m.palette.selected = 0
+			return nil, true
+		}
 		m.closePalette()
 		return nil, true
 	case tea.KeyEnter:
@@ -155,7 +174,11 @@ func (m *Model) paletteKey(k tea.Key) (tea.Cmd, bool) {
 			return nil, true
 		}
 		name := items[m.palette.selected].name
+		if m.palette.parent != "" {
+			name = m.palette.parent + " " + name
+		}
 		m.closePalette()
+
 		draft, cursor := m.input, m.inputCursor
 		m.input = "/" + name
 		cmd := m.commandInput()
@@ -176,12 +199,30 @@ func (m *Model) paletteKey(k tea.Key) (tea.Cmd, bool) {
 		m.palette.selected = 0
 		return nil, true
 	case tea.KeyBackspace:
+		if m.palette.parent != "" && m.palette.query == "" {
+			m.palette.query = m.palette.parent
+			m.palette.parent = ""
+			m.palette.selected = 0
+			return nil, true
+		}
 		runes := []rune(m.palette.query)
 		if len(runes) > 0 {
 			m.palette.query = string(runes[:len(runes)-1])
 		}
 		m.paletteClamp()
 		return nil, true
+	}
+	if k.Text == " " && m.palette.parent == "" {
+		items := m.paletteMatches()
+		if len(items) > 0 {
+			name := items[m.palette.selected].name
+			if _, ok := paletteSubcommands[name]; ok {
+				m.palette.parent = name
+				m.palette.query = ""
+				m.palette.selected = 0
+				return nil, true
+			}
+		}
 	}
 	if k.Text != "" {
 		m.palette.query += k.Text
@@ -208,7 +249,11 @@ func (m *Model) paletteLines() []string {
 		}
 		items = items[start : start+maxItems]
 	}
-	lines := []string{fmt.Sprintf("╭─ Commands  /%s", m.paletteQuery())}
+	prefix := ""
+	if m.palette.parent != "" {
+		prefix = m.palette.parent + " "
+	}
+	lines := []string{fmt.Sprintf("╭─ Commands  /%s%s", prefix, m.paletteQuery())}
 	if len(items) == 0 {
 		lines = append(lines, "│  no matching commands")
 	} else {
@@ -217,9 +262,23 @@ func (m *Model) paletteLines() []string {
 			if i+start == m.palette.selected {
 				marker = "│› "
 			}
-			lines = append(lines, marker+fmt.Sprintf("/%-10s %s", item.name, item.description))
+			label := item.name
+			description := item.description
+			if m.palette.parent == "" {
+				label = "/" + label
+				if subs, ok := paletteSubcommands[item.name]; ok {
+					for _, sub := range subs {
+						label += " [" + sub.name + "]"
+					}
+				}
+			}
+			lines = append(lines, marker+fmt.Sprintf("%-11s %s", label, description))
 		}
 	}
-	lines = append(lines, "╰─ ↑/↓ choose · enter run · tab complete · esc close")
+	if m.palette.parent != "" {
+		lines = append(lines, "╰─ ↑/↓ choose · enter run · esc back")
+	} else {
+		lines = append(lines, "╰─ ↑/↓ choose · [space] expand · enter run · esc close")
+	}
 	return lines
 }

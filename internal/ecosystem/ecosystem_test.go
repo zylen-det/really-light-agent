@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -63,36 +64,49 @@ func TestCallMCPStdioRequiresApprovalAndCalls(t *testing.T) {
 	}
 }
 
-func TestPluginManifestRequiresTrust(t *testing.T) {
-	p := t.TempDir() + "/plugin.json"
-	if e := os.WriteFile(p, []byte(`{"name":"demo","description":"safe"}`), 0600); e != nil {
-		t.Fatal(e)
+func TestGlobalSkillDisablePersistsAndBlocksRead(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	if err := os.MkdirAll(source, 0700); err != nil {
+		t.Fatal(err)
 	}
-	m := New(t.TempDir())
-	if e := m.LoadPluginManifest(p, false); e == nil {
-		t.Fatal("untrusted manifest accepted")
+	if err := os.WriteFile(filepath.Join(source, "SKILL.md"), []byte("test skill"), 0600); err != nil {
+		t.Fatal(err)
 	}
-	if e := m.LoadPluginManifest(p, true); e != nil {
-		t.Fatal(e)
+	m := New(root)
+	if err := m.InstallSkill(source, "example"); err != nil {
+		t.Fatal(err)
 	}
-	xs, e := m.Discover(context.Background(), session.Request{})
-	if e != nil || len(xs) != 1 || xs[0].Name != "demo" {
-		t.Fatalf("discover=%+v err=%v", xs, e)
+	if err := m.SetEnabled("skill", "example", false); err != nil {
+		t.Fatal(err)
+	}
+	m = New(root)
+	items, err := m.ManagedList(context.Background(), "skill")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 || items[0].Enabled {
+		t.Fatalf("persisted items: %+v", items)
+	}
+	req := session.Request{SessionID: "other", Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}
+	if _, err := m.Read(context.Background(), req, "xd://skills/example"); err == nil {
+		t.Fatal("disabled skill remains readable")
 	}
 }
-func TestInstallLocalPluginRequiresApproval(t *testing.T) {
-	src := t.TempDir()
-	if e := os.WriteFile(src+"/plugin.json", []byte(`{"name":"local"}`), 0600); e != nil {
-		t.Fatal(e)
-	}
+
+func TestMCPRegistrationRequiresValidHTTPSOrCommand(t *testing.T) {
 	m := New(t.TempDir())
-	req := session.Request{Authorize: func(_ context.Context, _, _ string) (bool, error) { return false, nil }}
-	if _, e := m.InstallPlugin(context.Background(), req, src, ""); e == nil {
-		t.Fatal("unapproved install succeeded")
+	if err := m.RegisterMCP(MCPServer{Name: "bad", Transport: "http", URL: "http://example.com"}); err == nil {
+		t.Fatal("accepted insecure URL")
 	}
-	req.Authorize = func(_ context.Context, _, _ string) (bool, error) { return true, nil }
-	p, e := m.InstallPlugin(context.Background(), req, src, "local")
-	if e != nil || p.Name != "local" {
-		t.Fatalf("plugin=%+v err=%v", p, e)
+	if err := m.RegisterMCP(MCPServer{Name: "ok", Transport: "http", URL: "https://example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetEnabled("mcp", "ok", false); err != nil {
+		t.Fatal(err)
+	}
+	items, err := New(m.root).ManagedList(context.Background(), "mcp")
+	if err != nil || len(items) != 1 || items[0].Enabled {
+		t.Fatalf("items=%+v err=%v", items, err)
 	}
 }

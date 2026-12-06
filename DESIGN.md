@@ -99,11 +99,11 @@ Web search 採統一 provider interface，支援 Exa、TinyFish、自訂 provide
 
 ## 9. Ecosystem
 
-採 Agent Skills（SKILL.md metadata → instructions → resources）、MCP 與標準 Agent Plugins 形式；優先採用既有規格與官方 Go MCP SDK（modelcontextprotocol/go-sdk），核對 stdio、Streamable HTTP 及必要的相容 transport/auth 支援。Skills 可使用相容的 global/project 路徑（例如 ~/.agents/skills/、.agents/skills/），先載入 metadata，需要時才讀取完整內容與資源。
+採 Agent Skills（SKILL.md metadata → instructions → resources）與 MCP；優先採用既有規格與官方 Go MCP SDK（modelcontextprotocol/go-sdk），核對 stdio、Streamable HTTP 及必要的相容 transport/auth 支援。Skills 可使用相容的 global/project 路徑（例如 ~/.agents/skills/、.agents/skills/），先載入 metadata，需要時才讀取完整內容與資源。
 
-MCP startup 只載入設定；首次 discovery 或 call 才連線/啟動，避免多 Session 開啟時產生大量無用 MCP 子程序。已建立連線依 server state 與安全性重用，保持專案/Session 隔離；discovery 參考 OMP virtual devices。Plugins 管理支援本地與 Git 等成熟安裝來源，優先相容公開 manifest、Skills、MCP，不強制 npm 或 Python runtime。專案提供的配置、外部 plugin 和可執行內容需先取得信任/授權。
+MCP startup 只載入設定；首次 discovery 或 call 才連線/啟動，避免多 Session 開啟時產生大量無用 MCP 子程序。已建立連線依 server state 與安全性重用，保持專案/Session 隔離；discovery 參考 OMP virtual devices。專案提供的配置與可執行內容需先取得信任/授權。
 
-不自建 native plugin hook runtime，不提前適配未成熟的 Crush plugin ecosystem；等其生態發展後再評估。Agent Plugins 標準的實際版本及 manifest 相容性應在實作時依官方規格確認，不承諾所有既有 agent plugins 都能直接使用。
+目前不提供 plugin 系統或 native plugin hook runtime。
 
 ## 10. TUI 與 CLI
 
@@ -113,7 +113,7 @@ Streaming 採事件合併及預設 20 FPS cap，可配置；首 token、重要�
 
 原生顯示 TPS、TTFT、Context used/max。TTFT 以模型 request 開始至首個實際生成 token/chunk 觀測，TPS 以有效 decode 區間與 token count 計算，排除工具等待及 TTFT；provider 未提供逐 token 計數時使用明確標示的估算，完成後以可取得的 usage 修正。不將 chunk 數直接當 token 數；Context 使用量依 provider usage 或估算與 Catwalk/custom metadata，說明估算或缺失。UI 自身接收/繪製延遲不應混入 provider TPS/TTFT。
 
-Headless CLI 為一等使用方式：支援直接傳入 prompt、結構化輸出（例如 --json）、resume 指定 Session，不初始化 TUI。互動命令提供 connect/disconnect/model/reasoning/new/resume/tree/fork/jumpto/compact/context/mcp/skills/plugins/help/settings/exit 等必要操作；具體命名依既有習慣與實作合理性決定。官方 CLI/TUI 使用同一 ACP 通訊介面，無需另一個 Native Remote API。
+Headless CLI 為一等使用方式：支援直接傳入 prompt、結構化輸出（例如 --json）、resume 指定 Session，不初始化 TUI。互動命令提供 connect/disconnect/model/reasoning/new/resume/tree/fork/jumpto/compact/context/mcp/skills/help/settings/exit 等必要操作；具體命名依既有習慣與實作合理性決定。官方 CLI/TUI 使用同一 ACP 通訊介面，無需另一個 Native Remote API。
 
 ## 11. 效能依據與驗收
 

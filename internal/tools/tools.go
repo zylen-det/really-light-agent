@@ -34,14 +34,9 @@ type SearchAdapter func(context.Context, string, int) (string, error)
 
 // Configure adds explicitly trusted ecosystem descriptors. Project files are
 // never loaded implicitly; callers must opt in through the operator config.
-func (s *Set) Configure(skills []string, plugins []ecosystem.Plugin, mcp []ecosystem.MCPServer) {
+func (s *Set) Configure(skills []string, mcp []ecosystem.MCPServer) {
 	for _, p := range skills {
 		s.eco.AddSkillPath(p)
-	}
-	for _, p := range plugins {
-		if p.Trusted {
-			s.eco.AddPlugin(p)
-		}
 	}
 	for _, m := range mcp {
 		if m.Trusted {
@@ -83,7 +78,7 @@ func (s *Set) Close() error {
 func (s *Set) ConfigureSearch(adapter SearchAdapter) { s.searchAdapter = adapter }
 
 // Discover lists trusted ecosystem metadata without starting MCP processes or
-// reading full skill/plugin resources. It is used by the frontend command
+// reading full skill resources. It is used by the frontend command
 // surface and keeps discovery behind the same runtime-owned registry.
 func (s *Set) Discover(ctx context.Context, req session.Request) ([]ecosystem.Item, error) {
 	if err := ctx.Err(); err != nil {
@@ -99,11 +94,37 @@ func (s *Set) Discover(ctx context.Context, req session.Request) ([]ecosystem.It
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if items == nil {
-		items = []ecosystem.Item{}
+	managed := make(map[string]bool)
+	for _, kind := range []string{"skill", "mcp"} {
+		xs, e := s.eco.ManagedList(ctx, kind)
+		if e != nil {
+			return nil, e
+		}
+		for _, x := range xs {
+			managed[kind+":"+x.Name] = x.Enabled
+		}
 	}
-	return items, nil
+	out := items[:0]
+	for _, item := range items {
+		name := item.Name
+		if item.Kind == "skill" {
+			name = strings.TrimPrefix(item.URI, "xd://skills/")
+		}
+		if enabled, ok := managed[item.Kind+":"+name]; !ok || enabled {
+			out = append(out, item)
+		}
+	}
+	return out, nil
 }
+
+func (s *Set) ManagedList(ctx context.Context, kind string) ([]ecosystem.ManagedItem, error) {
+	return s.eco.ManagedList(ctx, kind)
+}
+func (s *Set) SetEcosystemEnabled(kind, name string, enabled bool) error {
+	return s.eco.SetEnabled(kind, name, enabled)
+}
+func (s *Set) InstallSkill(source, name string) error       { return s.eco.InstallSkill(source, name) }
+func (s *Set) RegisterMCP(server ecosystem.MCPServer) error { return s.eco.RegisterMCP(server) }
 
 type pathInput struct {
 	Path       string `json:"path"`

@@ -51,22 +51,49 @@ Configure models via `/connect` or your config file:
 | --- | --- |
 | `/new` | Start a fresh session |
 | `/resume` | Resume another session |
-| `/fork` | Branch the current session |
-| `/tree` | Show session history |
+| `/fork [LEAF]` | Create a separate session from the active branch or selected leaf |
+| `/tree` | Browse history nodes and select an active branch |
 | `/jumpto` | Jump directly to a history position |
 | `/model` | Change the active model |
 | `/reasoning` | Change reasoning effort |
 | `/permission` | Choose `ask` or `yolo` |
 | `/compact` | Compact context before the next turn |
-| `/mcp` | List configured MCP servers |
-| `/skills` | List configured skills |
-| `/plugins` | List configured plugins |
+| `/mcp connect` | Open the MCP connection form |
+| `/mcp list` | List and toggle global MCP servers |
+| `/mcp connect NAME stdio COMMAND` | Register a local MCP command (confirmation required) |
+| `/mcp connect NAME http HTTPS_URL` | Register an HTTPS MCP server (confirmation required) |
+| `/skill install` | Open the skill installation form |
+| `/skill list` | List and toggle global skills (`/skills` is an alias) |
+| `/skill install ABSOLUTE_PATH [NAME]` | Install a local skill directory (confirmation required) |
 | `/connect` | Connect a model provider |
 | `/backend` | Connect to another ACP backend |
 | `/disconnect` | Disconnect this frontend |
-| `/settings` | Show session settings |
+| `/settings` | View session settings and edit model, reasoning, or permission mode |
 | `/help` | Show keyboard shortcuts and commands |
 | `/exit` | Quit the TUI |
+
+
+### Command palette and ecosystem management
+
+Type `/` or press `Ctrl+K` to open the command palette. Select `skill` or
+`mcp` and press Space to see its subcommands; Esc returns to the parent menu.
+The install and connect forms accept Enter to review the requested change and
+Esc to cancel. Direct command arguments remain available as shown above.
+
+Skills and MCP servers are enabled or disabled globally. Use their `list`
+menus and press Enter on an item to toggle it. Installing a skill copies a local
+directory containing `SKILL.md`; registering an MCP server requires an explicit
+confirmation. MCP registration does not test or start the server: connections
+are made lazily when authorized use requires them. HTTP endpoints require HTTPS.
+
+### State files
+
+Session metadata is stored at `<state-root>/sessions/<session-id>/session.json`,
+and history is stored beside it as `history.jsonl`. Global skill and MCP
+settings are stored at `<state-root>/ecosystem.json`. The default state root is
+`$RLA_STATE`, then `$XDG_STATE_HOME/rla`, then `~/.local/state/rla`; use
+`--state` to override it. Session branch and fork operations do not roll back
+or isolate files in the working directory.
 
 ## Shortcuts
 
