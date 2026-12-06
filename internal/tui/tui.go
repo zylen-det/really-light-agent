@@ -118,6 +118,9 @@ type Model struct {
 	sessionCWD            string
 	events                []session.Event
 	input                 string
+	longEditor            *longTextEditor
+	pastes                map[string]string
+	pasteCounter          uint64
 	images                map[string]session.Image
 	imageCounter          uint64
 	inputCursor           int
@@ -134,11 +137,11 @@ type Model struct {
 	active                bool
 	scheduled             bool
 	toolTimer             bool
+	animationFrame        int
+	timerSecond           int64
 	initialSizePending    bool
 	mu                    sync.Mutex
 	metrics               usage
-	animationFrame        int
-	timerSecond           int64
 	turnUsage             map[string]usage
 	err                   error
 	errorSequence         uint64
@@ -762,6 +765,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case tea.WindowSizeMsg:
 		m.width, m.height = v.Width, v.Height
+		if m.longEditor != nil {
+			m.longEditor.resize(m.width, m.height)
+		}
 		if m.initialSizePending && v.Width > 0 && v.Height > 0 {
 			m.initialSizePending = false
 			return m, m.listen()
@@ -915,12 +921,6 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.permissionDialog.close()
 		m.resumeDialog.close()
 		m.jumptoDialog.close()
-		m.mu.Unlock()
-		return m, tea.Batch(m.listen(), m.loadSessionInfo(), timer)
-	case connectionMsg:
-		if v.connectSeq != 0 && v.connectSeq != m.connectSeq {
-			// A slower, superseded connect attempt must not leak its socket.
-			if v.client != nil {
 		var timer tea.Cmd
 		if m.active {
 			m.toolTimer = true
@@ -928,6 +928,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.timerSecond = time.Now().Unix()
 			timer = toolTimerCmd(m.epoch, true)
 		}
+		m.mu.Unlock()
+		return m, tea.Batch(m.listen(), m.loadSessionInfo(), timer)
+	case connectionMsg:
+		if v.connectSeq != 0 && v.connectSeq != m.connectSeq {
+			// A slower, superseded connect attempt must not leak its socket.
+			if v.client != nil {
 				if cc, ok := v.client.(ConnectionControls); ok {
 					_ = cc.Disconnect(context.Background())
 				}
@@ -1080,6 +1086,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case tea.PasteMsg:
 		content := normalizePaste(v.Content)
+		if m.longEditor != nil {
+			var cmd tea.Cmd
+			m.longEditor.textarea, cmd = m.longEditor.textarea.Update(tea.PasteMsg{Content: content})
+			return m, cmd
+		}
 		if m.searchEditing {
 			m.searchInput += strings.ReplaceAll(content, "\n", " ")
 			return m, nil
@@ -1116,7 +1127,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.browsing {
 			return m, nil
 		}
-		m.insertInput(content)
+		m.insertPaste(content)
 		m.historyIndex = -1
 		return m, nil
 	case pasteErrorMsg:
@@ -1163,6 +1174,25 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case tea.KeyPressMsg:
 		k := v.Key()
+		if m.longEditor != nil {
+			if k.Mod&tea.ModCtrl != 0 && (k.Code == 's' || k.Code == 'S') {
+				m.input = m.longEditor.textarea.Value()
+				m.inputCursor = m.longEditor.cursorPos()
+				m.historyIndex = -1
+				m.longEditor = nil
+				return m, nil
+			}
+			if k.Code == tea.KeyEscape {
+				m.longEditor = nil
+				return m, nil
+			}
+			if isPasteKey(k) {
+				return m, clipboardPasteCmd()
+			}
+			var cmd tea.Cmd
+			m.longEditor.textarea, cmd = m.longEditor.textarea.Update(v)
+			return m, cmd
+		}
 		if isInterruptKey(k) {
 			if !m.active || m.interrupting {
 				return m, nil
@@ -1343,6 +1373,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.browsing {
 			return m, m.browseKey(k)
 		}
+		if k.Mod&tea.ModCtrl != 0 && (k.Code == 'e' || k.Code == 'E') {
+			cursor := len([]rune(m.expandPastes(string([]rune(m.input)[:m.cursorPos()]))))
+			m.longEditor = newLongTextEditor(m.expandPastes(m.input), cursor, m.width, m.height)
+			return m, nil
+		}
 		if k.Code == tea.KeyEnter && k.Mod&(tea.ModShift|tea.ModAlt) != 0 {
 			m.insertInput("\n")
 			return m, nil
@@ -1354,7 +1389,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case tea.KeyEnter:
 			draft := m.input
-			p := strings.TrimSpace(m.input)
+			p := strings.TrimSpace(m.expandPastes(m.input))
 			if strings.HasPrefix(p, "/image ") {
 				path := strings.Trim(strings.TrimSpace(strings.TrimPrefix(p, "/image ")), "\"'")
 				image, err := loadImage(path)
@@ -1408,6 +1443,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 		case tea.KeyBackspace, tea.KeyDelete, tea.KeyLeft, tea.KeyRight, tea.KeyHome, tea.KeyEnd:
+			if k.Mod == 0 && m.pasteKey(k) {
+				return m, nil
+			}
 			return m, m.editComposer(v)
 		case tea.KeyUp:
 			if m.historyIndex == 0 && m.canNavigatePromptHistory() && !m.historyExhausted && m.historyBefore != 0 {
@@ -1819,23 +1857,34 @@ func (m *Model) View() tea.View {
 	if m.height < 3 {
 		m.height = 3
 	}
+	if m.longEditor != nil {
+		return m.longEditor.view(m.width)
+	}
 	showHeader := m.height >= 6
 	header := headerLine(m.sessionTitle, m.sessionCWD, m.width)
-	inputLines := composerLines(m.input, m.width)
+	allInputLines := composerAllLines(m.input, m.width)
 	maxInput := m.height - 6
 	topPadding, gapPadding, bottomPadding := composerPadding(m.height, false)
 	maxInput -= topPadding + gapPadding + bottomPadding
 	if maxInput < 1 {
 		maxInput = 1
 	}
-	if len(inputLines) > maxInput {
-		inputLines = inputLines[len(inputLines)-maxInput:]
+	maxInput = min(maxInput, maxComposerLines)
+	_, cursorRow := composerCursor(string([]rune(m.input)[:m.cursorPos()]), m.width)
+	inputStart := maxInt(0, cursorRow-maxInput+1)
+	if inputStart > len(allInputLines)-maxInput {
+		inputStart = maxInt(0, len(allInputLines)-maxInput)
+	}
+	inputEnd := min(len(allInputLines), inputStart+maxInput)
+	inputLines := append([]string(nil), allInputLines[inputStart:inputEnd]...)
+	if m.browsing && len(inputLines) > 0 {
+		inputLines[0] = "  [i] " + inputLines[0][6:]
 	}
 	contextStatus := formatContext(m.metrics)
 	if m.compactCount > 0 {
 		contextStatus += fmt.Sprintf(" (compact %dx)", m.compactCount)
 	}
-	status := fmt.Sprintf("%s · ctrl+k commands", contextStatus)
+	status := fmt.Sprintf("%s · ctrl+e editor · ctrl+k commands", contextStatus)
 	if m.permissionMode == "yolo" {
 		status = fmt.Sprintf("YOLO · %s · ctrl+k commands", contextStatus)
 	}
@@ -1864,6 +1913,9 @@ func (m *Model) View() tea.View {
 	}
 	if m.searchEditing {
 		status = "/" + m.searchInput
+	}
+	if m.active {
+		status = turbineFrames[m.animationFrame] + " Thinking · " + status
 	}
 	if m.interrupting {
 		status = "Interrupting…"
@@ -1913,9 +1965,6 @@ func (m *Model) View() tea.View {
 	}
 	if len(popup) == 0 {
 		popup = m.modelDialog.lines(m.width)
-	}
-	if m.active {
-		status = turbineFrames[m.animationFrame] + " Thinking · " + status
 	}
 	if len(popup) == 0 {
 		popup = m.connectDialog.lines(m.width)
@@ -2062,10 +2111,7 @@ func (m *Model) View() tea.View {
 	if len(popup) == 0 && !m.palette.open && !m.browsing {
 		before := string([]rune(m.input)[:m.cursorPos()])
 		x, row := composerCursor(before, m.width)
-		fullRows := len(composerLines(m.input, m.width))
-		if fullRows > maxInput {
-			row -= fullRows - maxInput
-		}
+		row -= inputStart
 		if row < 0 {
 			row = 0
 		}

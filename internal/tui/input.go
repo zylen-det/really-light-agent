@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"really-light-agent/internal/session"
 	"strings"
 
@@ -108,6 +109,68 @@ func trimLastWord(s string) string {
 
 const maxComposerLines = 6
 
+const longPasteChars = 1000
+
+func (m *Model) insertPaste(text string) {
+	if len([]rune(text)) <= longPasteChars && strings.Count(text, "\n") < 4 {
+		m.insertInput(text)
+		return
+	}
+	if m.pastes == nil {
+		m.pastes = make(map[string]string)
+	}
+	var marker string
+	for {
+		m.pasteCounter++
+		marker = fmt.Sprintf("[Pasted %d chars #%d]", len([]rune(text)), m.pasteCounter)
+		if !strings.Contains(m.input, marker) && !strings.Contains(text, marker) {
+			break
+		}
+	}
+	m.pastes[marker] = text
+	m.insertInput(marker)
+}
+
+func (m *Model) expandPastes(input string) string {
+	// One pass prevents text inside a paste from being interpreted as a marker.
+	var pairs []string
+	for marker, text := range m.pastes {
+		pairs = append(pairs, marker, text)
+	}
+	return strings.NewReplacer(pairs...).Replace(input)
+}
+
+func (m *Model) pasteKey(k tea.Key) bool {
+	pos := m.cursorPos()
+	for marker := range m.pastes {
+		start := 0
+		for {
+			i := strings.Index(string([]rune(m.input)[start:]), marker)
+			if i < 0 {
+				break
+			}
+			begin := start + len([]rune(string([]rune(m.input)[start:])[:i]))
+			end := begin + len([]rune(marker))
+			if (k.Code == tea.KeyLeft && pos == end) || (k.Code == tea.KeyRight && pos == begin) {
+				if k.Code == tea.KeyLeft {
+					m.inputCursor = begin
+				} else {
+					m.inputCursor = end
+				}
+				return true
+			}
+			if (k.Code == tea.KeyBackspace && pos == end) || (k.Code == tea.KeyDelete && pos == begin) {
+				r := []rune(m.input)
+				m.input = string(r[:begin]) + string(r[end:])
+				m.inputCursor = begin
+				return true
+			}
+			start = end
+		}
+	}
+	return false
+}
+
 func composerPadding(height int, hasModel bool) (top, gap, bottom int) {
 	if height < 8 {
 		return 0, 0, 0
@@ -122,6 +185,14 @@ func composerPadding(height int, hasModel bool) (top, gap, bottom int) {
 }
 
 func composerLines(input string, width int) []string {
+	lines := composerAllLines(input, width)
+	if len(lines) > maxComposerLines {
+		lines = lines[len(lines)-maxComposerLines:]
+	}
+	return lines
+}
+
+func composerAllLines(input string, width int) []string {
 	if width < 16 {
 		width = 16
 	}
@@ -149,9 +220,6 @@ func composerLines(input string, width int) []string {
 	if len(content) == 0 {
 		content = []string{""}
 	}
-	if len(content) > maxComposerLines {
-		content = content[len(content)-maxComposerLines:]
-	}
 	lines := make([]string, len(content))
 	for i, line := range content {
 		prefix := "      "
@@ -164,7 +232,7 @@ func composerLines(input string, width int) []string {
 }
 
 func composerCursor(input string, width int) (x, row int) {
-	lines := composerLines(input, width)
+	lines := composerAllLines(input, width)
 	if len(lines) == 0 {
 		return 6, 0
 	}
@@ -226,6 +294,19 @@ func (m *Model) editComposer(msg tea.KeyPressMsg) tea.Cmd {
 		offset += len([]rune(lines[i])) + 1
 	}
 	m.inputCursor = offset + editor.Column()
+	for marker := range m.pastes {
+		if i := strings.Index(m.input, marker); i >= 0 {
+			begin := len([]rune(m.input[:i]))
+			end := begin + len([]rune(marker))
+			if m.inputCursor > begin && m.inputCursor < end {
+				if pos <= begin {
+					m.inputCursor = begin
+				} else {
+					m.inputCursor = end
+				}
+			}
+		}
+	}
 	return nil
 }
 
