@@ -33,7 +33,7 @@ var (
 
 func headerLine(title, cwd string, width int) string {
 	if title == "" {
-		title = "新对话"
+		title = "New conversation"
 	}
 	text := sanitize(title)
 	if cwd != "" {

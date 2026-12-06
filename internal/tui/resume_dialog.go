@@ -41,24 +41,32 @@ func (d *resumeDialog) matches() []SessionItem {
 }
 func relativeTime(t, now time.Time) string {
 	if t.IsZero() {
-		return "时间未知"
+		return "Unknown time"
 	}
 	d := now.Sub(t)
 	if d < 0 {
 		d = 0
 	}
 	if d < time.Minute {
-		return "刚刚"
+		return "Just now"
 	}
 	if d < time.Hour {
-		return fmt.Sprintf("%d 分钟前", int(d.Minutes()))
+		n := int(d.Minutes())
+		if n == 1 {
+			return "1 minute ago"
+		}
+		return fmt.Sprintf("%d minutes ago", n)
 	}
 	if d < 24*time.Hour && now.Local().YearDay() == t.Local().YearDay() && now.Local().Year() == t.Local().Year() {
-		return fmt.Sprintf("%d 小时前", int(d.Hours()))
+		n := int(d.Hours())
+		if n == 1 {
+			return "1 hour ago"
+		}
+		return fmt.Sprintf("%d hours ago", n)
 	}
 	yesterday := now.Local().AddDate(0, 0, -1)
 	if t.Local().Year() == yesterday.Year() && t.Local().YearDay() == yesterday.YearDay() {
-		return "昨天 " + t.Local().Format("15:04")
+		return "Yesterday " + t.Local().Format("15:04")
 	}
 	return t.Local().Format("2006-01-02 15:04")
 }
@@ -151,7 +159,7 @@ func (d *resumeDialog) lines(width, height int) []string {
 			}
 			title := item.Title
 			if title == "" {
-				title = "（新对话）"
+				title = "(New conversation)"
 			}
 			title = strings.Join(strings.Fields(sanitize(title)), " ")
 			path := strings.Join(strings.Fields(sanitize(item.CWD)), " ")

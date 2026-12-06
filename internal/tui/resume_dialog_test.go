@@ -69,10 +69,10 @@ func TestResumeDialogMouseSelection(t *testing.T) {
 
 func TestResumeSearchAndRelativeTime(t *testing.T) {
 	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.Local)
-	if got := relativeTime(now.Add(-3*time.Minute), now); got != "3 分钟前" {
+	if got := relativeTime(now.Add(-3*time.Minute), now); got != "3 minutes ago" {
 		t.Fatalf("time %q", got)
 	}
-	if got := relativeTime(now.AddDate(0, 0, -1), now); !strings.HasPrefix(got, "昨天") {
+	if got := relativeTime(now.AddDate(0, 0, -1), now); !strings.HasPrefix(got, "Yesterday") {
 		t.Fatalf("time %q", got)
 	}
 	d := newResumeDialog()
@@ -156,7 +156,7 @@ func TestResumeDialogAlignedWithoutDotsAndLongTitle(t *testing.T) {
 	if runewidth.StringWidth(first[:strings.Index(first, "aaaa")]) != runewidth.StringWidth(second[:strings.Index(second, "short")]) {
 		t.Fatalf("titles are not aligned: %q / %q", first, second)
 	}
-	if strings.Count(first, "a") <= 30 || !strings.HasSuffix(first, "时间未知 │") || !strings.HasSuffix(second, "刚刚 │") {
+	if strings.Count(first, "a") <= 30 || !strings.HasSuffix(first, "Unknown time │") || !strings.HasSuffix(second, "Just now │") {
 		t.Fatalf("titles or right-aligned times incorrect: %q / %q", first, second)
 	}
 	for _, line := range lines {
