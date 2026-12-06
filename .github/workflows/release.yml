@@ -39,7 +39,8 @@ jobs:
           mkdir -p dist
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o dist/rla-linux-amd64 ./cmd/rla
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o dist/rla-windows-amd64.exe ./cmd/rla
-          (cd dist && sha256sum rla-* > SHA256SUMS.txt)
+          cp scripts/install.sh dist/install.sh
+          (cd dist && sha256sum rla-* install.sh > SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
           name: release-binaries

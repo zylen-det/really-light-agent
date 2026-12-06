@@ -6,6 +6,27 @@ See the [Linux](.benchmark/codex-vs-rla-linux.md) and [Windows](.benchmark/codex
 
 ![rla command palette](artifacts/tui/current-commands.png)
 
+## Install
+
+On Linux x86-64, install the latest release with:
+
+```sh
+curl -fsSL https://github.com/zylen-det/really-light-agent/releases/latest/download/install.sh | sh
+```
+
+Review the installer at [`scripts/install.sh`](scripts/install.sh) before running it.
+
+The installer verifies the downloaded binary against the release SHA-256 file
+and installs it to `~/.local/bin/rla`. Set `RLA_INSTALL_DIR` to choose a
+custom directory, or `RLA_VERSION=v1.0.0` to select a specific release. The
+installer is included starting with releases created after this change; older
+releases may not contain it.
+
+On Windows x86-64, download `rla-windows-amd64.exe` and `SHA256SUMS.txt` from
+[Releases](https://github.com/zylen-det/really-light-agent/releases), verify the
+file's SHA-256 hash, and place it in a directory on your PATH. Windows binaries
+are cross-compiled and have not yet been fully validated on Windows.
+
 ## Why another agent?
 
 Most coding agents force a trade-off between raw capability and overhead. `rla` cuts the bloat without cutting the tools:
