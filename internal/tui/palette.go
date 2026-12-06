@@ -32,7 +32,6 @@ var paletteItems = []paletteItem{
 	{name: "reasoning", description: "change reasoning effort"},
 	{name: "permission", description: "choose ask or yolo"},
 	{name: "compact", description: "compact context before the next turn"},
-	{name: "context", description: "show context usage"},
 	{name: "mcp", description: "list configured MCP servers"},
 	{name: "skills", description: "list configured skills"},
 	{name: "plugins", description: "list configured plugins"},

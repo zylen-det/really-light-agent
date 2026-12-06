@@ -1534,13 +1534,6 @@ func (m *Model) commandInput() tea.Cmd {
 			return func() tea.Msg {
 				return eventsMsg{events: []session.Event{{Type: "help", Text: helpText()}}}
 			}
-		case "context":
-			m.mu.Lock()
-			current := m.metrics
-			m.mu.Unlock()
-			return func() tea.Msg {
-				return eventsMsg{events: []session.Event{{Type: "context", Text: formatContext(current)}}}
-			}
 		case "settings":
 			return func() tea.Msg {
 				return eventsMsg{events: []session.Event{{Type: "settings", Text: "settings are managed by the active session"}}}
@@ -1759,6 +1752,9 @@ func (m *Model) scroll(delta int) tea.Cmd {
 	page := m.height - len(composerLines(m.input, m.width)) - 2
 	topPadding, gapPadding, bottomPadding := composerPadding(m.height, false)
 	page -= topPadding + gapPadding + bottomPadding
+	if m.active && m.height >= 6 {
+		page--
+	}
 	if page < 1 {
 		page = 1
 	}
@@ -1914,14 +1910,16 @@ func (m *Model) View() tea.View {
 	if m.searchEditing {
 		status = "/" + m.searchInput
 	}
-	if m.active {
-		status = turbineFrames[m.animationFrame] + " Thinking · " + status
-	}
 	if m.interrupting {
 		status = "Interrupting…"
 	}
 	statusLine := mutedStyle.Render(clipText(status, m.width))
-	footer := make([]string, 0, len(inputLines)+2)
+	footer := make([]string, 0, len(inputLines)+3)
+	activityRows := 0
+	if m.active && m.height >= 6 {
+		footer = append(footer, mutedStyle.Render(clipText(turbineFrames[m.animationFrame], m.width)))
+		activityRows = 1
+	}
 	for i := 0; i < topPadding; i++ {
 		footer = append(footer, fillStyledLine(inputBlockStyle, "", m.width))
 	}
@@ -2116,7 +2114,7 @@ func (m *Model) View() tea.View {
 			row = 0
 		}
 		y := bodyTarget + row
-		y += topPadding
+		y += topPadding + activityRows
 		if x < 0 {
 			x = 0
 		}

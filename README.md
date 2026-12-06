@@ -58,7 +58,6 @@ Configure models via `/connect` or your config file:
 | `/reasoning` | Change reasoning effort |
 | `/permission` | Choose `ask` or `yolo` |
 | `/compact` | Compact context before the next turn |
-| `/context` | Show context usage |
 | `/mcp` | List configured MCP servers |
 | `/skills` | List configured skills |
 | `/plugins` | List configured plugins |
