@@ -25,6 +25,11 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ripgrep
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Run tests
         run: go test ./...
       - name: Build Linux and Windows executables
