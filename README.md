@@ -2,6 +2,8 @@
 
 **Really Light Agent.** Codex-grade throughput and built-in capabilities (`browser`, `web_search`, `web_fetch`), paired with Pi-style lean context management.
 
+See the [Linux](.benchmark/codex-vs-rla-linux.md) and [Windows](.benchmark/codex-vs-rla-windows.md) benchmarks for startup and resource comparisons with Codex. These measurements do not evaluate model throughput.
+
 ![rla command palette](artifacts/tui/current-commands.png)
 
 ## Why another agent?
