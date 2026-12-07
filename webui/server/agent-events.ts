@@ -9,7 +9,7 @@ export type NormalizedSessionUpdate = {
   };
 };
 
-export type AgentErrorSource = "rla-acp" | "opencode-acp" | "pi-rpc" | "agent-bridge";
+export type AgentErrorSource = "rla-acp" | "opencode-acp" | "pi-rpc";
 export type AgentErrorPhase = "initialize" | "session" | "prompt" | "config" | "extension" | "process";
 export type AgentErrorKind = "authentication" | "connection" | "rate_limit" | "context_limit" | "cancelled" | "invalid_request" | "provider" | "internal" | "unknown";
 

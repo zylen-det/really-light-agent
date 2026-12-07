@@ -5,7 +5,7 @@ import { ErrorIcon } from "../Icons";
 
 const sourceLabel = (source: AgentError["source"]) => source === "rla-acp"
   ? "rla ACP"
-  : "AgentBridge";
+  : "rla ACP";
 
 const kindLabel = (kind: AgentError["kind"]) => kind.replaceAll("_", " ");
 

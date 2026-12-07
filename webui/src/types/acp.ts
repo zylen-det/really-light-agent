@@ -85,7 +85,7 @@ export type AgentState = "idle" | "running" | "requires_action";
 export interface AgentError {
   errorId: string;
   sessionId?: string;
-  source: "rla-acp" | "opencode-acp" | "pi-rpc" | "agent-bridge";
+  source: "rla-acp" | "opencode-acp" | "pi-rpc";
   phase: "initialize" | "session" | "prompt" | "config" | "extension" | "process";
   kind: "authentication" | "connection" | "rate_limit" | "context_limit" | "cancelled" | "invalid_request" | "provider" | "internal" | "unknown";
   message: string;
@@ -157,6 +157,7 @@ export const requestIdKey = (requestId: RequestId) => `${typeof requestId}:${Str
  */
 export interface AcpClient {
   subscribe(listener: AcpEventListener): () => void;
+  endpoint?(): Promise<string> | string;
   initialize(request: InitializeRequest): Promise<InitializeResponse>;
   listAgents(): Promise<{ agents: AgentInfo[] }>;
   listSessions(request?: ListSessionsRequest): Promise<ListSessionsResponse>;

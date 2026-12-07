@@ -500,7 +500,7 @@ export const Sidebar: Component<SidebarProps> = (props) => {
           <button class="side-foot" type="button" onClick={props.onOpenConnection}>
             <div class="workspace-icon"><LinkIcon /></div>
             <div>
-              <div class="workspace-name">AgentBridge</div>
+              <div class="workspace-name">rla ACP</div>
               <div class="workspace-meta">{props.connection === "ready" ? `${props.adapterSummary} ready` : props.connection === "disconnected" ? "Disconnected" : "Connecting…"}</div>
             </div>
           </button>

@@ -58,6 +58,7 @@ const workspaceName = (cwd?: string) => cwd?.split("/").filter(Boolean).at(-1) ?
 export const App: Component<AppProps> = (props) => {
   const client = untrack(() => props.client);
   const [connection, setConnection] = createSignal<ConnectionState>("connecting");
+  const endpoint = typeof client.endpoint === "function" ? String(client.endpoint()) : "ws://127.0.0.1:8788";
   const [initialization, setInitialization] = createSignal<InitializeResponse>();
   const [agentState, setAgentState] = createSignal<AgentState>("idle");
   const [sessionReady, setSessionReady] = createSignal(false);
@@ -568,8 +569,8 @@ export const App: Component<AppProps> = (props) => {
         search={sessionSearch()}
         connection={connection()}
         adapterSummary={agents().length
-          ? agents().map((agent) => `${agent.name} · ACP v2`).join(" · ")
-          : "Project agent"}
+          ? `${agents().map((agent) => `${agent.name} · ACP v2`).join(" · ")} · ${endpoint}`
+          : endpoint}
         onOpen={() => setSidebarOpen(true)}
         onClose={() => setSidebarOpen(false)}
         onSearch={setSessionSearch}
@@ -653,6 +654,7 @@ export const App: Component<AppProps> = (props) => {
         defaultCwd={activeSession()?.cwd ?? ""}
         defaultAgentId={activeSession()?.agentId ?? agents()[0]?.id ?? "rla"}
         clientSupportsFormElicitation
+        endpoint={endpoint}
         onClose={() => setSheet(null)}
         onConfigChange={updateConfig}
         onCreateSession={createSession}

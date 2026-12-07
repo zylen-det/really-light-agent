@@ -13,6 +13,7 @@ import type {
   NewSessionResponse,
   PromptRequest,
   RequestId,
+  RequestPermissionRequest,
   RequestPermissionResponse,
   ResumeSessionRequest,
   ResumeSessionResponse,
@@ -20,76 +21,64 @@ import type {
   SetSessionConfigOptionResponse,
 } from "../types/acp";
 
-type BridgeMethod =
-  | "initialize"
-  | "listAgents"
-  | "listSessions"
-  | "createSession"
-  | "resumeSession"
-  | "closeSession"
-  | "deleteSession"
-  | "sendPrompt"
-  | "cancel"
-  | "resolvePermission"
-  | "submitElicitation"
-  | "setConfigOption";
-
-type BridgeRequest = {
-  type: "request";
-  id: number;
-  method: BridgeMethod;
+type RpcId = RequestId;
+type RpcError = { code?: number; message?: string; data?: unknown };
+type RpcMessage = {
+  jsonrpc?: string;
+  id?: RpcId;
+  method?: string;
   params?: unknown;
+  result?: unknown;
+  error?: RpcError;
 };
+type Pending = { resolve(value: unknown): void; reject(error: Error): void };
+type PermissionHandler = { sessionId: string; request: RequestPermissionRequest };
 
-type BridgeMessage =
-  | { type: "response"; id: number; result: unknown }
-  | { type: "error"; id?: number; message: string }
-  | { type: "event"; event: AcpEvent };
+const key = (id: RpcId) => `${typeof id}:${String(id)}`;
+const record = (value: unknown): Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
-type PendingRequest = {
-  resolve(value: unknown): void;
-  reject(reason: Error): void;
-};
-
-const createBridgeClientId = () => {
-  const bytes = new Uint8Array(16);
-  globalThis.crypto.getRandomValues(bytes);
-  return `bridge_${Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
-};
-
-const bridgeClientId = () => {
-  const storageKey = "acp-webui-bridge-client-id";
-  try {
-    const existing = window.localStorage.getItem(storageKey);
-    if (existing && /^[A-Za-z0-9_-]{16,128}$/.test(existing)) return existing;
-    const created = createBridgeClientId();
-    window.localStorage.setItem(storageKey, created);
-    return created;
-  } catch {
-    return createBridgeClientId();
+class RpcErrorObject extends Error {
+  readonly code?: number;
+  readonly data?: unknown;
+  constructor(error: RpcError) {
+    super(error.message ?? "ACP request failed");
+    this.name = "AcpRpcError";
+    this.code = error.code;
+    this.data = error.data;
   }
-};
+}
 
 const defaultWebSocketUrl = () => {
-  const configured = import.meta.env.VITE_ACP_WS_URL;
-  const url = configured ? new URL(configured, window.location.href) : new URL("/acp", window.location.href);
-  if (!configured) url.protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-  url.searchParams.set("clientId", bridgeClientId());
-  return url.toString();
+  const configured = import.meta.env.VITE_ACP_WS_URL?.trim();
+  // The browser is a direct ACP client. Keep the local default explicit so
+  // development does not silently depend on a Web UI proxy.
+  return configured || "ws://127.0.0.1:8788";
 };
 
+/**
+ * Browser transport for the native rla ACP endpoint. The browser speaks the
+ * same JSON-RPC/ACP methods as the terminal client; there is no Web UI bridge.
+ */
 export class WebSocketAcpClient implements AcpClient {
   readonly #listeners = new Set<AcpEventListener>();
-  readonly #pending = new Map<number, PendingRequest>();
+  readonly #pending = new Map<string, Pending>();
+  readonly #permissionRequests = new Map<string, PermissionHandler>();
   readonly #url: string;
   #socket?: WebSocket;
   #connecting?: Promise<WebSocket>;
-  #initialized = false;
   #nextRequestId = 1;
+  #initialized = false;
+  #initializeRequest?: InitializeRequest;
+  #resumed = new Map<string, ResumeSessionRequest>();
+  #closedByUser = false;
+  #hasConnected = false;
+  #reconnectTimer?: number;
+  #reconnectAttempt = 0;
 
-  constructor(url = defaultWebSocketUrl()) {
-    this.#url = url;
-  }
+  constructor(url = defaultWebSocketUrl()) { this.#url = url; }
+
+  endpoint() { return this.#url; }
 
   subscribe(listener: AcpEventListener) {
     this.#listeners.add(listener);
@@ -97,7 +86,8 @@ export class WebSocketAcpClient implements AcpClient {
   }
 
   async initialize(request: InitializeRequest): Promise<InitializeResponse> {
-    this.#emit({ type: "connection.changed", state: "connecting" });
+    this.#initializeRequest = request;
+    this.#closedByUser = false;
     const response = await this.#request<InitializeResponse>("initialize", request);
     this.#initialized = true;
     this.#emit({ type: "connection.changed", state: "ready" });
@@ -105,80 +95,160 @@ export class WebSocketAcpClient implements AcpClient {
   }
 
   listAgents(): Promise<{ agents: AgentInfo[] }> {
-    return this.#request("listAgents");
+    // ACP does not require an agent catalogue. rla exposes one fixed agent.
+    return Promise.resolve({ agents: [{ id: "rla", name: "rla", description: "rla ACP v2 agent" }] });
   }
 
-  listSessions(request: ListSessionsRequest = {}): Promise<ListSessionsResponse> {
-    return this.#request("listSessions", request);
+  async listSessions(request: ListSessionsRequest = {}): Promise<ListSessionsResponse> {
+    const result = await this.#request<Record<string, unknown>>("session/list", request);
+    const sessions = Array.isArray(result.sessions) ? result.sessions.map((value) => {
+      const session = record(value);
+      return {
+        sessionId: String(session.sessionId ?? ""),
+        cwd: String(session.cwd ?? ""),
+        model: typeof session.model === "string" ? session.model : undefined,
+        reasoningEffort: typeof session.reasoningEffort === "string" ? session.reasoningEffort : undefined,
+        title: typeof session.title === "string" && session.title ? session.title : "Untitled session",
+        updatedAt: typeof session.updatedAt === "string" ? session.updatedAt : new Date().toISOString(),
+        agentId: "rla" as const,
+        agentName: "rla",
+      };
+    }).filter((session) => session.sessionId) : [];
+    return { ...result, sessions } as ListSessionsResponse;
   }
 
   createSession(request: NewSessionRequest): Promise<NewSessionResponse> {
-    return this.#request("createSession", request);
+    return this.#request("session/new", stripAgent(request));
   }
 
-  resumeSession(request: ResumeSessionRequest): Promise<ResumeSessionResponse> {
-    return this.#request("resumeSession", request);
+  async resumeSession(request: ResumeSessionRequest): Promise<ResumeSessionResponse> {
+    this.#resumed.set(request.sessionId, request);
+    try {
+      return await this.#request("session/load", stripAgent(request));
+    } catch (error) {
+      this.#resumed.delete(request.sessionId);
+      throw error;
+    }
   }
 
   async closeSession(request: { sessionId: string }): Promise<void> {
-    await this.#request("closeSession", request);
+    await this.#request("session/close", request);
+    this.#resumed.delete(request.sessionId);
   }
 
-  deleteSession(request: DeleteSessionRequest): Promise<ListSessionsResponse> {
-    return this.#request("deleteSession", request);
+  async deleteSession(request: DeleteSessionRequest): Promise<ListSessionsResponse> {
+    const result = await this.#request("session/delete", { sessionId: request.sessionId });
+    this.#resumed.delete(request.sessionId);
+    return this.listSessions().then((listed) => {
+      // The native response is an empty object; the client API returns the
+      // refreshed list so all browser views can update their sidebar.
+      return listed ?? result as ListSessionsResponse;
+    });
   }
 
   async sendPrompt(request: PromptRequest): Promise<void> {
-    await this.#request("sendPrompt", request);
+    const images = request.prompt.filter((item): item is { type: "image"; data: string; mimeType: string; name?: string } =>
+      typeof item === "object" && item !== null && (item as { type?: string }).type === "image");
+    if (images.length) {
+      const text = request.prompt.filter((item): item is { type: "text"; text: string } =>
+        typeof item === "object" && item !== null && (item as { type?: string }).type === "text")
+        .map((item) => item.text).join("\n");
+      await this.#request("_rla/session/prompt-images", {
+        sessionId: request.sessionId,
+        prompt: text,
+        images: images.map((image, index) => ({
+          name: image.name ?? `image-${index + 1}`,
+          mediaType: image.mimeType,
+          data: image.data,
+        })),
+      });
+      return;
+    }
+    await this.#request("session/prompt", request);
   }
 
   async cancel(sessionId: string): Promise<void> {
-    await this.#request("cancel", { sessionId });
+    await this.#request("session/cancel", { sessionId });
   }
 
   async resolvePermission(requestId: RequestId, response: RequestPermissionResponse): Promise<void> {
-    await this.#request("resolvePermission", { requestId, response });
+    const pending = this.#permissionRequests.get(key(requestId));
+    if (!pending) throw new Error(`Unknown permission request ${String(requestId)}`);
+    await this.#respond(requestId, response);
+    this.#permissionRequests.delete(key(requestId));
   }
 
   async submitElicitation(requestId: RequestId, response: CreateElicitationResponse): Promise<void> {
-    await this.#request("submitElicitation", { requestId, response });
+    await this.#respond(requestId, response);
   }
 
   setConfigOption(request: SetSessionConfigOptionRequest): Promise<SetSessionConfigOptionResponse> {
-    return this.#request("setConfigOption", request);
+    return this.#request("session/set_config_option", request);
+  }
+
+  close() {
+    this.#closedByUser = true;
+    if (this.#reconnectTimer !== undefined) window.clearTimeout(this.#reconnectTimer);
+    this.#reconnectTimer = undefined;
+    this.#socket?.close();
+  }
+
+  #scheduleReconnect() {
+    if (this.#closedByUser || !this.#initializeRequest || !this.#hasConnected || this.#reconnectTimer !== undefined) return;
+    const delay = Math.min(10_000, 500 * 2 ** Math.min(this.#reconnectAttempt++, 4));
+    this.#reconnectTimer = window.setTimeout(() => {
+      this.#reconnectTimer = undefined;
+      void this.#connect().then(() => { this.#reconnectAttempt = 0; }).catch(() => this.#scheduleReconnect());
+    }, delay);
   }
 
   #emit(event: AcpEvent) {
     for (const listener of this.#listeners) listener(event);
   }
 
-  async #request<Response>(method: BridgeMethod, params?: unknown): Promise<Response> {
+  async #request<Response>(method: string, params?: unknown): Promise<Response> {
     const socket = await this.#connect();
     const id = this.#nextRequestId++;
-    const message: BridgeRequest = { type: "request", id, method, params };
+    const message = { jsonrpc: "2.0", id, method, params };
     return new Promise<Response>((resolve, reject) => {
-      this.#pending.set(id, {
-        resolve: (value) => resolve(value as Response),
-        reject,
-      });
-      socket.send(JSON.stringify(message));
+      this.#pending.set(key(id), { resolve: (value) => resolve(value as Response), reject });
+      try { socket.send(JSON.stringify(message)); }
+      catch (error) {
+        this.#pending.delete(key(id));
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
     });
+  }
+
+  async #respond(id: RpcId, result: unknown) {
+    const socket = await this.#connect();
+    socket.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
   }
 
   #connect(): Promise<WebSocket> {
     if (this.#socket?.readyState === WebSocket.OPEN) return Promise.resolve(this.#socket);
     if (this.#connecting) return this.#connecting;
-
+    this.#emit({ type: "connection.changed", state: "connecting" });
     this.#connecting = new Promise<WebSocket>((resolve, reject) => {
       const socket = new WebSocket(this.#url);
       this.#socket = socket;
+      let opened = false;
       socket.addEventListener("open", () => {
-        if (this.#initialized) this.#emit({ type: "connection.changed", state: "ready" });
-        resolve(socket);
+        opened = true;
+        const reconnecting = this.#hasConnected;
+        this.#hasConnected = true;
+        if (!reconnecting) {
+          resolve(socket);
+          return;
+        }
+        void this.#restore(socket).then(() => resolve(socket)).catch((error) => {
+          socket.close();
+          reject(error instanceof Error ? error : new Error(String(error)));
+        });
       }, { once: true });
-      socket.addEventListener("message", (event) => this.#handleMessage(event.data));
+      socket.addEventListener("message", (event) => this.#handleMessage(String(event.data)));
       socket.addEventListener("error", () => {
-        if (socket.readyState !== WebSocket.OPEN) reject(new Error(`Unable to connect to ACP backend at ${this.#url}`));
+        if (!opened) reject(new Error(`Unable to connect to ACP backend at ${this.#url}`));
       });
       socket.addEventListener("close", () => {
         const error = new Error("ACP backend connection closed");
@@ -186,43 +256,89 @@ export class WebSocketAcpClient implements AcpClient {
         this.#pending.clear();
         this.#socket = undefined;
         this.#connecting = undefined;
-        this.#emit({ type: "connection.changed", state: "disconnected" });
+        this.#initialized = false;
+        if (!this.#closedByUser) {
+          this.#emit({ type: "connection.changed", state: "disconnected" });
+          this.#scheduleReconnect();
+        }
       });
-    }).finally(() => {
-      this.#connecting = undefined;
-    });
-
+    }).finally(() => { this.#connecting = undefined; });
     return this.#connecting;
   }
 
-  #handleMessage(data: unknown) {
+  async #restore(socket: WebSocket) {
+    if (!this.#initializeRequest || this.#closedByUser) return;
     try {
-      const message = JSON.parse(String(data)) as BridgeMessage;
-      if (message.type === "event") {
-        this.#emit(message.event);
-        return;
+      const initializeId = this.#nextRequestId++;
+      const initialized = new Promise<InitializeResponse>((resolve, reject) => {
+        this.#pending.set(key(initializeId), { resolve: (value) => resolve(value as InitializeResponse), reject });
+      });
+      socket.send(JSON.stringify({ jsonrpc: "2.0", id: initializeId, method: "initialize", params: this.#initializeRequest }));
+      await initialized;
+      this.#initialized = true;
+      for (const request of this.#resumed.values()) {
+        if (socket.readyState !== WebSocket.OPEN) return;
+        const id = this.#nextRequestId++;
+        const replay = { ...stripAgent(request), replayFrom: { type: "start" } };
+        const done = new Promise<void>((resolve, reject) => this.#pending.set(key(id), { resolve, reject }));
+        socket.send(JSON.stringify({ jsonrpc: "2.0", id, method: "session/load", params: replay }));
+        await done;
       }
-      if (message.type === "response") {
-        const pending = this.#pending.get(message.id);
-        if (!pending) return;
-        this.#pending.delete(message.id);
-        pending.resolve(message.result);
-        return;
-      }
-      const error = new Error(message.message);
-      this.#emit({ type: "toast", message: message.message });
-      if (message.id !== undefined) {
-        const pending = this.#pending.get(message.id);
-        if (pending) {
-          this.#pending.delete(message.id);
-          pending.reject(error);
-          return;
-        }
-      }
+      this.#emit({ type: "connection.changed", state: "ready" });
     } catch (error) {
-      this.#emit({ type: "toast", message: error instanceof Error ? error.message : "Invalid ACP backend message" });
+      this.#emit({ type: "toast", message: error instanceof Error ? error.message : String(error) });
     }
   }
+
+  #handleMessage(raw: string) {
+    let message: RpcMessage;
+    try { message = JSON.parse(raw) as RpcMessage; }
+    catch { this.#emit({ type: "toast", message: "Invalid ACP backend message" }); return; }
+
+    if (typeof message.method === "string") {
+      if (message.method === "session/update") {
+        const params = record(message.params);
+        const update = record(params.update);
+        const sessionId = typeof params.sessionId === "string" ? params.sessionId : "";
+        if (sessionId && typeof update.sessionUpdate === "string") {
+          this.#emit({ type: "session.update", notification: { sessionId, update } as never });
+        }
+        return;
+      }
+      if (message.method === "session/request_permission") {
+        const params = record(message.params);
+        const sessionId = String(params.sessionId ?? "");
+        const toolCall = record(params.toolCall);
+        const request: RequestPermissionRequest = {
+          sessionId,
+          title: typeof toolCall.title === "string" ? toolCall.title : "Allow tool operation?",
+          subject: { type: "tool_call", toolCall } as never,
+          options: Array.isArray(params.options) ? params.options as never : [],
+        };
+        this.#permissionRequests.set(key(message.id ?? null), { sessionId, request });
+        this.#emit({ type: "permission.requested", requestId: message.id ?? null, request });
+        return;
+      }
+      // Subscription events are useful to native clients but not part of the
+      // browser UI path. Do not answer notifications or leak internal events.
+      return;
+    }
+
+    if (message.id === undefined) return;
+    const pending = this.#pending.get(key(message.id));
+    if (!pending) return;
+    this.#pending.delete(key(message.id));
+    if (message.error) {
+      const error = new RpcErrorObject(message.error);
+      this.#emit({ type: "toast", message: error.message });
+      pending.reject(error);
+    } else pending.resolve(message.result);
+  }
+}
+
+function stripAgent(request: object) {
+  const { agentId: _agentId, ...params } = request as Record<string, unknown> & { agentId?: unknown };
+  return params;
 }
 
 export const acpClient: AcpClient = new WebSocketAcpClient();

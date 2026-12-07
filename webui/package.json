@@ -12,7 +12,7 @@
     "test": "bun run test:browser",
     "test:browser": "bun scripts/browser-resume-smoke.ts",
     "test:integration": "bun server/smoke.ts",
-    "start": "bun server/index.ts",
+    "start": "vite preview",
     "preview": "bun run start"
   },
   "dependencies": {

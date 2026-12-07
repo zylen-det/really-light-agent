@@ -22,6 +22,7 @@ interface AppSheetProps {
   onCreateSession: (cwd: string, agentId: AgentId) => void;
   onDeleteSession: () => void;
   onCloseSession: () => void;
+  endpoint?: string;
 }
 
 type SelectValue = { value: string; name: string; description?: string | null };
@@ -45,7 +46,7 @@ const titleFor = (kind: SheetKind) => ({
 const descriptionFor = (kind: SheetKind) => ({
   config: "Search and select a model or another advertised option.",
   usage: "Live usage values for the active context.",
-  connection: "Dedicated rla ACP bridge status.",
+  connection: "Connected rla ACP daemon endpoint and status.",
   session: "Actions for the active session.",
   create: "Start an rla session in any workspace.",
 }[kind ?? "config"]);
@@ -150,12 +151,12 @@ export const AppSheet: Component<AppSheetProps> = (props) => (
         </Show>
       </Match>
       <Match when={props.kind === "connection"}>
-        <div class="sheet-section">Bridge</div>
+        <div class="sheet-section">ACP daemon</div>
         <div class="option-row static-row">
           <div class="option-icon"><LinkIcon /></div>
           <div class="option-main">
-            <div class="option-title">AgentBridge</div>
-            <div class="option-desc">WebSocket request router · {props.connection === "ready" ? "connected" : props.connection}</div>
+            <div class="option-title">rla daemon</div>
+            <div class="option-desc">{props.endpoint ?? "ws://127.0.0.1:8788"} · {props.connection === "ready" ? "connected" : props.connection}</div>
           </div>
           <Show when={props.connection === "ready"}><span class="check visible"><CheckIcon /></span></Show>
         </div>
