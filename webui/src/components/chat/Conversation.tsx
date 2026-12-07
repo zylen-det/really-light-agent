@@ -225,10 +225,20 @@ export const Conversation: Component<ConversationProps> = (props) => {
       return 112;
     },
     getItemKey: (index: number) => currentRows[index]?.key ?? index,
+    // When virtualization is enabled after the user has already scrolled,
+    // preserve the viewport's current position instead of letting the
+    // virtualizer's default initial offset reset it to the top.
+    initialOffset: () => currentScrollElement?.scrollTop ?? 0,
     overscan: 4,
     anchorTo: "end" as const,
     followOnAppend: "auto" as const,
     scrollEndThreshold: 24,
+    shouldAdjustScrollPositionOnItemSizeChange: (_item: VirtualItem, _delta: number, instance: Virtualizer<HTMLElement, HTMLDivElement>) => {
+      const viewportHeight = instance.scrollRect?.height ?? 0;
+      const scrollOffset = instance.scrollOffset ?? 0;
+      const remainingDistance = instance.getTotalSize() - (scrollOffset + viewportHeight);
+      return remainingDistance > 24;
+    },
     useAnimationFrameWithResizeObserver: true,
     measureElement: (
       element: HTMLDivElement,
