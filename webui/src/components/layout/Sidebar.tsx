@@ -64,7 +64,9 @@ const isBlockedInteractive = (target: EventTarget | null) => {
 };
 
 const workspaceName = (cwd: string) => cwd.split("/").filter(Boolean).at(-1) ?? cwd;
-const updatedLabel = (updatedAt?: string | null) => updatedAt ? new Date(updatedAt).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : "";
+const updatedLabel = (updatedAt?: string | null) => updatedAt
+  ? new Date(updatedAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" })
+  : "";
 
 interface SidebarSectionProps {
   title: string;

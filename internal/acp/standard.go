@@ -697,7 +697,7 @@ func (h *StandardHandler) replayComplete(ctx context.Context, id, turn string) {
 }
 func (h *StandardHandler) sessionInfo(ctx context.Context, id string, s session.Snapshot) {
 	if c := ConnFromContext(ctx); c != nil {
-		_ = c.Notify("session/update", map[string]any{"sessionId": id, "update": map[string]any{"sessionUpdate": "session_info_update", "sessionId": s.ID, "cwd": s.CWD, "model": s.Model, "reasoningEffort": s.Reasoning, "turnId": s.TurnID, "text": s.Text}})
+		_ = c.Notify("session/update", map[string]any{"sessionId": id, "update": map[string]any{"sessionUpdate": "session_info_update", "sessionId": s.ID, "cwd": s.CWD, "model": s.Model, "reasoningEffort": s.Reasoning, "turnId": s.TurnID, "text": s.Text, "updatedAt": s.UpdatedAt}})
 	}
 }
 

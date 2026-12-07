@@ -109,7 +109,9 @@ export class WebSocketAcpClient implements AcpClient {
         model: typeof session.model === "string" ? session.model : undefined,
         reasoningEffort: typeof session.reasoningEffort === "string" ? session.reasoningEffort : undefined,
         title: typeof session.title === "string" && session.title ? session.title : "Untitled session",
-        updatedAt: typeof session.updatedAt === "string" ? session.updatedAt : new Date().toISOString(),
+        updatedAt: typeof session.updatedAt === "string" && !Number.isNaN(Date.parse(session.updatedAt))
+          ? session.updatedAt
+          : new Date(0).toISOString(),
         agentId: "rla" as const,
         agentName: "rla",
       };

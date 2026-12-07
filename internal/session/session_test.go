@@ -630,6 +630,46 @@ func TestListStableAndDeleteConcurrent(t *testing.T) {
 }
 func safeHistoryPath(m *Manager, id string) string { return filepath.Join(m.root, id, "history.jsonl") }
 
+func TestListOrdersByUpdatedAt(t *testing.T) {
+	root := t.TempDir()
+	m, err := New(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := m.Create(root, "m", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := m.Create(root, "m", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Unix(1_000, 0)
+	newer := time.Unix(2_000, 0)
+	for _, id := range []string{first.ID, second.ID} {
+		dir := filepath.Join(root, id)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "session.json"), []byte("{}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chtimes(filepath.Join(root, first.ID, "session.json"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(filepath.Join(root, second.ID, "session.json"), newer, newer); err != nil {
+		t.Fatal(err)
+	}
+	items, err := m.List(0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 || items[0].ID != second.ID || items[1].ID != first.ID {
+		t.Fatalf("sessions are not newest first: %+v", items)
+	}
+}
+
 func TestListUsesFirstPromptForLegacySession(t *testing.T) {
 	root := t.TempDir()
 	m, err := New(root, nil)

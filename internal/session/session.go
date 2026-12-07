@@ -243,27 +243,17 @@ func (m *Manager) state(id string) (*sessionState, error) {
 	return s, nil
 }
 
-// List returns stable ID-sorted snapshots without loading transcript history.
+// List returns sessions ordered by most recent metadata update.
 func (m *Manager) List(offset, limit int) ([]Snapshot, error) {
 	m.mu.Lock()
 	ids := make([]string, 0, len(m.sessions))
 	for id := range m.sessions {
 		ids = append(ids, id)
 	}
-	sort.Strings(ids)
 	m.mu.Unlock()
-	if offset < 0 {
-		offset = 0
-	}
-	if offset > len(ids) {
-		offset = len(ids)
-	}
-	end := len(ids)
-	if limit > 0 && offset+limit < end {
-		end = offset + limit
-	}
-	out := make([]Snapshot, 0, end-offset)
-	for _, id := range ids[offset:end] {
+
+	out := make([]Snapshot, 0, len(ids))
+	for _, id := range ids {
 		s, e := m.state(id)
 		if e != nil {
 			continue
@@ -277,7 +267,23 @@ func (m *Manager) List(offset, limit int) ([]Snapshot, error) {
 		out = append(out, snap)
 		s.mu.Unlock()
 	}
-	return out, nil
+	sort.SliceStable(out, func(i, j int) bool {
+		if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
+			return out[i].UpdatedAt.After(out[j].UpdatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > len(out) {
+		offset = len(out)
+	}
+	end := len(out)
+	if limit > 0 && offset+limit < end {
+		end = offset + limit
+	}
+	return out[offset:end], nil
 }
 func (m *Manager) ListSessions(offset, limit int) ([]Snapshot, error) { return m.List(offset, limit) }
 func (m *Manager) Delete(id string) error {
@@ -321,6 +327,9 @@ func (m *Manager) Get(id string) (Snapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	snapshot := s.snapshot()
+	if info, err := os.Stat(filepath.Join(filepath.Dir(s.historyPath), "session.json")); err == nil {
+		snapshot.UpdatedAt = info.ModTime()
+	}
 	snapshot.Title = strings.Join(strings.Fields(firstPrompt(s.historyPath)), " ")
 	return snapshot, nil
 }

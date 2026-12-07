@@ -399,9 +399,14 @@ export const App: Component<AppProps> = (props) => {
 
   const filteredSessions = () => {
     const query = sessionSearch().trim().toLocaleLowerCase();
-    return query
+    const visible = query
       ? sessions().filter((session) => `${session.title ?? ""} ${session.cwd} ${session.agentName}`.toLocaleLowerCase().includes(query))
       : sessions();
+    return [...visible].sort((a, b) => {
+      const timeA = Date.parse(a.updatedAt ?? "") || 0;
+      const timeB = Date.parse(b.updatedAt ?? "") || 0;
+      return timeB - timeA || a.sessionId.localeCompare(b.sessionId);
+    });
   };
 
   const activeSession = () => sessions().find((session) => session.sessionId === activeSessionId());
