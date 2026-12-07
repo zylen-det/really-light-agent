@@ -2,8 +2,8 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "..");
-const backendPort = 8797;
 const frontendPort = 5197;
+const daemonURL = process.env.VITE_ACP_WS_URL ?? "ws://127.0.0.1:8788";
 const cdpPort = 9397;
 const appUrl = `http://127.0.0.1:${frontendPort}`;
 const artifactsDir = join(root, "artifacts", "browser");
@@ -115,17 +115,15 @@ const sessionSnapshot = `(() => {
 
 async function main() {
   await mkdir(artifactsDir, { recursive: true });
-  const env = { ...process.env, NODE_ENV: "development", ACP_HOST: "127.0.0.1", ACP_SERVER_PORT: String(backendPort), ACP_ALLOW_ANY_ORIGIN: "1" };
-  const backend = Bun.spawn(["bun", "server/index.ts"], { cwd: root, env, stdout: "ignore", stderr: "ignore" });
+  const env = { ...process.env, NODE_ENV: "development", VITE_ACP_WS_URL: daemonURL };
   const frontend = Bun.spawn(["bunx", "vite", "--host", "127.0.0.1", "--port", String(frontendPort)], { cwd: root, env, stdout: "ignore", stderr: "ignore" });
   let browser: { cdp: CdpClient; chromium: Bun.Subprocess } | undefined;
   try {
-    await waitForHttp(`http://127.0.0.1:${backendPort}/healthz`);
     await waitForHttp(appUrl);
     browser = await openBrowser();
     const { cdp } = browser;
 
-    await waitFor("ACP connection", async () => (await cdp.evaluate<boolean>("document.body.innerText.includes('AgentBridge')")));
+    await waitFor("ACP connection", async () => (await cdp.evaluate<boolean>("document.body.innerText.includes('rla ACP')")));
     await cdp.evaluate("document.querySelector('button[aria-label=\\\"Sessions\\\"]')?.click()");
     await waitFor("at least five recent sessions", async () => {
       const snapshot = await cdp.evaluate<{ count: number }>(sessionSnapshot);
@@ -213,9 +211,8 @@ async function main() {
   } finally {
     browser?.cdp.close();
     browser?.chromium.kill();
-    backend.kill();
     frontend.kill();
-    await Promise.allSettled([backend.exited, frontend.exited, browser?.chromium.exited ?? Promise.resolve(0)]);
+    await Promise.allSettled([frontend.exited, browser?.chromium.exited ?? Promise.resolve(0)]);
     await rm(profileDir, { recursive: true, force: true });
   }
 }

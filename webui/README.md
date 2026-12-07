@@ -1,14 +1,26 @@
 # Really Light Agent Web UI
 
-這是 rla 專案內的 Web UI。它保留原版的 SolidJS 2 UI、session sidebar、對話串流、tool activity、permission、usage 與設定 sheet，但 backend 只適配 `rla`，不啟動或連接 OpenCode/Pi。
+這是 rla ACP daemon 的另一個前端。TUI、Web UI 與其他 ACP client 直接連到同一個 daemon，共用 Session、歷史、工具事件、權限與執行狀態。
 
 ## 快速開始
 
-先在專案根目錄安裝 `rla`：
+先在另一個 terminal 啟動唯一的 rla daemon：
 
 ```bash
 cd /path/to/really-light-agent
-sh scripts/install.sh
+rla --serve
+```
+
+目前 `--serve` 的預設 endpoint 是：
+
+```text
+ws://127.0.0.1:8788
+```
+
+從原始碼執行也可以：
+
+```bash
+go run ./cmd/rla --serve
 ```
 
 然後啟動 Web UI：
@@ -21,47 +33,57 @@ bun run dev
 
 開啟 <http://127.0.0.1:5173>。
 
+`bun run dev` 啟動 Vite Web UI。瀏覽器直接使用 ACP WebSocket 連到 `ws://127.0.0.1:8788`。
+
 ## 設定
 
 | Environment variable | Default | Purpose |
 | --- | --- | --- |
-| `RLA_BIN` | PATH 裡的 `rla` | 指定已安裝的 rla binary |
-| `RLA_WORKDIR` | WebUI 啟動目錄 | rla daemon 的啟動目錄 |
-| `RLA_STATE_ROOT` | rla default state | 覆寫 rla 的 session state；未設定時沿用安裝版 rla 的預設 state |
-| `ACP_SERVER_PORT` | `8787` | Bun bridge port |
-| `VITE_HOST` | `0.0.0.0` | Vite bind address |
-| `VITE_ACP_MODE` | bridge | 設成 `mock` 可只跑前端 demo |
+| `VITE_ACP_WS_URL` | `ws://127.0.0.1:8788` | rla ACP daemon WebSocket URL |
+| `VITE_HOST` | `0.0.0.0` | Vite development server bind address |
+| `VITE_PORT` | `5173` | Vite development server port |
+| `VITE_ACP_MODE` | native ACP | 設成 `mock` 可只跑前端 demo |
 
-Workspace 不固定。新增 session 時輸入任何絕對路徑；session list 會由 rla ACP 回傳全部 workspace 的 session。WebUI 只固定 agent 類型為 `rla`。
+連接其他 daemon：
+
+```bash
+VITE_ACP_WS_URL=ws://127.0.0.1:9000 bun run dev
+```
 
 ## 協議流程
 
 ```text
-Browser UI
-  → Bun AgentBridge (/acp)
-  → rla --serve (loopback WebSocket)
-  → session / engine / tools / provider
+TUI / Browser UI / other ACP client
+              │
+       ACP v2 JSON-RPC
+              │
+      rla --serve daemon :8788
+              │
+   session / engine / tools / provider
 ```
 
-瀏覽器仍使用原版 WebUI bridge contract，Bun bridge 內部才使用 rla 的 ACP v2 JSON-RPC。Permission request、session update、cancel、config option 與 reconnect journal 都由 bridge 轉接。
+Web UI 沒有第二套 bridge protocol，也不啟動或停止 rla daemon。關閉 Web UI 不會影響 daemon 或其他前端。`jumpto` 等純 viewport 行為由 Web UI 自己管理，不改變 active branch 或模型 context。
 
 ## 驗證
 
 ```bash
 bun run typecheck
-bun run test
+bun test
 bun run build
+```
+
+Integration test 需要先準備 daemon：
+
+```bash
+rla --serve
 bun run test:integration
 ```
 
-## 與一般 ACP 的差異
+也可以指定其他 endpoint：
 
-- 一般 ACP 可連不同 agent；這個版本固定只提供 `rla`。
-- 一般 ACP client 通常連既有 daemon；這裡由 Bun bridge 啟動一個獨立的 rla daemon。
-- workspace 不固定，session 可跨不同 cwd；但所有 session 都使用 rla runtime。
-- 瀏覽器看到的是原版 UI bridge contract，bridge 內部才是 ACP v2 JSON-RPC。
-- 不包含 OpenCode/Pi 的 session index、Pi JSONL RPC、agent lease 或 provider-specific compatibility layer。
-
+```bash
+VITE_ACP_WS_URL=ws://127.0.0.1:9000 bun run test:integration
+```
 
 ## 附件
 
