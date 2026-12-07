@@ -1,0 +1,117 @@
+:root {
+  color-scheme: dark;
+
+  /* Foundation */
+  --color-transparent: transparent;
+  --color-current: currentColor;
+  --color-white: #ffffff;
+  --color-background-canvas: #0a0a0a;
+  --color-surface-primary: #121212;
+  --color-surface-secondary: #181818;
+  --color-surface-tertiary: #1f1f1f;
+  --color-surface-raised: #161616;
+  --color-surface-control: #202020;
+  --color-surface-control-raised: #222222;
+  --color-surface-composer-focus: #1f1f1f;
+  --color-surface-workspace-start: #2e2e2e;
+  --color-surface-workspace-end: #1d1d1d;
+  --color-surface-elicitation: #171717;
+  --color-surface-code: #0d0d0d;
+  --color-surface-diff: #0e0e0e;
+  --color-surface-terminal: #0c0c0c;
+  --color-surface-tool-fallback: #141414;
+  --color-diff-add-bg: rgba(154, 247, 184, 0.07);
+  --color-diff-del-bg: rgba(255, 133, 133, 0.06);
+  --color-diff-add-text: #9af7b8;
+  --color-diff-del-text: #ff8585;
+
+  /* Typography and iconography */
+  --color-text-primary: #f4f4f4;
+  --color-text-strong: #ffffff;
+  --color-text-assistant: #ececec;
+  --color-text-soft: #d6d6d6;
+  --color-text-muted: #9b9b9b;
+  --color-text-faint: #6a6a6a;
+  --color-text-subtle: #cbcbcb;
+  --color-text-reasoning: #b9b9b9;
+  --color-text-reasoning-label: #b0b0b0;
+  --color-text-plan: #e0e0e0;
+  --color-text-description: #b7b7b7;
+  --color-text-code: #d3d3d3;
+  --color-text-control: #bbbbbb;
+  --color-text-line-number: #595959;
+  --color-text-diff-mark: #666666;
+  --color-text-diff-added: #f0f0f0;
+  --color-text-terminal-title: #c1c1c1;
+  --color-text-terminal-action: #aaaaaa;
+  --color-text-terminal-dim: #6a6a6a;
+  --color-text-elicitation: #aeaeae;
+  --color-text-choice: #c6c6c6;
+  --color-text-placeholder: #797979;
+  --color-text-search-icon: #777777;
+  --color-text-search-placeholder: #767676;
+  --color-text-resume: #c9c9c9;
+  --color-text-toast: #eeeeee;
+  --color-text-typing: #979797;
+  --color-text-cursor: #d0d0d0;
+  --color-text-neutral-strong: #dddddd;
+  --color-text-neutral-medium: #bbbbbb;
+
+  /* Actions and status */
+  --color-action-primary: #ededed;
+  --color-action-primary-hover: #ffffff;
+  --color-action-on-primary: #121212;
+  --color-send-primary: #efefef;
+  --color-send-on-primary: #111111;
+  --color-status-positive: #9af7b8;
+  --color-plan-accent: #d9d9d9;
+  --color-usage-active: #e7e7e7;
+  --color-metric-active: #dfdfdf;
+  --color-status-icon: #d5d5d5;
+  --color-action-danger: #ff8585;
+  --color-action-danger-surface: rgba(255, 103, 103, 0.09);
+
+  /* White overlays */
+  --color-overlay-white-025: rgba(255, 255, 255, 0.025);
+  --color-overlay-white-03: rgba(255, 255, 255, 0.03);
+  --color-overlay-white-035: rgba(255, 255, 255, 0.035);
+  --color-overlay-white-04: rgba(255, 255, 255, 0.04);
+  --color-overlay-white-045: rgba(255, 255, 255, 0.045);
+  --color-overlay-white-05: rgba(255, 255, 255, 0.05);
+  --color-overlay-white-055: rgba(255, 255, 255, 0.055);
+  --color-overlay-white-06: rgba(255, 255, 255, 0.06);
+  --color-overlay-white-07: rgba(255, 255, 255, 0.07);
+  --color-overlay-white-075: rgba(255, 255, 255, 0.075);
+  --color-overlay-white-09: rgba(255, 255, 255, 0.09);
+  --color-overlay-white-10: rgba(255, 255, 255, 0.1);
+  --color-overlay-white-11: rgba(255, 255, 255, 0.11);
+  --color-overlay-white-13: rgba(255, 255, 255, 0.13);
+  --color-overlay-white-14: rgba(255, 255, 255, 0.14);
+  --color-overlay-white-18: rgba(255, 255, 255, 0.18);
+  --color-overlay-white-20: rgba(255, 255, 255, 0.2);
+  --color-overlay-white-28: rgba(255, 255, 255, 0.28);
+  --color-overlay-white-45: rgba(255, 255, 255, 0.45);
+
+  /* Backdrops, gradients, and translucent surfaces */
+  --color-overlay-black-34: rgba(0, 0, 0, 0.34);
+  --color-overlay-black-38: rgba(0, 0, 0, 0.38);
+  --color-overlay-black-42: rgba(0, 0, 0, 0.42);
+  --color-overlay-black-43: rgba(0, 0, 0, 0.43);
+  --color-overlay-black-48: rgba(0, 0, 0, 0.48);
+  --color-canvas-80: rgba(10, 10, 10, 0.8);
+  --color-canvas-90: rgba(10, 10, 10, 0.9);
+  --color-canvas-98: rgba(10, 10, 10, 0.98);
+  --color-canvas-100: rgba(10, 10, 10, 1);
+  --color-composer-98: rgba(29, 29, 29, 0.98);
+  --color-toast-95: rgba(40, 40, 40, 0.95);
+  --color-status-positive-glow: rgba(154, 247, 184, 0.26);
+
+  /* Semantic borders and elevation */
+  --color-border-subtle: var(--color-overlay-white-07);
+  --color-border-strong: var(--color-overlay-white-11);
+  --shadow-floating: 0 24px 70px var(--color-overlay-black-48);
+
+  /* Motion */
+  --ease-standard: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.19, 1, 0.22, 1);
+}

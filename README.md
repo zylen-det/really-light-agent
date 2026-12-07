@@ -18,6 +18,18 @@ On Linux x86-64, install the latest release with:
 ```sh
 curl -fsSL https://github.com/zylen-det/really-light-agent/releases/latest/download/install.sh | sh
 ```
+## Web UI
+
+A browser-based interface is available in [`webui/`](webui/). Install [Bun](https://bun.sh/) and `rla`, then run:
+
+```sh
+cd webui
+bun install
+bun run dev
+```
+
+Open <http://127.0.0.1:5173>. See the [Web UI README](webui/README.md) for configuration and production build instructions.
+
 ## Why another agent?
 
 Most coding agents force a trade-off between raw capability and overhead. `rla` cuts the bloat without cutting the tools:
