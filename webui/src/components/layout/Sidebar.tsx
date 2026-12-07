@@ -2,6 +2,7 @@ import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import type { Component, Element } from "solid-js";
 import { gsap } from "gsap";
 import type { ConnectionState, SessionInfo } from "../../types/acp";
+import { relativeTime } from "../../lib/relative-time";
 import { ChevronIcon, LinkIcon, PlusIcon, SearchIcon } from "../Icons";
 
 interface SidebarProps {
@@ -64,9 +65,7 @@ const isBlockedInteractive = (target: EventTarget | null) => {
 };
 
 const workspaceName = (cwd: string) => cwd.split("/").filter(Boolean).at(-1) ?? cwd;
-const updatedLabel = (updatedAt?: string | null) => updatedAt
-  ? new Date(updatedAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" })
-  : "";
+const updatedLabel = (updatedAt?: string | null) => relativeTime(updatedAt);
 
 interface SidebarSectionProps {
   title: string;
