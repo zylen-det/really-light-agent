@@ -32,6 +32,19 @@ func stateRoot() string {
 	h, _ := os.UserHomeDir()
 	return filepath.Join(h, ".local", "state", "rla")
 }
+
+func serveNotice(endpoint, root string, idle time.Duration, authenticated bool) {
+	fmt.Fprintf(os.Stderr, "rla ACP daemon listening on %s\n", endpoint)
+	fmt.Fprintf(os.Stderr, "state: %s\n", root)
+	if idle > 0 {
+		fmt.Fprintf(os.Stderr, "idle shutdown: %s\n", idle)
+	}
+	if authenticated {
+		fmt.Fprintln(os.Stderr, "authentication: bearer token enabled")
+	}
+	fmt.Fprintln(os.Stderr, "waiting for ACP clients (Ctrl-C to stop)")
+}
+
 func runtime(root string, ecoPath string) (*session.Manager, *tools.Set, error) {
 	ts := tools.New(root)
 	if ecoPath != "" {
@@ -73,7 +86,7 @@ func main() {
 	reasoning := fs.String("reasoning", "", "reasoning mode")
 	jsonOut := fs.Bool("json", false, "emit JSONL")
 	fps := fs.Int("fps", 20, "TUI streaming refresh rate (1-120)")
-	listen := fs.String("listen", "127.0.0.1:0", "serve address")
+	listen := fs.String("listen", "127.0.0.1:8788", "serve address")
 	connect := fs.String("connect", "", "ACP WebSocket URL (use an existing daemon)")
 	ecoConfig := fs.String("ecosystem-config", "", "explicit trusted skills/MCP JSON")
 	token := fs.String("token", "", "ACP bearer token")
@@ -193,13 +206,18 @@ func main() {
 			if *tlsCert == "" || *tlsKey == "" {
 				fatal(fmt.Errorf("--tls-cert and --tls-key must be used together"))
 			}
+			serveNotice("wss://"+*listen, *root, *idleTimeout, auth.Token != "")
 			e = acp.ListenAndServeTLS(serveCtx, *listen, *tlsCert, *tlsKey, h, auth)
-		} else if *urlFile != "" {
-			e = acp.ListenAndServeReady(serveCtx, *listen, h, auth, func(addr string) { _ = os.WriteFile(*urlFile, []byte("ws://"+addr), 0600) })
 		} else if *idleTimeout > 0 {
+			serveNotice("ws://"+*listen, *root, *idleTimeout, auth.Token != "")
 			e = acp.ListenAndServeIdle(serveCtx, *listen, h, auth, *idleTimeout, m.Busy)
 		} else {
-			e = acp.ListenAndServe(serveCtx, *listen, h, auth)
+			e = acp.ListenAndServeReady(serveCtx, *listen, h, auth, func(addr string) {
+				if *urlFile != "" {
+					_ = os.WriteFile(*urlFile, []byte("ws://"+addr), 0600)
+				}
+				serveNotice("ws://"+addr, *root, 0, auth.Token != "")
+			})
 		}
 		if e != nil && e.Error() != "http: Server closed" {
 			if *urlFile != "" {

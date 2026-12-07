@@ -57,7 +57,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "websocket required", 400)
 		return
 	}
-	c, e := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: false, CompressionMode: websocket.CompressionDisabled})
+	c, e := websocket.Accept(w, r, &websocket.AcceptOptions{
+		// The default daemon is loopback-only and the Web UI dev server uses a
+		// different localhost port. Allow local browser origins while keeping
+		// public plaintext listeners rejected below.
+		OriginPatterns:     []string{"localhost:*", "127.0.0.1:*", "[::1]:*"},
+		InsecureSkipVerify: false,
+		CompressionMode:    websocket.CompressionDisabled,
+	})
 	if e != nil {
 		return
 	}
