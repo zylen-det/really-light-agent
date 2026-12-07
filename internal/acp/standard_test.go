@@ -6,6 +6,7 @@ import (
 	"really-light-agent/internal/session"
 	"strings"
 	"testing"
+	"time"
 )
 
 type testRunner struct{}
@@ -13,6 +14,97 @@ type testRunner struct{}
 func (testRunner) Run(_ context.Context, req session.Request, emit func(session.Event)) error {
 	emit(session.Event{Type: "delta", Text: "ok"})
 	return nil
+}
+
+type resumeRunner struct{}
+
+func (resumeRunner) Run(_ context.Context, _ session.Request, emit func(session.Event)) error {
+	emit(session.Event{Type: "text", Text: "replayed answer"})
+	return nil
+}
+
+func TestV2SessionLoadReplaysUserAndAgentMessages(t *testing.T) {
+	a, b := make(chan []byte, 64), make(chan []byte, 64)
+	serverWire := &memWire{in: a, out: b}
+	clientWire := &memWire{in: b, out: a}
+	m, err := session.New(t.TempDir(), resumeRunner{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	server := NewConn(serverWire, serverWire, nil)
+	server.SetHandler(NewStandardHandler(m))
+	updates := make(chan map[string]any, 64)
+	client := NewConn(clientWire, clientWire, nil)
+	client.SetHandler(HandlerFunc(func(_ context.Context, r Request) (any, error) {
+		if r.Method == "session/update" {
+			var params struct {
+				Update map[string]any `json:"update"`
+			}
+			if json.Unmarshal(r.Params, &params) == nil {
+				updates <- params.Update
+			}
+		}
+		return nil, nil
+	}))
+	go server.Serve(context.Background())
+	go client.Serve(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err = client.Call(ctx, "initialize", map[string]any{"protocolVersion": 2}); err != nil {
+		t.Fatal(err)
+	}
+	created, err := client.Call(ctx, "session/new", map[string]any{"cwd": t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sessionResult sessionCreateResult
+	createdJSON, _ := json.Marshal(created)
+	_ = json.Unmarshal(createdJSON, &sessionResult)
+	if sessionResult.SessionID == "" {
+		t.Fatal("session/new did not return a session id")
+	}
+	if _, err = client.Call(ctx, "session/prompt", map[string]any{"sessionId": sessionResult.SessionID, "prompt": "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	// Wait until the live turn has settled before starting the replay.
+	waitForSessionState(t, updates, "idle")
+	if _, err = client.Call(ctx, "session/load", map[string]any{
+		"sessionId":  sessionResult.SessionID,
+		"replayFrom": map[string]string{"type": "start"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seenUser, seenAgent := false, false
+	deadline := time.After(2 * time.Second)
+	for !(seenUser && seenAgent) {
+		select {
+		case update := <-updates:
+			switch update["sessionUpdate"] {
+			case "user_message_chunk":
+				seenUser = true
+			case "agent_message_chunk":
+				seenAgent = true
+			}
+		case <-deadline:
+			t.Fatalf("replay missing user=%t agent=%t", seenUser, seenAgent)
+		}
+	}
+}
+
+func waitForSessionState(t *testing.T, updates <-chan map[string]any, want string) {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case update := <-updates:
+			if update["sessionUpdate"] == "state_update" && update["state"] == want {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for session state %q", want)
+		}
+	}
 }
 
 func TestStandardV1PromptWaitsForTurn(t *testing.T) {
@@ -119,3 +211,33 @@ func TestIdempotencyKeyMaximumLength(t *testing.T) {
 		t.Fatalf("boundary error=%v", err)
 	}
 }
+
+func TestToolCallUpdateKeepsCompletionOnOriginalCall(t *testing.T) {
+	start := toolCallUpdate(session.Event{
+		Type: "tool_start",
+		Data: json.RawMessage(`{"id":"call-1","name":"command"}`),
+	})
+	input := toolCallUpdate(session.Event{
+		Type: "tool_input",
+		Data: json.RawMessage(`{"id":"call-1","name":"command","input":"{\"command\":\"git status\"}"}`),
+	})
+	end := toolCallUpdate(session.Event{
+		Type: "tool_end",
+		Data: json.RawMessage(`{"type":"tool-result","data":{"tool_call_id":"call-1","tool_name":"command","result":{"type":"text","data":{"text":"clean"}}}}`),
+	})
+
+	if start["toolCallId"] != "call-1" || input["toolCallId"] != "call-1" || end["toolCallId"] != "call-1" {
+		t.Fatalf("tool call identity was not preserved: start=%v input=%v end=%v", start, input, end)
+	}
+	if start["kind"] != "execute" || input["kind"] != "execute" || end["kind"] != "execute" {
+		t.Fatalf("command was not classified as execute: start=%v input=%v end=%v", start, input, end)
+	}
+	if end["status"] != "completed" {
+		t.Fatalf("completed tool has status %v", end["status"])
+	}
+	content, ok := end["content"].([]map[string]any)
+	if !ok || len(content) != 1 || content[0]["type"] != "content" {
+		t.Fatalf("tool result content=%v", end["content"])
+	}
+}
+

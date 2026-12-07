@@ -390,8 +390,13 @@ func (h *StandardHandler) Handle(ctx context.Context, r Request) (any, error) {
 				if se != nil {
 					return nil, se
 				}
-				first := h.replayInitial(ctx, p.SessionID, snap.Seq, ch)
-				go func() { defer closeFn(); h.forwardFrom(ctx, p.SessionID, snap.TurnID, ch, first) }()
+				// replayFrom:start means the client wants the complete durable
+				// transcript.  The subscription was intentionally opened at
+				// cursor zero above; passing snap.Seq here would discard every
+				// buffered history event because replayInitial treats its after
+				// argument as the event cursor.
+				first := h.replayInitial(ctx, p.SessionID, 0, ch)
+				go func() { defer closeFn(); h.forwardFrom(ctx, p.SessionID, snap.TurnID, ch, first, true, snap.Seq) }()
 			} else {
 				if c := ConnFromContext(ctx); c != nil {
 					_ = c.Notify("session/update", map[string]any{"sessionId": p.SessionID, "update": map[string]any{"sessionUpdate": "state_update", "state": "idle"}})
@@ -540,7 +545,7 @@ func (h *StandardHandler) prompt(ctx context.Context, r Request) (any, error) {
 }
 
 func (h *StandardHandler) forward(ctx context.Context, id, turn string, ch <-chan session.Event) {
-	h.forwardFrom(ctx, id, turn, ch, nil)
+	h.forwardFrom(ctx, id, turn, ch, nil, false, 0)
 }
 func (h *StandardHandler) replayInitial(ctx context.Context, id string, after uint64, ch <-chan session.Event) *session.Event {
 	var first *session.Event
@@ -550,16 +555,18 @@ func (h *StandardHandler) replayInitial(ctx context.Context, id string, after ui
 			if !ok {
 				return nil
 			}
+			if ev.Type == "permission" {
+				// Permission records in a replay are historical transcript data,
+				// not a new authorization request. Re-opening one here would
+				// block the replay until the browser answers a stale prompt.
+				continue
+			}
 			if ev.Seq > after {
 				e := ev
 				first = &e
 				goto done
 			}
-			if ev.Type == "permission" {
-				h.requestPermission(ctx, id, ev)
-			} else {
-				h.notifyWith(ctx, id, ev, false, true)
-			}
+			h.notifyWith(ctx, id, ev, false, true)
 		case <-ctx.Done():
 			return nil
 		default:
@@ -570,23 +577,37 @@ done:
 	if snap, e := h.Manager.Get(id); e == nil {
 		h.sessionInfo(ctx, id, snap)
 	}
-	h.replayComplete(ctx, id, "")
-	if c := ConnFromContext(ctx); c != nil && c.ProtocolVersion() >= 2 {
-		state := "idle"
-		if snap, e := h.Manager.Get(id); e == nil && snap.Active {
-			state = "running"
-		}
-		_ = c.Notify("session/update", map[string]any{"sessionId": id, "update": map[string]any{
-			"sessionUpdate": "state_update", "state": state,
-		}})
-	}
 	return first
 }
-func (h *StandardHandler) forwardFrom(ctx context.Context, id, turn string, ch <-chan session.Event, first *session.Event) {
+func (h *StandardHandler) forwardFrom(ctx context.Context, id, turn string, ch <-chan session.Event, first *session.Event, replay bool, replayUntil uint64) {
 	activeSent := false
+	finishReplay := func() {
+		h.replayComplete(ctx, id, "")
+		if c := ConnFromContext(ctx); c != nil && c.ProtocolVersion() >= 2 {
+			state := "idle"
+			if snap, e := h.Manager.Get(id); e == nil && snap.Active {
+				state = "running"
+			}
+			_ = c.Notify("session/update", map[string]any{"sessionId": id, "update": map[string]any{
+				"sessionUpdate": "state_update", "state": state,
+			}})
+		}
+	}
+	if replay && first == nil {
+		finishReplay()
+		return
+	}
 	if first != nil {
 		h.sendRunning(ctx, id, &activeSent)
-		h.forwardEvent(ctx, id, turn, *first)
+		if replay {
+			h.notifyWith(ctx, id, *first, false, true)
+		} else {
+			h.forwardEvent(ctx, id, turn, *first)
+		}
+		if replay && replayUntil > 0 && first.Seq >= replayUntil {
+			finishReplay()
+			return
+		}
 	}
 	for {
 		select {
@@ -594,19 +615,38 @@ func (h *StandardHandler) forwardFrom(ctx context.Context, id, turn string, ch <
 			if !ok {
 				return
 			}
+			if replay && replayUntil > 0 && ev.Seq > replayUntil {
+				finishReplay()
+				return
+			}
+			if replay && ev.Type == "permission" {
+				if replayUntil > 0 && ev.Seq >= replayUntil {
+					finishReplay()
+					return
+				}
+				continue
+			}
 			// A new prompt subscribes to the append-only history before its
 			// turn starts, so the channel can contain completed turns from the
 			// past.  Ignore those events before applying turn lifecycle rules;
 			// otherwise the first historical turn_end would terminate forwarding
 			// and the new turn would never reach the client.
-			if turn != "" && ev.TurnID != "" && ev.TurnID != turn {
+			if !replay && turn != "" && ev.TurnID != "" && ev.TurnID != turn {
 				continue
 			}
 			if ev.Type != "turn_end" {
 				h.sendRunning(ctx, id, &activeSent)
 			}
-			h.forwardEvent(ctx, id, turn, ev)
-			if ev.Type == "turn_end" {
+			if replay {
+				h.notifyWith(ctx, id, ev, false, true)
+			} else {
+				h.forwardEvent(ctx, id, turn, ev)
+			}
+			if replay && replayUntil > 0 && ev.Seq >= replayUntil {
+				finishReplay()
+				return
+			}
+			if !replay && ev.Type == "turn_end" {
 				return
 			}
 		case <-ctx.Done():
@@ -701,20 +741,21 @@ func (h *StandardHandler) notifyWith(ctx context.Context, id string, ev session.
 		return
 	}
 	if c.ProtocolVersion() >= 2 {
-		if ev.Type == "message" || ev.Type == "summary" {
-			return
-		}
 		switch ev.Type {
 		case "reasoning_delta", "reasoning_end":
 			updateType = "agent_thought_chunk"
 		case "delta", "text":
 			updateType = "agent_message_chunk"
+		case "tool_start", "tool_input", "tool_end":
+			updateType = "tool_call_update"
 		case "message":
 			if ev.Role == "user" {
 				updateType = "user_message_chunk"
 			} else {
 				updateType = "agent_message_chunk"
 			}
+		case "summary":
+			updateType = "agent_message_chunk"
 		case "turn_end":
 			// v2 represents completion with the idle state snapshot; the
 			// legacy agent_turn_complete discriminator is not in the v2
@@ -742,10 +783,22 @@ func (h *StandardHandler) notifyWith(ctx context.Context, id string, ev session.
 	if updateType == "agent_turn_complete" && c.ProtocolVersion() < 2 {
 		return
 	}
-	if updateType == "agent_message_chunk" || updateType == "agent_thought_chunk" {
+	if updateType == "agent_message_chunk" || updateType == "agent_thought_chunk" || updateType == "user_message_chunk" {
 		update["content"] = map[string]any{"type": "text", "text": ev.Text}
-		update["messageId"] = ev.TurnID
-		update["role"] = "assistant"
+		messageID := ev.TurnID
+		if messageID == "" {
+			messageID = fmt.Sprintf("history-%d", ev.Seq)
+		}
+		update["messageId"] = messageID
+		if updateType == "user_message_chunk" {
+			// A turn contains two transcript messages. Keep the user entry
+			// separate from the assistant entry; sharing the turn ID makes the
+			// Web UI merge the assistant reply into the user bubble on replay.
+			update["messageId"] = messageID + ":user"
+			update["role"] = "user"
+		} else {
+			update["role"] = "assistant"
+		}
 	} else if updateType == "agent_turn_complete" {
 		stop := "end_turn"
 		switch ev.Text {
@@ -763,6 +816,10 @@ func (h *StandardHandler) notifyWith(ctx context.Context, id string, ev session.
 		_ = json.Unmarshal(ev.Data, &usage)
 		update["used"] = usage.ContextUsed
 		update["size"] = usage.ContextMax
+	} else if updateType == "tool_call_update" {
+		for key, value := range toolCallUpdate(ev) {
+			update[key] = value
+		}
 	} else if updateType == "state_update" {
 		state := "idle"
 		if ev.Type != "turn_end" || ev.Text == "running" {
@@ -780,8 +837,98 @@ func (h *StandardHandler) notifyWith(ctx context.Context, id string, ev session.
 		}
 	} else {
 		update["text"] = ev.Text
+		if len(ev.Data) > 0 {
+			var data any
+			if json.Unmarshal(ev.Data, &data) == nil {
+				update["data"] = data
+			}
+		}
 	}
 	_ = send(method, map[string]any{"sessionId": id, "update": update})
+}
+
+func toolCallUpdate(ev session.Event) map[string]any {
+	update := map[string]any{}
+	if ev.Type == "tool_start" || ev.Type == "tool_input" {
+		var call struct {
+			ID    string `json:"id"`
+			Name  string `json:"name"`
+			Input string `json:"input"`
+		}
+		if json.Unmarshal(ev.Data, &call) != nil {
+			return update
+		}
+		if call.ID != "" {
+			update["toolCallId"] = call.ID
+		}
+		if call.Name != "" {
+			update["title"] = call.Name
+			update["kind"] = toolCallKind(call.Name)
+		}
+		update["status"] = "in_progress"
+		if call.Input != "" {
+			var input any
+			if json.Unmarshal([]byte(call.Input), &input) == nil {
+				update["rawInput"] = input
+			} else {
+				update["rawInput"] = call.Input
+			}
+		}
+		return update
+	}
+
+	var result struct {
+		Data struct {
+			ToolCallID string `json:"tool_call_id"`
+			ToolName   string `json:"tool_name"`
+			Result     struct {
+				Type string `json:"type"`
+				Data struct {
+					Text  string `json:"text"`
+					Error string `json:"error"`
+				} `json:"data"`
+			} `json:"result"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(ev.Data, &result) != nil || result.Data.ToolCallID == "" {
+		return update
+	}
+	update["toolCallId"] = result.Data.ToolCallID
+	if result.Data.ToolName != "" {
+		update["title"] = result.Data.ToolName
+		update["kind"] = toolCallKind(result.Data.ToolName)
+	}
+	status := "completed"
+	text := result.Data.Result.Data.Text
+	if result.Data.Result.Type == "error" {
+		status = "failed"
+		if result.Data.Result.Data.Error != "" {
+			text = result.Data.Result.Data.Error
+		}
+	}
+	update["status"] = status
+	if text != "" {
+		update["content"] = []map[string]any{{
+			"type":    "content",
+			"content": map[string]any{"type": "text", "text": text},
+		}}
+	}
+	return update
+}
+
+func toolCallKind(name string) string {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "read":
+		return "read"
+	case "edit", "write", "patch":
+		return "edit"
+	case "grep", "glob", "find", "search", "web_search", "web_search_exa":
+		return "search"
+	case "command", "bash", "shell", "execute", "run":
+		return "execute"
+	default:
+		return "other"
+	}
 }
 
 func promptText(raw json.RawMessage) string {
