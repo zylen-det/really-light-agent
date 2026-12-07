@@ -418,17 +418,26 @@ func TestCatalogConfigOptionsOnlyAdvertiseSupportedReasoning(t *testing.T) {
 	if err = cat.Add(engine.ProviderConfig{ID: "custom", Protocol: "openai-compatible", Models: []engine.ModelInfo{{ID: "supported", ReasoningOptions: []string{"low", "high"}}, {ID: "plain"}}}); err != nil {
 		t.Fatal(err)
 	}
-	options := catalogConfigOptions(cat)
+	options := catalogConfigOptions(&providerExtension{catalog: cat})
 	unsupported := options(session.Snapshot{Model: "custom/plain"})
-	if len(unsupported) != 1 || unsupported[0]["configId"] != "model" {
+	if len(unsupported) != 2 || configOption(unsupported, "model") == nil || configOption(unsupported, "permission") == nil || configOption(unsupported, "reasoning") != nil {
 		t.Fatalf("unsupported config=%v", unsupported)
 	}
 	supported := options(session.Snapshot{Model: "custom/supported"})
-	if len(supported) != 2 || supported[1]["configId"] != "reasoning" {
+	if len(supported) != 3 || configOption(supported, "reasoning") == nil || configOption(supported, "permission") == nil {
 		t.Fatalf("supported config=%v", supported)
 	}
-	levels := supported[1]["options"].([]map[string]any)
+	levels := configOption(supported, "reasoning")["options"].([]map[string]any)
 	if len(levels) != 3 || levels[0]["value"] != "" || levels[1]["value"] != "low" || levels[2]["value"] != "high" {
 		t.Fatalf("levels=%v", levels)
 	}
+}
+
+func configOption(options []map[string]any, id string) map[string]any {
+	for _, option := range options {
+		if option["configId"] == id {
+			return option
+		}
+	}
+	return nil
 }

@@ -241,3 +241,45 @@ func TestToolCallUpdateKeepsCompletionOnOriginalCall(t *testing.T) {
 	}
 }
 
+func TestPermissionConfigOptionPersistsOnSession(t *testing.T) {
+	m, err := session.New(t.TempDir(), testRunner{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	h := NewStandardHandler(m)
+	h.ConfigOptions = func(s session.Snapshot) []map[string]any {
+		return []map[string]any{{
+			"configId":     "permission",
+			"type":         "select",
+			"name":         "Permission",
+			"currentValue": s.PermissionMode,
+			"options": []map[string]any{
+				{"value": "ask", "name": "Ask"},
+				{"value": "yolo", "name": "Yolo"},
+			},
+		}}
+	}
+	created, err := h.Handle(context.Background(), Request{Method: "session/new", Params: raw(map[string]any{"cwd": t.TempDir()})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result sessionCreateResult
+	createdJSON, _ := json.Marshal(created)
+	_ = json.Unmarshal(createdJSON, &result)
+	if _, err = h.Handle(context.Background(), Request{Method: "session/set_config_option", Params: raw(map[string]any{
+		"sessionId": result.SessionID,
+		"configId":  "permission",
+		"type":      "id",
+		"value":     "yolo",
+	})}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := m.Get(result.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.PermissionMode != "yolo" {
+		t.Fatalf("permission mode=%q", snapshot.PermissionMode)
+	}
+}

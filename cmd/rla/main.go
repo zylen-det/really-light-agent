@@ -176,7 +176,7 @@ func main() {
 	h := acp.NewHandler(m, p)
 	rh := h.(*acp.RuntimeHandler)
 	defer rh.Standard.Close()
-	rh.Standard.ConfigOptions = catalogConfigOptions(cat)
+	rh.Standard.ConfigOptions = catalogConfigOptions(p)
 	rh.Standard.DefaultModel = p.defaultModel
 	if *stdio {
 		if e := acp.ServeStdio(context.Background(), os.Stdin, os.Stdout, rh.Standard); e != nil {

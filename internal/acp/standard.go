@@ -180,13 +180,20 @@ func (h *StandardHandler) Handle(ctx context.Context, r Request) (any, error) {
 				p.Model = h.DefaultModel(ctx)
 			}
 		}
-		model, reasoning, e := h.initialConfig(p.CWD, p.Model, p.Reasoning, p.ConfigOptions)
+		model, reasoning, permission, e := h.initialConfig(p.CWD, p.Model, p.Reasoning, "", p.ConfigOptions)
 		if e != nil {
 			return nil, e
 		}
 		s, e := h.Manager.Create(p.CWD, model, reasoning)
 		if e != nil {
 			return nil, e
+		}
+		if permission != "" {
+			if e = h.Manager.SetPermissionMode(s.ID, permission); e != nil {
+				_ = h.Manager.Delete(s.ID)
+				return nil, e
+			}
+			s, _ = h.Manager.Get(s.ID)
 		}
 		if c := ConnFromContext(ctx); c != nil && len(p.MCPServers) > 0 {
 			if e := h.startMCP(ctx, s.ID, p.CWD, p.MCPServers); e != nil {
@@ -322,7 +329,7 @@ func (h *StandardHandler) Handle(ctx context.Context, r Request) (any, error) {
 		if e != nil {
 			return nil, sessionError(e, p.SessionID)
 		}
-		model, reasoning, e := h.initialConfig(p.CWD, source.Model, source.Reasoning, p.ConfigOptions)
+		model, reasoning, permission, e := h.initialConfig(p.CWD, source.Model, source.Reasoning, source.PermissionMode, p.ConfigOptions)
 		if e != nil {
 			return nil, e
 		}
@@ -332,6 +339,13 @@ func (h *StandardHandler) Handle(ctx context.Context, r Request) (any, error) {
 		}
 		if model != forked.Model || reasoning != forked.Reasoning {
 			if e = h.Manager.Configure(forked.ID, model, reasoning); e != nil {
+				_ = h.Manager.Delete(forked.ID)
+				return nil, e
+			}
+			forked, _ = h.Manager.Get(forked.ID)
+		}
+		if permission != forked.PermissionMode {
+			if e = h.Manager.SetPermissionMode(forked.ID, permission); e != nil {
 				_ = h.Manager.Delete(forked.ID)
 				return nil, e
 			}

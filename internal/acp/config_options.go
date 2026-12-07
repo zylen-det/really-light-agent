@@ -70,32 +70,32 @@ func (h *StandardHandler) configOptionsFor(ctx context.Context, s session.Snapsh
 // initialConfig validates and applies the optional setup-time configuration
 // entries. Unknown or inapplicable entries are intentionally ignored by ACP;
 // malformed entries and duplicate configIds are invalid params.
-func (h *StandardHandler) initialConfig(cwd, model, reasoning string, entries []map[string]any) (string, string, error) {
+func (h *StandardHandler) initialConfig(cwd, model, reasoning, permission string, entries []map[string]any) (string, string, string, error) {
 	if entries == nil {
-		return model, reasoning, nil
+		return model, reasoning, permission, nil
 	}
 	seen := map[string]bool{}
 	for _, entry := range entries {
 		id, ok := entry["configId"].(string)
 		if !ok || id == "" {
-			return "", "", &Error{Code: InvalidParams, Message: "configId is required"}
+			return "", "", "", &Error{Code: InvalidParams, Message: "configId is required"}
 		}
 		if seen[id] {
-			return "", "", &Error{Code: InvalidParams, Message: "duplicate configId"}
+			return "", "", "", &Error{Code: InvalidParams, Message: "duplicate configId"}
 		}
 		seen[id] = true
 		typ, ok := entry["type"].(string)
 		if !ok || typ == "" {
-			return "", "", &Error{Code: InvalidParams, Message: "config option type is required"}
+			return "", "", "", &Error{Code: InvalidParams, Message: "config option type is required"}
 		}
 		value := entry["value"]
 		if typ == "id" {
 			if _, ok := value.(string); !ok {
-				return "", "", &Error{Code: InvalidParams, Message: "id config value must be a string"}
+				return "", "", "", &Error{Code: InvalidParams, Message: "id config value must be a string"}
 			}
 		} else if typ == "boolean" {
 			if _, ok := value.(bool); !ok {
-				return "", "", &Error{Code: InvalidParams, Message: "boolean config value must be a boolean"}
+				return "", "", "", &Error{Code: InvalidParams, Message: "boolean config value must be a boolean"}
 			}
 		}
 	}
@@ -144,14 +144,18 @@ func (h *StandardHandler) initialConfig(cwd, model, reasoning string, entries []
 					if v, ok := value.(string); ok {
 						reasoning = v
 					}
+				case "permission":
+					if v, ok := value.(string); ok {
+						permission = v
+					}
 				}
 			}
 		}
 	}
-	apply(h.availableConfigOptions(session.Snapshot{CWD: cwd, Model: model, Reasoning: reasoning}))
+	apply(h.availableConfigOptions(session.Snapshot{CWD: cwd, Model: model, Reasoning: reasoning, PermissionMode: permission}))
 	// Model-dependent reasoning options can change after selecting a model.
-	apply(h.availableConfigOptions(session.Snapshot{CWD: cwd, Model: model, Reasoning: reasoning}))
-	return model, reasoning, nil
+	apply(h.availableConfigOptions(session.Snapshot{CWD: cwd, Model: model, Reasoning: reasoning, PermissionMode: permission}))
+	return model, reasoning, permission, nil
 }
 
 func (h *StandardHandler) setConfig(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -172,7 +176,7 @@ func (h *StandardHandler) setConfig(ctx context.Context, raw json.RawMessage) (a
 		return nil, e
 	}
 	// v1 omits type for string/select values; v2 uses type `id`.
-	if p.Type != "" && p.Type != "id" || p.ConfigID != "model" && p.ConfigID != "reasoning" {
+	if p.Type != "" && p.Type != "id" || p.ConfigID != "model" && p.ConfigID != "reasoning" && p.ConfigID != "permission" {
 		return nil, &Error{Code: InvalidParams, Message: "unsupported config option"}
 	}
 	v, ok := p.Value.(string)
@@ -199,11 +203,17 @@ func (h *StandardHandler) setConfig(ctx context.Context, raw json.RawMessage) (a
 			reason = ""
 		}
 		model = v
-	} else {
+	} else if p.ConfigID == "reasoning" {
 		reason = v
+	} else {
+		if e = h.Manager.SetPermissionMode(p.SessionID, v); e != nil {
+			return nil, e
+		}
 	}
-	if e = h.Manager.Configure(p.SessionID, model, reason); e != nil {
-		return nil, e
+	if p.ConfigID != "permission" {
+		if e = h.Manager.Configure(p.SessionID, model, reason); e != nil {
+			return nil, e
+		}
 	}
 	s, e = h.Manager.Get(p.SessionID)
 	if e != nil {

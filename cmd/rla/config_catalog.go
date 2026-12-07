@@ -7,32 +7,42 @@ import (
 	"time"
 )
 
-func catalogConfigOptions(c *engine.Catalog) func(session.Snapshot) []map[string]any {
+func catalogConfigOptions(p *providerExtension) func(session.Snapshot) []map[string]any {
 	return func(s session.Snapshot) []map[string]any {
 		models := []map[string]any{}
-		for _, p := range c.List() {
-			for _, m := range p.Models {
-				id := p.ID + "/" + m.ID
-				models = append(models, map[string]any{"value": id, "name": id})
-			}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		for _, id := range p.availableModelIDs(ctx) {
+			models = append(models, map[string]any{"value": id, "name": id})
 		}
 		if len(models) == 0 {
 			models = append(models, map[string]any{"value": s.Model, "name": s.Model})
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		reason, _ := engine.ReasoningOptions(ctx, c, s.Model)
+		reason, _ := engine.ReasoningOptions(ctx, p.catalog, s.Model)
 		cancel()
 		out := []map[string]any{{"configId": "model", "type": "select", "name": "Model", "currentValue": s.Model, "options": models}}
-		if len(reason) == 0 {
-			return out
-		}
-		ro := []map[string]any{}
-		ro = append(ro, map[string]any{"value": "", "name": "Default"})
-		for _, v := range reason {
-			if v != "" {
-				ro = append(ro, map[string]any{"value": v, "name": v})
+		if len(reason) > 0 {
+			ro := []map[string]any{}
+			ro = append(ro, map[string]any{"value": "", "name": "Default"})
+			for _, v := range reason {
+				if v != "" {
+					ro = append(ro, map[string]any{"value": v, "name": v})
+				}
 			}
+			out = append(out, map[string]any{"configId": "reasoning", "type": "select", "name": "Reasoning effort", "currentValue": s.Reasoning, "options": ro})
 		}
-		return append(out, map[string]any{"configId": "reasoning", "type": "select", "name": "Reasoning", "currentValue": s.Reasoning, "options": ro})
+		permission := s.PermissionMode
+		if permission != "yolo" {
+			permission = "ask"
+		}
+		return append(out, map[string]any{
+			"configId":     "permission",
+			"type":         "select",
+			"name":         "Permission",
+			"currentValue": permission,
+			"options": []map[string]any{
+				{"value": "ask", "name": "Ask before tools", "description": "Approve tool calls one at a time"},
+				{"value": "yolo", "name": "Allow automatically", "description": "Run tools without asking"},
+			},
+		})
 	}
 }

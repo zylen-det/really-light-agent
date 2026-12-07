@@ -49,11 +49,9 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 		}
 		return out, nil
 	case "_rla/provider/models":
-		models := p.catalogModelIDs()
 		ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		defer cancel()
-		models = append(models, engine.CodexModels(ctx)...)
-		return map[string]any{"models": models}, nil
+		return map[string]any{"models": p.availableModelIDs(ctx)}, nil
 	case "_rla/provider/model-context":
 		var params struct {
 			Model string `json:"model"`
@@ -350,6 +348,19 @@ func (p *providerExtension) catalogModelIDs() []string {
 				seen[id] = true
 				ids = append(ids, id)
 			}
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func (p *providerExtension) availableModelIDs(ctx context.Context) []string {
+	seen := map[string]bool{}
+	ids := make([]string, 0)
+	for _, id := range append(p.catalogModelIDs(), engine.CodexModels(ctx)...) {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
 		}
 	}
 	sort.Strings(ids)
