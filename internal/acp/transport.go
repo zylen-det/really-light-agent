@@ -13,8 +13,8 @@ import (
 	"github.com/coder/websocket"
 )
 
-// Auth controls remote access. Local listeners are intentionally restricted to
-// loopback by Listen; remote listeners must provide a bearer token.
+// Auth controls remote access. A token is optional; when present, remote
+// clients must send it as a bearer token.
 type Auth struct {
 	Token  string
 	Remote bool
@@ -58,11 +58,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c, e := websocket.Accept(w, r, &websocket.AcceptOptions{
-		// The default daemon is loopback-only and the Web UI dev server uses a
-		// different localhost port. Allow local browser origins while keeping
-		// public plaintext listeners rejected below.
-		OriginPatterns:     []string{"localhost:*", "127.0.0.1:*", "[::1]:*"},
-		InsecureSkipVerify: false,
+		// The daemon is used behind Tailscale and from separately served Web UI
+		// origins, so the browser Origin check must not restrict connections.
+		InsecureSkipVerify: true,
 		CompressionMode:    websocket.CompressionDisabled,
 	})
 	if e != nil {
@@ -97,9 +95,6 @@ func (s *Server) Connections() int64 { return s.active.Load() }
 func ListenAndServeIdle(ctx context.Context, addr string, h Handler, auth Auth, idle time.Duration, busy func() bool) error {
 	if idle <= 0 {
 		return ListenAndServe(ctx, addr, h, auth)
-	}
-	if !isLoopback(addr) {
-		return fmt.Errorf("plaintext ACP listener must use loopback; use ListenAndServeTLS for remote")
 	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -137,9 +132,6 @@ func ListenAndServeIdle(ctx context.Context, addr string, h Handler, auth Auth, 
 }
 
 func ListenAndServe(ctx context.Context, addr string, h Handler, auth Auth) error {
-	if !isLoopback(addr) {
-		return fmt.Errorf("plaintext ACP listener must use loopback; use ListenAndServeTLS for remote")
-	}
 	srv := &http.Server{Addr: addr, Handler: &Server{Handler: h, Auth: auth}}
 	go func() { <-ctx.Done(); _ = srv.Shutdown(context.Background()) }()
 	return srv.ListenAndServe()
@@ -148,9 +140,6 @@ func ListenAndServe(ctx context.Context, addr string, h Handler, auth Auth) erro
 // ListenAndServeReady is like ListenAndServe but reports the effective bound
 // address (including when addr uses port 0) before serving.
 func ListenAndServeReady(ctx context.Context, addr string, h Handler, auth Auth, ready func(string)) error {
-	if !isLoopback(addr) {
-		return fmt.Errorf("plaintext ACP listener must use loopback; use ListenAndServeTLS for remote")
-	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
@@ -163,20 +152,11 @@ func ListenAndServeReady(ctx context.Context, addr string, h Handler, auth Auth,
 	return srv.Serve(ln)
 }
 func ListenAndServeTLS(ctx context.Context, addr, certFile, keyFile string, h Handler, auth Auth) error {
-	if !auth.Remote || auth.Token == "" {
-		return fmt.Errorf("TLS listener is for remote mode; use loopback local listener")
-	}
 	srv := &http.Server{Addr: addr, Handler: NewServer(h, auth)}
 	go func() { <-ctx.Done(); _ = srv.Shutdown(context.Background()) }()
 	return srv.ListenAndServeTLS(certFile, keyFile)
 }
-func isLoopback(a string) bool {
-	host, _, e := net.SplitHostPort(a)
-	if e != nil {
-		return false
-	}
-	return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
-}
+
 func DialWebSocket(ctx context.Context, url string, token string) (*Conn, error) {
 	opts := &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + token}}}
 	c, _, e := websocket.Dial(ctx, url, opts)

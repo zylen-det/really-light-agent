@@ -3,7 +3,9 @@ package acp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"github.com/coder/websocket"
+	"net/http"
 	"net/http/httptest"
 	"really-light-agent/internal/session"
 	"testing"
@@ -49,15 +51,35 @@ func TestWebSocketV2NegotiationAndSessionShape(t *testing.T) {
 	}
 }
 
-func TestPlaintextPublicListenersRejected(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+func TestPlaintextPublicListenersAllowed(t *testing.T) {
 	h := HandlerFunc(func(context.Context, Request) (any, error) { return nil, nil })
-	for _, fn := range []func() error{func() error { return ListenAndServe(ctx, "0.0.0.0:0", h, Auth{Remote: true}) }, func() error { return ListenAndServeReady(ctx, "0.0.0.0:0", h, Auth{Remote: true}, nil) }, func() error {
-		return ListenAndServeIdle(ctx, "0.0.0.0:0", h, Auth{Remote: true}, time.Millisecond, nil)
-	}} {
-		if e := fn(); e == nil {
-			t.Fatal("public plaintext listener accepted")
+	listeners := []func(context.Context) error{
+		func(ctx context.Context) error { return ListenAndServe(ctx, "0.0.0.0:0", h, Auth{}) },
+		func(ctx context.Context) error { return ListenAndServeReady(ctx, "0.0.0.0:0", h, Auth{}, nil) },
+		func(ctx context.Context) error {
+			return ListenAndServeIdle(ctx, "0.0.0.0:0", h, Auth{}, time.Millisecond, nil)
+		},
+	}
+	for _, listen := range listeners {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		e := listen(ctx)
+		cancel()
+		if e != nil && !errors.Is(e, http.ErrServerClosed) {
+			t.Fatalf("public plaintext listener rejected: %v", e)
 		}
 	}
+}
+
+func TestWebSocketAllowsCrossOrigin(t *testing.T) {
+	srv := httptest.NewServer(NewServer(HandlerFunc(func(context.Context, Request) (any, error) { return nil, nil }), Auth{}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, _, e := websocket.Dial(ctx, "ws"+srv.URL[4:], &websocket.DialOptions{
+		HTTPHeader: http.Header{"Origin": []string{"http://100.94.235.53:1234"}},
+	})
+	if e != nil {
+		t.Fatalf("cross-origin websocket rejected: %v", e)
+	}
+	_ = c.Close(websocket.StatusNormalClosure, "")
 }
