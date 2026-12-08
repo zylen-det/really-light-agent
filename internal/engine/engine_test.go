@@ -135,6 +135,72 @@ func TestCatalogRefreshPreservesOverrides(t *testing.T) {
 	}
 }
 
+func TestEmbeddedProvidersResolvePlaceholderEndpoints(t *testing.T) {
+	want := map[string]string{
+		"anthropic": "https://api.anthropic.com",
+		"gemini":    "https://generativelanguage.googleapis.com/v1beta",
+		"openai":    "https://api.openai.com/v1",
+	}
+	for _, p := range EmbeddedProviders() {
+		if expected, ok := want[p.ID]; ok {
+			if p.BaseURL != expected {
+				t.Errorf("provider %s base URL = %q, want %q", p.ID, p.BaseURL, expected)
+			}
+			continue
+		}
+		if strings.HasPrefix(p.BaseURL, "$") {
+			t.Errorf("provider %s still carries placeholder endpoint %q", p.ID, p.BaseURL)
+		}
+	}
+	if got := resolveProviderEndpoint("anthropic", "$ANTHROPIC_API_ENDPOINT"); got != "https://api.anthropic.com" {
+		t.Fatalf("resolve=%q", got)
+	}
+	if got := resolveProviderEndpoint("groq", "https://api.groq.com/openai/v1"); got != "https://api.groq.com/openai/v1" {
+		t.Fatalf("real endpoint was modified: %q", got)
+	}
+}
+
+func TestOpenCatalogRepairsPersistedPlaceholderEndpoints(t *testing.T) {
+	root := t.TempDir()
+	legacy := map[string]ProviderConfig{
+		"gemini":    {ID: "gemini", Name: "Google Gemini", Protocol: "completions", BaseURL: "$GEMINI_API_ENDPOINT", Models: []ModelInfo{{ID: "gemini-2.5-pro"}}},
+		"anthropic": {ID: "anthropic", Name: "Anthropic", Protocol: "messages", BaseURL: "$ANTHROPIC_API_ENDPOINT", Models: []ModelInfo{{ID: "claude-sonnet-4-5"}}},
+		"local":     {ID: "local", Name: "Local", Protocol: "openai-compatible", BaseURL: "http://127.0.0.1:8080/v1", Models: []ModelInfo{{ID: "llama"}}},
+	}
+	blob, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(root, "providers.json"), blob, 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := OpenCatalog(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := c.Get("gemini"); !ok || p.BaseURL != "https://generativelanguage.googleapis.com/v1beta" {
+		t.Fatalf("gemini not repaired: %+v", p)
+	}
+	if p, ok := c.Get("anthropic"); !ok || p.BaseURL != "https://api.anthropic.com" {
+		t.Fatalf("anthropic not repaired: %+v", p)
+	}
+	if p, ok := c.Get("local"); !ok || p.BaseURL != "http://127.0.0.1:8080/v1" {
+		t.Fatalf("user override was modified: %+v", p)
+	}
+	// The repaired catalog must be persisted so later reads never see the
+	// placeholder again, even after the in-memory state is dropped.
+	reloaded, err := OpenCatalog(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"gemini", "anthropic"} {
+		p, ok := reloaded.Get(id)
+		if !ok || strings.HasPrefix(p.BaseURL, "$") {
+			t.Fatalf("placeholder %s persisted: %+v", id, p)
+		}
+	}
+}
+
 func TestPruneMessagesPreservesRecentAndStructure(t *testing.T) {
 	msgs := make([]fantasy.Message, 0, 10)
 	msgs = append(msgs, fantasy.NewUserMessage(strings.Repeat("u", 1000)))
@@ -291,20 +357,29 @@ func TestReasoningUsesConfiguredCompatibleProtocol(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := New(root, Config{Catalog: cat})
-	for _, id := range []string{"supported", "plain"} {
-		err = r.Run(context.Background(), session.Request{Model: "custom/" + id, Prompt: "hello", Reasoning: "high"}, func(session.Event) {})
+	cases := []struct {
+		id        string
+		reasoning string
+		sent      string // expected reasoning_effort in the request; empty means omitted
+	}{
+		{"supported", "high", "high"}, // explicitly advertised level passes through
+		{"plain", "high", "high"},     // server is authoritative: default levels apply
+		{"supported", "medium", ""},   // explicit catalog list wins over defaults
+	}
+	for _, tc := range cases {
+		err = r.Run(context.Background(), session.Request{Model: "custom/" + tc.id, Prompt: "hello", Reasoning: tc.reasoning}, func(session.Event) {})
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	if len(requests) != 2 {
+	if len(requests) != len(cases) {
 		t.Fatalf("request count=%d", len(requests))
 	}
-	if requests[0]["reasoning_effort"] != "high" {
-		t.Fatalf("effort missing: %+v", requests[0])
-	}
-	if _, ok := requests[1]["reasoning_effort"]; ok {
-		t.Fatalf("unsupported model got effort: %+v", requests[1])
+	for i, tc := range cases {
+		got, _ := requests[i]["reasoning_effort"].(string)
+		if got != tc.sent {
+			t.Fatalf("case %d (%s/%s): effort=%q want %q", i, tc.id, tc.reasoning, got, tc.sent)
+		}
 	}
 }
 

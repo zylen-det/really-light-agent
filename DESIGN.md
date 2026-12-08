@@ -69,7 +69,7 @@ Fantasy 的 PrepareStep 可用於調整 Messages、System、Tools/ActiveTools �
 
 ## 6. Provider、BYOK 與 Model Registry
 
-採 Fantasy + Catwalk，直接使用 Catwalk 的 provider/model metadata，不再合併 models.dev 作為第二 registry。預設 catalog 本地可讀，啟動不依賴網路；按需 refresh。Provider 的連線及 client 延遲初始化，只有安全可共享的 instance/transport 才跨 Session 共享。支援 Fantasy 實際提供的 API protocols，讓 provider 名稱與協議分離，以支援標準服務及自訂 OpenAI-compatible endpoint（如 llama.cpp）。
+採 Fantasy + Catwalk，直接使用 Catwalk 的 provider/model metadata，不再合併 models.dev 作為第二 registry。預設 catalog 本地可讀，啟動不依賴網路；按需 refresh。中繼資料以 provider 回傳為第一級：built-in provider 用 baked-in Catwalk metadata 離線可用；custom endpoint（如 llama.cpp 等 OpenAI-compatible server）於 connect 時向 provider 自身的 `/models` 端點做 discovery，把 server 回報的中繼資料寫入 catalog，server 未宣告 reasoning 等級時提供標準等級（low/medium/high）由 server 裁決，catalog 僅作離線後備與使用者覆寫，永不否決 server 回報。Provider 的連線及 client 延遲初始化，只有安全可共享的 instance/transport 才跨 Session 共享。支援 Fantasy 實際提供的 API protocols，讓 provider 名稱與協議分離，以支援標準服務及自訂 OpenAI-compatible endpoint（如 llama.cpp）。
 
 原生 BYOK 體驗參考 OpenCode：新增/移除 Provider、管理 API Key、可用時使用官方 OAuth、配置 Base URL、協議、自訂 Model ID 與必要 metadata（context window、max output、reasoning capabilities 等）。模型、provider、reasoning 可在 TUI/CLI 選擇。模型選項可用 provider/model ID 表達，依目前能力更新可選 reasoning。Provider provisioning 也走 ACP custom methods，不另外建立本地專用管理協議或 REST API；不強制實作尚未穩定的官方 Provider RFD。第三方 client 可使用已配置模型，不保證理解 provisioning extensions。
 

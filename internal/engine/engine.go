@@ -209,7 +209,62 @@ func OpenCatalog(root string) (*Catalog, error) {
 	if st, e := os.Stat(c.path); e == nil {
 		c.mtime = st.ModTime()
 	}
+	// Catalogs persisted before endpoint resolution may still carry literal
+	// "$*_API_ENDPOINT" placeholders (e.g. gemini, anthropic). Those are never
+	// valid user input—Add requires http(s) endpoints—so repair them here and
+	// persist once instead of surfacing the placeholder in /connect.
+	if err = c.repairPlaceholdersLocked(); err != nil {
+		return nil, err
+	}
 	return c, nil
+}
+
+// repairPlaceholdersLocked replaces placeholder endpoints left in a persisted
+// catalog and saves the file when anything changed. It never touches explicit
+// user-provided values.
+func (c *Catalog) repairPlaceholdersLocked() error {
+	changed := false
+	for id, p := range c.providers {
+		resolved := resolveProviderEndpoint(id, p.BaseURL)
+		if resolved == p.BaseURL {
+			continue
+		}
+		p.BaseURL = resolved
+		c.providers[id] = p
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return c.saveLocked()
+}
+
+// defaultProviderEndpoints maps built-in providers whose baked-in Catwalk
+// config only carries a $PLACEHOLDER api_endpoint (expanded by the catwalk
+// service at runtime) to their canonical public API endpoint. Values match
+// the fantasy provider defaults so offline catalog metadata and the runtime
+// agree on where requests go.
+var defaultProviderEndpoints = map[string]string{
+	"anthropic": "https://api.anthropic.com",
+	"gemini":    "https://generativelanguage.googleapis.com/v1beta",
+	"openai":    "https://api.openai.com/v1",
+}
+
+// resolveProviderEndpoint replaces placeholder endpoints with the canonical
+// default. Placeholders look like "$ANTHROPIC_API_ENDPOINT"; the embedded
+// catalog never expands them, so without this step /connect would surface a
+// literal placeholder as the base URL.
+func resolveProviderEndpoint(id, endpoint string) string {
+	if strings.HasPrefix(endpoint, "$") && strings.HasSuffix(endpoint, "_API_ENDPOINT") {
+		if resolved, ok := defaultProviderEndpoints[strings.ToLower(id)]; ok {
+			return resolved
+		}
+		// Unknown placeholder providers (e.g. azure) keep an empty endpoint so
+		// the runtime default or an explicit user value applies instead of a
+		// literal placeholder leaking into requests.
+		return ""
+	}
+	return endpoint
 }
 
 // EmbeddedProviders returns the pinned Catwalk catalog without network access.
@@ -217,7 +272,7 @@ func EmbeddedProviders() []ProviderConfig {
 	all := embedded.GetAll()
 	out := make([]ProviderConfig, 0, len(all))
 	for _, p := range all {
-		pc := ProviderConfig{ID: string(p.ID), Name: p.Name, Protocol: string(p.Type), BaseURL: p.APIEndpoint}
+		pc := ProviderConfig{ID: string(p.ID), Name: p.Name, Protocol: string(p.Type), BaseURL: resolveProviderEndpoint(string(p.ID), p.APIEndpoint)}
 		for _, m := range p.Models {
 			pc.Models = append(pc.Models, ModelInfo{ID: m.ID, ContextWindow: m.ContextWindow, MaxOutput: m.DefaultMaxTokens, Reasoning: m.CanReason(), ReasoningOptions: m.ReasoningEffortLevels()})
 		}
@@ -267,9 +322,26 @@ func (c *Catalog) List() []ProviderConfig {
 	return out
 }
 
-// ReasoningOptions returns only levels explicitly advertised for a model.
-// Some model-list APIs return IDs alone, so recover metadata from the embedded
-// catalog for the same provider and exact model when available.
+// defaultReasoningEfforts is offered when an OpenAI-compatible server does not
+// report reasoning metadata of its own. Those servers are the first-class
+// authority on what their models accept, so instead of blocking selection we
+// offer the standard levels and let the server reject what it does not take.
+var defaultReasoningEfforts = []string{"low", "medium", "high"}
+
+// reasoningPassthrough reports whether requests go straight to a server that
+// owns its model semantics (custom endpoints, llama.cpp, completions).
+func reasoningPassthrough(protocol string) bool {
+	switch strings.ToLower(protocol) {
+	case "openai-compatible", "completions", "llamacpp", "llama.cpp":
+		return true
+	}
+	return false
+}
+
+// ReasoningOptions resolves selectable effort levels for a model. Explicit
+// catalog metadata (from the server or user overrides) wins; OpenAI-compatible
+// providers fall back to the standard levels; other providers keep the
+// conservative behavior of only answering with embedded catalog metadata.
 func ReasoningOptions(ctx context.Context, catalog *Catalog, model string) ([]string, error) {
 	provider, id := splitModel(model)
 	if strings.EqualFold(provider, "codex") {
@@ -294,11 +366,11 @@ func ReasoningOptions(ctx context.Context, catalog *Catalog, model string) ([]st
 			break
 		}
 	}
-	if selected == nil {
-		return nil, nil
-	}
-	if len(selected.ReasoningOptions) > 0 {
+	if selected != nil && len(selected.ReasoningOptions) > 0 {
 		return append([]string(nil), selected.ReasoningOptions...), nil
+	}
+	if reasoningPassthrough(cp.Protocol) || reasoningPassthrough(provider) {
+		return append([]string(nil), defaultReasoningEfforts...), nil
 	}
 	for _, original := range EmbeddedProviders() {
 		if original.ID == provider {
