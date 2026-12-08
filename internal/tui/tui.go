@@ -1118,6 +1118,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.contextMax = 0
 			m.metrics.used, m.metrics.usedKnown = 0, false
 			m.metrics.max, m.metrics.maxKnown = 0, false
+			m.metrics.input, m.metrics.cacheRead, m.metrics.cacheWrite = 0, 0, 0
+			m.metrics.cacheKnown = false
 		}
 		m.model = v.model
 		m.modelDialog.close()
@@ -1983,6 +1985,11 @@ func (m *Model) View() tea.View {
 	if m.compactCount > 0 {
 		contextStatus += fmt.Sprintf(" (compact %dx)", m.compactCount)
 	}
+	// The cache hit rate is a session-level number: it accumulates over
+	// every LLM call in the session, not just the current turn.
+	if rate := formatCacheRate(m.metrics); rate != "" {
+		contextStatus += " · " + rate
+	}
 	status := fmt.Sprintf("%s · ctrl+e editor · ctrl+k commands", contextStatus)
 	if m.permissionMode == "yolo" {
 		status = fmt.Sprintf("YOLO · %s · ctrl+k commands", contextStatus)
@@ -2265,6 +2272,8 @@ func (m *Model) applySnapshotContext(snapshot session.Snapshot) {
 		return
 	}
 	m.metrics.used, m.metrics.usedKnown = 0, false
+	m.metrics.input, m.metrics.cacheRead, m.metrics.cacheWrite = 0, 0, 0
+	m.metrics.cacheKnown = false
 	if len(snapshot.ContextUsage) > 0 {
 		m.metrics = mergeUsage(m.metrics, snapshot.ContextUsage, m.contextMax)
 	}

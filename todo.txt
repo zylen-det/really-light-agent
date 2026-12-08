@@ -1,0 +1,39 @@
+TODO
+=====
+
+1. [x] Markdown form 換行 next-line renderer 亂碼 issue
+       - root cause: charmbracelet/x/ansi Wrap() 對連續 CJK（breakpoint）字串
+         塞滿行後不再斷行（upstream bug, PR charmbracelet/x#827 尚未 merge），
+         輸出行超寬 → terminal 自己折行造成 garbled
+       - fix: internal/tui/markdown.go add() 對超寬行補 ansi.Hardwrap；
+         internal/tui/tui.go wrap() 對超長單詞（URL/CJK run）硬斷行，
+         避免 clipText 無聲截斷內容
+       - regression tests: TestMarkdownLongCJKRunNeverOverflowsWidth,
+         TestWrapSplitsOverlongUnbreakableWords
+
+2. [x] Compaction 機制檢討 — 照抄 Pi
+       - 已於 commit 658487e port Pi context compaction algorithm
+         (cut-point selection, summarization prompts, serialization 全部照 Pi)
+       - Journal 機制：不刻意設計，只用 custom system prompt (AGENT.md 之類)
+         引導 agent behavior（暂無代码改動，屬後續思考項）
+
+3. [x] 追加 cache rate 顯示（session 層級，顯示在 status line）
+       - engine usage 事件已帶 input/cache_read/cache_write/cache_known
+       - session 層級累計：sessionState 追蹤 cacheInput/cacheRead/cacheWrite，
+         編進 context usage snapshot（含 resume 時 tail-scan 掃描 history
+         累計）；compact/summary 時重置，換 model 時重置
+       - TUI status line 顯示 "Context 12.3k/65.5k · Cache 62%"；
+         rate = cacheRead/(input+cacheRead+cacheWrite)，
+         provider 未回報 cache 時不顯示
+       - tests: TestTurnDurationAndCacheRateMetadata,
+         TestCacheRateHiddenWithoutProviderData,
+         TestResumeRestoresSessionCacheRate,
+         TestSnapshotAccumulatesSessionCacheRate
+
+4. [x] 訊息尾部的用時改為整個 turn 結束後計算（記錄中間工具用時）
+       - session: startLocked 記 turnStartedAt；runner callback 追蹤
+         tool_start/tool_end 累加 turnToolMS；finish() 在 turn_end 事件
+         Data 帶 duration_ms（LLM+tools 總用時）與 tools_ms（工具用時）
+       - TUI: turn_end 優先用 backend duration_ms 顯示 "1m 5s (tools 45s)"，
+         舊 history 無 duration_ms 时 fallback 原本 timestamp 計算
+       - test: TestTurnEndReportsDurationAndToolTime (session)

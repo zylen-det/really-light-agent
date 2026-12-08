@@ -109,6 +109,10 @@ type sessionState struct {
 	// turnStartedAt marks when the current turn began; finish reports the
 	// total turn duration (LLM plus tool execution) to frontends.
 	turnStartedAt time.Time
+	// Accumulated prompt-token cache counters back the session-level cache
+	// hit rate reported in the context usage snapshot.
+	cacheInput, cacheRead, cacheWrite int64
+	cacheKnown                        bool
 	// toolStarts tracks in-flight tool call ids so tool durations can be
 	// accumulated into turnToolMS while the turn is running.
 	toolStarts map[string]time.Time
@@ -1015,6 +1019,7 @@ func (s *sessionState) appendLocked(e Entry) {
 	}
 	if e.Type == "summary" {
 		s.contextUsage, s.contextUsageKnown = nil, true
+		s.cacheInput, s.cacheRead, s.cacheWrite, s.cacheKnown = 0, 0, 0, false
 		s.ensureCompactCountLocked()
 		s.compactCount++
 		var data map[string]json.RawMessage
@@ -1030,12 +1035,27 @@ func (s *sessionState) appendLocked(e Entry) {
 	}
 	if e.Type == "usage" {
 		var u struct {
-			Model string `json:"usage_model"`
-			Used  *int64 `json:"context_used"`
-			Max   int64  `json:"context_max"`
+			Model      string `json:"usage_model"`
+			Used       *int64 `json:"context_used"`
+			Max        int64  `json:"context_max"`
+			Input      int64  `json:"input"`
+			CacheRead  int64  `json:"cache_read"`
+			CacheWrite int64  `json:"cache_write"`
+			CacheKnown bool   `json:"cache_known"`
 		}
 		if json.Unmarshal(e.Data, &u) == nil && u.Used != nil && *u.Used > 0 && (u.Model == "" || u.Model == s.model) {
-			s.contextUsage = encodeContextUsage(*u.Used, u.Max)
+			if u.CacheKnown {
+				// The cache hit rate is session-level, so cache counters
+				// accumulate across the whole session, not just the latest
+				// usage event.
+				s.cacheInput += u.Input
+				s.cacheRead += u.CacheRead
+				s.cacheWrite += u.CacheWrite
+				s.cacheKnown = true
+				s.contextUsage = encodeContextUsage(*u.Used, u.Max, s.cacheInput, s.cacheRead, s.cacheWrite, s.cacheKnown)
+			} else {
+				s.contextUsage = encodeContextUsage(*u.Used, u.Max, 0, 0, 0, false)
+			}
 			s.contextUsageKnown = true
 		}
 	}

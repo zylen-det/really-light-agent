@@ -13,10 +13,18 @@ import (
 	"github.com/mattn/go-runewidth"
 )
 
-func encodeContextUsage(used, max int64) json.RawMessage {
-	data := map[string]int64{"context_used": used}
+func encodeContextUsage(used, max, input, cacheRead, cacheWrite int64, cacheKnown bool) json.RawMessage {
+	data := map[string]any{"context_used": used}
 	if max > 0 {
 		data["context_max"] = max
+	}
+	if cacheKnown {
+		data["cache_read"] = cacheRead
+		data["cache_write"] = cacheWrite
+		if input > 0 {
+			data["input"] = input
+		}
+		data["cache_known"] = true
 	}
 	encoded, _ := json.Marshal(data)
 	return encoded
@@ -41,6 +49,13 @@ func latestContextUsage(path, leaf, model string) (json.RawMessage, error) {
 	remaining := info.Size()
 	var carry []byte
 	first := true
+	var (
+		usageSeen             bool
+		usageUsed, usageMax   int64
+		cacheSeen             bool
+		cacheInput, cacheRead int64
+		cacheWrite            int64
+	)
 	for remaining > 0 {
 		size := min(int64(64*1024), remaining)
 		remaining -= size
@@ -69,15 +84,24 @@ func latestContextUsage(path, leaf, model string) (json.RawMessage, error) {
 			}
 			event := entry.Event()
 			if event.Type == "summary" {
+				// Cache counters accumulated since the last compaction stay
+				// unknown across it; report context usage without them.
+				if !cacheSeen && usageSeen {
+					return encodeContextUsage(usageUsed, usageMax, 0, 0, 0, false), nil
+				}
 				return nil, nil
 			}
 			if event.Type != "usage" {
 				continue
 			}
 			var u struct {
-				Model string `json:"usage_model"`
-				Used  *int64 `json:"context_used"`
-				Max   int64  `json:"context_max"`
+				Model      string `json:"usage_model"`
+				Used       *int64 `json:"context_used"`
+				Max        int64  `json:"context_max"`
+				Input      int64  `json:"input"`
+				CacheRead  int64  `json:"cache_read"`
+				CacheWrite int64  `json:"cache_write"`
+				CacheKnown bool   `json:"cache_known"`
 			}
 			if json.Unmarshal(event.Data, &u) != nil {
 				continue
@@ -88,7 +112,16 @@ func latestContextUsage(path, leaf, model string) (json.RawMessage, error) {
 			if u.Used == nil || *u.Used <= 0 {
 				continue
 			}
-			return encodeContextUsage(*u.Used, u.Max), nil
+			// Remember the newest context usage; keep scanning toward the
+			// start of history to accumulate the session-level cache
+			// counters (capped by the tail scan window).
+			usageUsed, usageMax, usageSeen = *u.Used, u.Max, true
+			if u.CacheKnown {
+				cacheSeen = true
+				cacheInput += u.Input
+				cacheRead += u.CacheRead
+				cacheWrite += u.CacheWrite
+			}
 		}
 		if remaining > 0 {
 			carry = append(carry[:0], parts[0]...)
@@ -96,6 +129,9 @@ func latestContextUsage(path, leaf, model string) (json.RawMessage, error) {
 				return nil, fmt.Errorf("history entry exceeds 16 MiB")
 			}
 		}
+	}
+	if usageSeen {
+		return encodeContextUsage(usageUsed, usageMax, cacheInput, cacheRead, cacheWrite, cacheSeen), nil
 	}
 	return nil, nil
 }

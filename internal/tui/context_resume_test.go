@@ -22,3 +22,20 @@ func TestResumeUsesSnapshotContextAndClearsStaleUsage(t *testing.T) {
 		t.Fatal("previous model usage changed current status")
 	}
 }
+
+func TestResumeRestoresSessionCacheRate(t *testing.T) {
+	m := New(Options{SessionID: "s"})
+	m.width, m.height = 80, 24
+	m.Update(eventsMsg{replace: true, snapshot: &session.Snapshot{ID: "s", Model: "local/a", ContextUsageKnown: true, ContextUsage: []byte(`{"context_used":12345,"context_max":65536,"cache_read":8000,"cache_write":1000,"input":1000,"cache_known":true}`)}})
+	if got := stripANSI(m.View().Content); !strings.Contains(got, "Cache 80%") {
+		t.Fatalf("restored cache rate missing: %s", got)
+	}
+	// Switching models resets session-level cache counters.
+	m.Update(eventsMsg{replace: true, snapshot: &session.Snapshot{ID: "s", Model: "local/b", ContextUsageKnown: true}})
+	if m.metrics.cacheKnown || m.metrics.cacheRead != 0 {
+		t.Fatal("stale cache counters after model switch")
+	}
+	if got := stripANSI(m.View().Content); strings.Contains(got, "Cache") {
+		t.Fatalf("cache rate should disappear: %s", got)
+	}
+}

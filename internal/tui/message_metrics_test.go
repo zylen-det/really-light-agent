@@ -72,20 +72,21 @@ func TestTurnDurationAndCacheRateMetadata(t *testing.T) {
 	m := New(Options{})
 	m.applyEvent(session.Event{Seq: 1, Type: "message", Role: "user", TurnID: "t", Text: "hi"})
 	m.applyEvent(session.Event{Seq: 2, Type: "delta", TurnID: "t", Text: "hello"})
-	m.applyEvent(session.Event{Seq: 3, Type: "usage", TurnID: "t", Data: []byte(`{"tps":10,"ttft_ms":100,"input":500,"cache_read":500,"cache_known":true}`)})
-	m.applyEvent(session.Event{Seq: 4, Type: "usage", TurnID: "t", Data: []byte(`{"tps":20,"ttft_ms":200,"input":1500,"cache_read":1500,"cache_known":true}`)})
+	m.applyEvent(session.Event{Seq: 3, Type: "usage", TurnID: "t", Data: []byte(`{"tps":10,"ttft_ms":100,"context_used":1000,"input":500,"cache_read":500,"cache_known":true}`)})
+	m.applyEvent(session.Event{Seq: 4, Type: "usage", TurnID: "t", Data: []byte(`{"tps":20,"ttft_ms":200,"context_used":2000,"input":1500,"cache_read":1500,"cache_known":true}`)})
 	m.applyEvent(session.Event{Seq: 5, Type: "message", Role: "assistant", TurnID: "t", Text: "hello"})
 	m.applyEvent(session.Event{Seq: 6, Type: "turn_end", TurnID: "t", Data: []byte(`{"status":"completed","duration_ms":65000,"tools_ms":45000}`)})
 	rows := stripANSI(strings.Join(m.transcriptRows(80), "\n"))
-	// The cache rate accumulates across both LLM calls in the turn:
-	// 2000 cache-read over 2000+2000 prompt tokens = 50%.
-	if !strings.Contains(rows, "Cache 50%") {
-		t.Fatalf("cache rate missing from %q", rows)
-	}
 	// The duration comes from the backend after the whole turn ended and
 	// includes the tool time.
 	if !strings.Contains(rows, "1m 5s (tools 45s)") {
 		t.Fatalf("turn duration missing from %q", rows)
+	}
+	// The cache rate is session-level, so it lives in the status line and
+	// accumulates over every LLM call: 2000 cache-read over 2000+2000
+	// prompt tokens = 50%.
+	if !strings.Contains(stripANSI(m.View().Content), "Cache 50%") {
+		t.Fatalf("cache rate missing from status: %q", stripANSI(m.View().Content))
 	}
 }
 
@@ -96,9 +97,8 @@ func TestCacheRateHiddenWithoutProviderData(t *testing.T) {
 	m.applyEvent(session.Event{Seq: 3, Type: "usage", TurnID: "t", Data: []byte(`{"tps":10,"ttft_ms":100}`)})
 	m.applyEvent(session.Event{Seq: 4, Type: "message", Role: "assistant", TurnID: "t", Text: "hello"})
 	m.applyEvent(session.Event{Seq: 5, Type: "turn_end", TurnID: "t"})
-	rows := stripANSI(strings.Join(m.transcriptRows(80), "\n"))
-	if strings.Contains(rows, "Cache") {
-		t.Fatalf("cache rate should be hidden without cache_known: %q", rows)
+	if strings.Contains(stripANSI(m.View().Content), "Cache") {
+		t.Fatalf("cache rate should be hidden without cache_known: %q", stripANSI(m.View().Content))
 	}
 }
 

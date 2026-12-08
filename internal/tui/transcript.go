@@ -716,9 +716,6 @@ func renderMessageBlock(block messageBlock, width int) []string {
 		if block.metrics.tps > 0 || block.metrics.ttft > 0 {
 			metadata = append(metadata, formatTPS(block.metrics.tps), formatTTFT(block.metrics.ttft))
 		}
-		if rate := formatCacheRate(block.metrics); rate != "" {
-			metadata = append(metadata, rate)
-		}
 		if block.durationMS > 0 {
 			d := formatMessageDuration(time.Duration(block.durationMS) * time.Millisecond)
 			if block.toolsMS > 0 {

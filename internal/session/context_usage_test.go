@@ -101,3 +101,45 @@ func TestLegacyUsageMigrationRespectsSummaryAndBranch(t *testing.T) {
 		t.Fatal("usage before compaction returned")
 	}
 }
+
+func TestSnapshotAccumulatesSessionCacheRate(t *testing.T) {
+	root := t.TempDir()
+	m, err := New(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := m.Create(root, "local/model-a", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, _ := m.state(snap.ID)
+	state.mu.Lock()
+	// Two LLM calls in different turns; the session-level rate accumulates
+	// cache counters across both.
+	state.appendLocked(Entry{Type: "usage", Data: json.RawMessage(`{"context_used":1000,"context_max":65536,"usage_model":"local/model-a","input":100,"cache_read":300,"cache_known":true}`)})
+	state.appendLocked(Entry{Type: "message", Role: "user", Text: "second turn"})
+	state.appendLocked(Entry{Type: "usage", Data: json.RawMessage(`{"context_used":2000,"context_max":65536,"usage_model":"local/model-a","input":100,"cache_read":700,"cache_known":true}`)})
+	state.mu.Unlock()
+	m.Close()
+	m, err = New(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	got, err := m.Get(snap.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var u struct {
+		Used       int64 `json:"context_used"`
+		Input      int64 `json:"input"`
+		CacheRead  int64 `json:"cache_read"`
+		CacheKnown bool  `json:"cache_known"`
+	}
+	if err = json.Unmarshal(got.ContextUsage, &u); err != nil {
+		t.Fatal(err)
+	}
+	if !u.CacheKnown || u.CacheRead != 1000 || u.Input != 200 || u.Used != 2000 {
+		t.Fatalf("accumulated cache usage %s", got.ContextUsage)
+	}
+}
