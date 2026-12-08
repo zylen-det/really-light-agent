@@ -49,11 +49,37 @@ class RpcErrorObject extends Error {
   }
 }
 
+const endpointStorageKey = "rla.acp.endpoint";
+
+const normalizeWebSocketUrl = (value: string) => {
+  const trimmed = value.trim();
+  if (!trimmed) throw new Error("Daemon URL is empty");
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `ws://${trimmed}`;
+  let parsed: URL;
+  try {
+    parsed = new URL(withScheme);
+  } catch {
+    throw new Error(`Invalid daemon URL: ${value}`);
+  }
+  if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
+    throw new Error("Daemon URL must use ws:// or wss://");
+  }
+  return withScheme;
+};
+
+const storedWebSocketUrl = () => {
+  try {
+    return window.localStorage.getItem(endpointStorageKey)?.trim() || "";
+  } catch {
+    return "";
+  }
+};
+
 const defaultWebSocketUrl = () => {
   const configured = import.meta.env.VITE_ACP_WS_URL?.trim();
   // The browser is a direct ACP client. Keep the local default explicit so
   // development does not silently depend on a Web UI proxy.
-  return configured || "ws://127.0.0.1:8788";
+  return storedWebSocketUrl() || configured || "ws://127.0.0.1:8788";
 };
 
 /**
@@ -64,7 +90,7 @@ export class WebSocketAcpClient implements AcpClient {
   readonly #listeners = new Set<AcpEventListener>();
   readonly #pending = new Map<string, Pending>();
   readonly #permissionRequests = new Map<string, PermissionHandler>();
-  readonly #url: string;
+  #url: string;
   #socket?: WebSocket;
   #connecting?: Promise<WebSocket>;
   #nextRequestId = 1;
@@ -76,9 +102,43 @@ export class WebSocketAcpClient implements AcpClient {
   #reconnectTimer?: number;
   #reconnectAttempt = 0;
 
-  constructor(url = defaultWebSocketUrl()) { this.#url = url; }
+  constructor(url = defaultWebSocketUrl()) {
+    this.#url = url;
+  }
 
   endpoint() { return this.#url; }
+
+  async setEndpoint(url: string): Promise<void> {
+    const next = normalizeWebSocketUrl(url);
+    if (next === this.#url && this.#socket?.readyState === WebSocket.OPEN) return;
+    this.#url = next;
+    try {
+      window.localStorage.setItem(endpointStorageKey, next);
+    } catch {
+      // Storage may be unavailable (private mode); the in-memory URL still works.
+    }
+    this.#resetConnection("ACP endpoint changed");
+  }
+
+  #resetConnection(reason: string) {
+    const socket = this.#socket;
+    this.#socket = undefined;
+    this.#connecting = undefined;
+    this.#initialized = false;
+    this.#hasConnected = false;
+    this.#reconnectAttempt = 0;
+    if (this.#reconnectTimer !== undefined) {
+      window.clearTimeout(this.#reconnectTimer);
+      this.#reconnectTimer = undefined;
+    }
+    const error = new Error(reason);
+    for (const pending of this.#pending.values()) pending.reject(error);
+    this.#pending.clear();
+    this.#permissionRequests.clear();
+    // The close handler ignores sockets that are no longer current, so this
+    // teardown does not trigger a reconnect to the previous daemon.
+    if (socket) socket.close(1000, reason);
+  }
 
   subscribe(listener: AcpEventListener) {
     this.#listeners.add(listener);
@@ -231,7 +291,7 @@ export class WebSocketAcpClient implements AcpClient {
     if (this.#socket?.readyState === WebSocket.OPEN) return Promise.resolve(this.#socket);
     if (this.#connecting) return this.#connecting;
     this.#emit({ type: "connection.changed", state: "connecting" });
-    this.#connecting = new Promise<WebSocket>((resolve, reject) => {
+    const promise = new Promise<WebSocket>((resolve, reject) => {
       const socket = new WebSocket(this.#url);
       this.#socket = socket;
       let opened = false;
@@ -253,6 +313,9 @@ export class WebSocketAcpClient implements AcpClient {
         if (!opened) reject(new Error(`Unable to connect to ACP backend at ${this.#url}`));
       });
       socket.addEventListener("close", () => {
+        // A stale socket was superseded by setEndpoint; ignore its teardown so
+        // the new endpoint and any in-flight connection stay intact.
+        if (this.#socket !== socket) return;
         const error = new Error("ACP backend connection closed");
         for (const pending of this.#pending.values()) pending.reject(error);
         this.#pending.clear();
@@ -264,8 +327,11 @@ export class WebSocketAcpClient implements AcpClient {
           this.#scheduleReconnect();
         }
       });
-    }).finally(() => { this.#connecting = undefined; });
-    return this.#connecting;
+    }).finally(() => {
+      if (this.#connecting === promise) this.#connecting = undefined;
+    });
+    this.#connecting = promise;
+    return promise;
   }
 
   async #restore(socket: WebSocket) {

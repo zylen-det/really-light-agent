@@ -158,6 +158,7 @@ export const requestIdKey = (requestId: RequestId) => `${typeof requestId}:${Str
 export interface AcpClient {
   subscribe(listener: AcpEventListener): () => void;
   endpoint?(): Promise<string> | string;
+  setEndpoint?(url: string): Promise<void> | void;
   initialize(request: InitializeRequest): Promise<InitializeResponse>;
   listAgents(): Promise<{ agents: AgentInfo[] }>;
   listSessions(request?: ListSessionsRequest): Promise<ListSessionsResponse>;

@@ -23,6 +23,7 @@ interface AppSheetProps {
   onDeleteSession: () => void;
   onCloseSession: () => void;
   endpoint?: string;
+  onConnectEndpoint?: (url: string) => void;
 }
 
 type SelectValue = { value: string; name: string; description?: string | null };
@@ -138,6 +139,34 @@ const CreateSessionForm: Component<{ agents: readonly AgentInfo[]; cwd: string; 
   );
 };
 
+const ConnectionForm: Component<{ endpoint: string; connection: ConnectionState; onSubmit: (url: string) => void }> = (props) => {
+  const [value, setValue] = createSignal(props.endpoint);
+  const normalized = () => {
+    const raw = value().trim();
+    if (!raw) return "";
+    return /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `ws://${raw}`;
+  };
+  const valid = () => {
+    try {
+      const url = new URL(normalized());
+      return url.protocol === "ws:" || url.protocol === "wss:";
+    } catch {
+      return false;
+    }
+  };
+  const unchanged = () => normalized() === props.endpoint && props.connection === "ready";
+  return (
+    <form class="create-session-form" onSubmit={(event) => { event.preventDefault(); if (valid() && !unchanged()) props.onSubmit(normalized()); }}>
+      <div class="sheet-section">Daemon endpoint</div>
+      <label class="field-label" for="acp-endpoint">WebSocket URL</label>
+      <input id="acp-endpoint" class="dialog-input" value={value()} placeholder="ws://127.0.0.1:8788" autocomplete="off" spellcheck={false} onInput={(event) => setValue(event.currentTarget.value)} />
+      <button class="create-session-submit" type="submit" disabled={!valid() || props.connection === "connecting" || unchanged()}>
+        {props.connection === "connecting" ? "Connecting…" : "Connect"}
+      </button>
+    </form>
+  );
+};
+
 export const AppSheet: Component<AppSheetProps> = (props) => (
   <BottomSheet open={props.kind !== null} title={titleFor(props.kind)} description={descriptionFor(props.kind)} onClose={props.onClose}>
     <Switch>
@@ -160,6 +189,9 @@ export const AppSheet: Component<AppSheetProps> = (props) => (
           </div>
           <Show when={props.connection === "ready"}><span class="check visible"><CheckIcon /></span></Show>
         </div>
+        <Show when={props.onConnectEndpoint}>
+          <ConnectionForm endpoint={props.endpoint ?? "ws://127.0.0.1:8788"} connection={props.connection} onSubmit={(url) => props.onConnectEndpoint?.(url)} />
+        </Show>
         <div class="sheet-section">Agent adapters</div>
         <div class="cap-grid">
           <For each={props.agents} fallback={<div class="cap"><div class="cap-name">Adapters</div><div class="cap-state">Waiting for initialization</div></div>}>

@@ -58,7 +58,7 @@ const workspaceName = (cwd?: string) => cwd?.split("/").filter(Boolean).at(-1) ?
 export const App: Component<AppProps> = (props) => {
   const client = untrack(() => props.client);
   const [connection, setConnection] = createSignal<ConnectionState>("connecting");
-  const endpoint = typeof client.endpoint === "function" ? String(client.endpoint()) : "ws://127.0.0.1:8788";
+  const [endpoint, setEndpoint] = createSignal(typeof client.endpoint === "function" ? String(client.endpoint()) : "ws://127.0.0.1:8788");
   const [initialization, setInitialization] = createSignal<InitializeResponse>();
   const [agentState, setAgentState] = createSignal<AgentState>("idle");
   const [sessionReady, setSessionReady] = createSignal(false);
@@ -342,6 +342,68 @@ export const App: Component<AppProps> = (props) => {
     }
   };
 
+  const initializeBackend = async (operationGeneration: number) => {
+    const initialized = await client.initialize({
+      protocolVersion: 2,
+      info: { name: "rla-webui", title: "Really Light Agent Web UI", version: "0.1.0" },
+      capabilities: { elicitation: { form: {} } },
+    });
+    if (operationGeneration !== sessionOperationGeneration) return;
+    setInitialization(initialized);
+    const [availableAgents, listed] = await Promise.all([client.listAgents(), client.listSessions()]);
+    if (operationGeneration !== sessionOperationGeneration) return;
+    setAgents(availableAgents.agents);
+    setSessions(listed.sessions);
+    const first = listed.sessions[0];
+    if (!first) {
+      setSessionReady(false);
+      return;
+    }
+    currentSessionId = first.sessionId;
+    setActiveSessionId(first.sessionId);
+    const resumed = await client.resumeSession({
+      sessionId: first.sessionId,
+      agentId: first.agentId,
+      cwd: first.cwd,
+      additionalDirectories: first.additionalDirectories,
+      replayFrom: { type: "start" },
+    });
+    if (operationGeneration !== sessionOperationGeneration || currentSessionId !== first.sessionId) return;
+    finishMessageStreaming();
+    setConfigOptions(resumed.configOptions ?? []);
+    setSessionReady(true);
+    conversationScroller?.scrollToLatest("auto");
+  };
+
+  const changeEndpoint = (raw: string) => {
+    if (typeof client.setEndpoint !== "function") {
+      showToast("This client does not support changing the daemon URL");
+      return;
+    }
+    const url = raw.trim();
+    if (!url) return;
+    const operationGeneration = ++sessionOperationGeneration;
+    currentSessionId = "";
+    setActiveSessionId("");
+    setSessionReady(false);
+    setSessions([]);
+    setInitialization(undefined);
+    setAgents([]);
+    resetSessionView();
+    setConnection("connecting");
+    void (async () => {
+      await client.setEndpoint?.(url);
+      if (operationGeneration !== sessionOperationGeneration) return;
+      const active = typeof client.endpoint === "function" ? String(client.endpoint()) : url;
+      setEndpoint(active);
+      await initializeBackend(operationGeneration);
+    })().catch((error: unknown) => {
+      if (operationGeneration !== sessionOperationGeneration) return;
+      setConnection("disconnected");
+      showToast(error instanceof Error ? error.message : "Unable to change the ACP daemon");
+    });
+  };
+
   onSettled(() => {
     const syncComposerClearance = () => {
       window.cancelAnimationFrame(composerResizeFrame ?? 0);
@@ -357,35 +419,7 @@ export const App: Component<AppProps> = (props) => {
     syncComposerClearance();
 
     const unsubscribe = client.subscribe(handleEvent);
-    void (async () => {
-      const operationGeneration = ++sessionOperationGeneration;
-      const initialized = await client.initialize({
-        protocolVersion: 2,
-        info: { name: "rla-webui", title: "Really Light Agent Web UI", version: "0.1.0" },
-        capabilities: { elicitation: { form: {} } },
-      });
-      setInitialization(initialized);
-      const [availableAgents, listed] = await Promise.all([client.listAgents(), client.listSessions()]);
-      if (operationGeneration !== sessionOperationGeneration) return;
-      setAgents(availableAgents.agents);
-      setSessions(listed.sessions);
-      const first = listed.sessions[0];
-      if (!first) return;
-      currentSessionId = first.sessionId;
-      setActiveSessionId(first.sessionId);
-      const resumed = await client.resumeSession({
-        sessionId: first.sessionId,
-        agentId: first.agentId,
-        cwd: first.cwd,
-        additionalDirectories: first.additionalDirectories,
-        replayFrom: { type: "start" },
-      });
-      if (operationGeneration !== sessionOperationGeneration || currentSessionId !== first.sessionId) return;
-      finishMessageStreaming();
-      setConfigOptions(resumed.configOptions ?? []);
-      setSessionReady(true);
-      conversationScroller?.scrollToLatest("auto");
-    })().catch((error: unknown) => {
+    void initializeBackend(++sessionOperationGeneration).catch((error: unknown) => {
       setConnection("disconnected");
       showToast(error instanceof Error ? error.message : "Unable to initialize ACP backend");
     });
@@ -574,8 +608,8 @@ export const App: Component<AppProps> = (props) => {
         search={sessionSearch()}
         connection={connection()}
         adapterSummary={agents().length
-          ? `${agents().map((agent) => `${agent.name} · ACP v2`).join(" · ")} · ${endpoint}`
-          : endpoint}
+          ? `${agents().map((agent) => `${agent.name} · ACP v2`).join(" · ")} · ${endpoint()}`
+          : endpoint()}
         onOpen={() => setSidebarOpen(true)}
         onClose={() => setSidebarOpen(false)}
         onSearch={setSessionSearch}
@@ -659,7 +693,8 @@ export const App: Component<AppProps> = (props) => {
         defaultCwd={activeSession()?.cwd ?? ""}
         defaultAgentId={activeSession()?.agentId ?? agents()[0]?.id ?? "rla"}
         clientSupportsFormElicitation
-        endpoint={endpoint}
+        endpoint={endpoint()}
+        onConnectEndpoint={typeof client.setEndpoint === "function" ? changeEndpoint : undefined}
         onClose={() => setSheet(null)}
         onConfigChange={updateConfig}
         onCreateSession={createSession}
