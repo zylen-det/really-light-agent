@@ -19,7 +19,7 @@ type compactStepModel struct {
 
 func (m *compactStepModel) Generate(_ context.Context, call fantasy.Call) (*fantasy.Response, error) {
 	m.summaries++
-	return &fantasy.Response{Content: fantasy.ResponseContent{fantasy.TextContent{Text: "Working on the message selector."}}, FinishReason: fantasy.FinishReasonStop}, nil
+	return &fantasy.Response{Content: fantasy.ResponseContent{fantasy.TextContent{Text: "## Goal\nadd a message selector\n\nWorking on the message selector."}}, FinishReason: fantasy.FinishReasonStop}, nil
 }
 func (m *compactStepModel) Stream(_ context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
 	m.calls = append(m.calls, call)
@@ -123,7 +123,7 @@ func TestStepCompactionPreservesToolCallResultGroups(t *testing.T) {
 		{Role: fantasy.MessageRoleTool, Content: []fantasy.MessagePart{fantasy.ToolResultPart{ToolCallID: "c", Output: fantasy.ToolResultOutputContentText{Text: "latest"}}}},
 	}
 	c := &stepCompaction{}
-	ok, err := c.compact(context.Background(), lm, msgs, session.Request{Prompt: "original request"}, nil, func(session.Event) {})
+	ok, err := c.compact(context.Background(), lm, msgs, func(session.Event) {})
 	if err != nil || !ok {
 		t.Fatalf("compacted=%v err=%v", ok, err)
 	}

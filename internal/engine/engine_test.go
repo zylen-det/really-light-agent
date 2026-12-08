@@ -325,7 +325,7 @@ func (m *captureSummaryModel) Generate(_ context.Context, call fantasy.Call) (*f
 }
 
 func TestCompactionKeepsOriginalAndActiveRequests(t *testing.T) {
-	history := []session.Message{{Role: "user", Text: "original task"}, {Role: "assistant", Text: strings.Repeat("large tool output ", 4000)}, {Role: "user", Text: "active selector request"}, {Role: "assistant", Text: strings.Repeat("recent activity ", 4000)}}
+	history := []session.Message{{Role: "user", Text: "original task"}, {Role: "assistant", Text: strings.Repeat("large tool output ", 4000)}, {Role: "user", Text: "active selector request"}, {Role: "assistant", Text: strings.Repeat("recent activity ", 6000)}}
 	_, compacted, _, dropped := contextMessages(history, "follow up", 100, false)
 	if !compacted {
 		t.Fatal("expected compaction")

@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"fmt"
 	"strings"
 
 	"charm.land/fantasy"
@@ -15,7 +14,7 @@ type stepCompaction struct {
 	cut         int
 	summary     string
 	lastUsed    int64
-	lastSize    int
+	lastSize    int64
 	initialSeqs []uint64
 }
 
@@ -30,32 +29,32 @@ func (c *stepCompaction) view(raw []fantasy.Message) []fantasy.Message {
 	return append(out, raw[c.cut:]...)
 }
 
+// needsCompaction mirrors Pi's shouldCompact: the context estimate is compared
+// against the window minus the output reserve, using the last provider usage
+// plus the estimated size of messages added since then.
 func (c *stepCompaction) needsCompaction(msgs []fantasy.Message, contextMax, maxOutput int64) bool {
 	if contextMax <= 0 {
 		return false
 	}
 	limit := contextInputBudget(contextMax, maxOutput)
-	size := messageChars(msgs)
-	estimate := int64((size + 3) / 4)
+	estimate := estimateMessagesTokens(msgs)
 	if c.lastUsed > 0 {
-		delta := size - c.lastSize
+		observed := c.lastUsed + estimate - c.lastSize
 		// A shrinking prompt should not retain the old token usage indefinitely.
-		observed := c.lastUsed + int64(delta/4)
 		if observed > estimate {
 			estimate = observed
 		}
 	}
-	return estimate >= limit
+	return estimate > limit
 }
 
 func contextInputBudget(contextMax, maxOutput int64) int64 {
 	if contextMax <= 0 {
 		return 0
 	}
-	reserve := contextMax * 15 / 100
-	if reserve < 4000 {
-		reserve = 4000
-	}
+	// Pi reserves 16k tokens by default. Keep a larger provider-declared output
+	// limit safe, and never reserve more than half the window.
+	reserve := defaultCompactionReserveTokens
 	if maxOutput > reserve {
 		reserve = maxOutput
 	}
@@ -65,93 +64,56 @@ func contextInputBudget(contextMax, maxOutput int64) int64 {
 	return contextMax - reserve
 }
 
-// compact removes only complete message groups before the most recent tool
-// exchange, so the next request retains its call/result pairs.
-func (c *stepCompaction) compact(ctx context.Context, lm fantasy.LanguageModel, raw []fantasy.Message, req session.Request, steers []fantasy.Message, emit func(session.Event)) (bool, error) {
+// compact ports Pi's prepareCompaction/compact pair to Fantasy's message
+// sequence. It summarizes everything before a keepRecentTokens cut point and
+// keeps the original messages from that point onward.
+func (c *stepCompaction) compact(ctx context.Context, lm fantasy.LanguageModel, raw []fantasy.Message, emit func(session.Event)) (bool, error) {
 	if c.cut >= len(raw) {
 		return false, nil
 	}
-	end := len(raw) - 1
-	for end > c.cut && raw[end].Role == fantasy.MessageRoleTool {
-		end--
+	start := c.cut
+	previousSummary, _ := contextSummaryBody(c.summary)
+	if start == 0 && len(raw) > 0 && raw[0].Role == fantasy.MessageRoleSystem {
+		if body, ok := contextSummaryBody(messageText(raw[0])); ok {
+			previousSummary = body
+			start = 1
+		}
 	}
-	// The last assistant message and trailing tool results are protected.
-	if end <= c.cut {
+	if start >= len(raw) {
 		return false, nil
 	}
-	total := messageChars(raw[c.cut:end])
-	target := total / 2
-	cut := c.cut
-	removed := 0
-	for cut < end {
-		removed += messageChars(raw[cut : cut+1])
-		cut++
-		// Never leave tool results without their assistant call.
-		if cut < end && raw[cut].Role == fantasy.MessageRoleTool {
-			continue
-		}
-		if removed >= target {
-			break
-		}
-	}
-	for cut < end && raw[cut].Role == fantasy.MessageRoleTool {
-		cut++
-	}
-	if cut <= c.cut || cut > end {
+	preparation, ok := prepareCompaction(raw, start, defaultCompactionKeepRecentTokens, previousSummary)
+	if !ok {
 		return false, nil
 	}
-	var dropped strings.Builder
-	if c.summary != "" {
-		dropped.WriteString(c.summary)
-		dropped.WriteString("\n")
-	}
-	for _, m := range raw[c.cut:cut] {
-		fmt.Fprintf(&dropped, "%s: ", m.Role)
-		for _, p := range m.Content {
-			switch x := p.(type) {
-			case fantasy.TextPart:
-				dropped.WriteString(x.Text)
-			case fantasy.ToolCallPart:
-				fmt.Fprintf(&dropped, "tool %s %s", x.ToolName, x.Input)
-			case fantasy.ToolResultPart:
-				if text, ok := x.Output.(fantasy.ToolResultOutputContentText); ok {
-					dropped.WriteString(text.Text)
-				}
-			}
-		}
-		dropped.WriteByte('\n')
-	}
-	requests := append([]session.Message(nil), req.History...)
-	requests = append(requests, session.Message{Role: "user", Text: req.Prompt})
-	for _, m := range steers {
-		for _, part := range m.Content {
-			if text, ok := part.(fantasy.TextPart); ok {
-				requests = append(requests, session.Message{Role: "user", Text: text.Text})
-			}
-		}
-	}
-	prefix := compactUserRequests(requests)
-	material := prefix + "\n" + dropped.String()
 	emit(session.Event{Type: "status", Text: "Compacting context…"})
-	generated, err := summarize(ctx, lm, material)
+	summary, err := generateCompactionSummary(ctx, lm, preparation)
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
-	if err != nil || generated == "" {
-		fallback := dropped.String()
-		if len(fallback) > 8000 {
-			fallback = fallback[len(fallback)-8000:]
-		}
-		generated = "Summary unavailable. Recent retained details:\n" + fallback
+	if err != nil {
+		return false, err
 	}
-	text := "[context-summary digest=" + summaryDigest(material) + "] " + prefix + "\n" + generated
-	c.cut, c.summary, c.lastUsed, c.lastSize = cut, text, 0, 0
+	material := preparation.material()
+	text := contextSummaryMarker + summaryDigest(material) + "] " + summary
+	c.cut, c.summary, c.lastUsed, c.lastSize = preparation.firstKept, text, 0, 0
 	var covered uint64
-	for _, seq := range c.initialSeqs[:min(cut, len(c.initialSeqs))] {
+	for _, seq := range c.initialSeqs[:min(c.cut, len(c.initialSeqs))] {
 		if seq > covered {
 			covered = seq
 		}
 	}
 	emit(session.Event{Type: "summary", Text: text, Data: mustJSON(map[string]uint64{"covered_seq": covered})})
 	return true, nil
+}
+
+// summarize keeps the old helper shape for tests and callers that already have
+// serialized conversation material.
+func summarize(ctx context.Context, model fantasy.LanguageModel, material string) (string, error) {
+	var prompt strings.Builder
+	prompt.WriteString("<conversation>\n")
+	prompt.WriteString(material)
+	prompt.WriteString("\n</conversation>\n\n")
+	prompt.WriteString(summarizationPrompt)
+	return completeSummary(ctx, model, prompt.String())
 }

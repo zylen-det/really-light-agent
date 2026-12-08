@@ -599,7 +599,7 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 	if maxChars <= 0 {
 		maxChars = 120000
 	}
-	msgs, msgSeqs, compacted, summary, dropped, start := contextMessagesDetailed(req.History, req.Prompt, req.PromptSeq, maxChars, req.ForceCompact)
+	msgs, msgSeqs, compacted, summary, preparation, start := contextMessagesDetailed(req.History, req.Prompt, req.PromptSeq, maxChars, req.ForceCompact)
 	if len(req.Images) > 0 {
 		if req.Prompt == "" {
 			msgs = append(msgs, fantasy.Message{Role: fantasy.MessageRoleUser})
@@ -607,7 +607,10 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 		}
 		msgs[len(msgs)-1].Content = appendImageParts(msgs[len(msgs)-1].Content, req.Images)
 	}
-	digest := summaryDigest(dropped)
+	digest := ""
+	if preparation != nil {
+		digest = summaryDigest(preparation.material())
+	}
 	revisions := newRevisionState(msgs, req.CWD)
 	if req.ReadRevision == nil {
 		req.ReadRevision = revisions.Read
@@ -619,11 +622,11 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 		} else {
 			newSummary = true
 			emit(session.Event{Type: "status", Text: "Compacting context…"})
-			if generated, e := summarize(ctx, lm, dropped); e == nil && generated != "" {
-				summary = compactUserRequests(req.History) + "\n\n" + generated
-			} else {
-				summary += "\n" + compactUserRequests(req.History)
+			generated, e := generateCompactionSummary(ctx, lm, preparation)
+			if e != nil {
+				return fmt.Errorf("engine: compact context: %w", e)
 			}
+			summary = generated
 		}
 		// Keep the durable event separate from the model view, then include the
 		// resolved digest in the compacted prompt.  The original history remains
@@ -832,7 +835,7 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, req session.Re
 			view = pruneMessages(view, contextMax, maxOutput)
 			view = append(view, steerMessages...)
 			if compaction.needsCompaction(view, contextMax, maxOutput) {
-				compacted, err := compaction.compact(stepCtx, in.Model, in.Messages, req, steerMessages, emit)
+				compacted, err := compaction.compact(stepCtx, in.Model, in.Messages, emit)
 				if err != nil {
 					return stepCtx, fantasy.PrepareStepResult{}, err
 				}
@@ -843,7 +846,7 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, req session.Re
 				view = pruneMessages(view, contextMax, maxOutput)
 				view = append(view, steerMessages...)
 			}
-			compaction.lastSize = messageChars(view)
+			compaction.lastSize = estimateMessagesTokens(view)
 			in.Messages = view
 			revisions.Set(in.Messages)
 			return stepCtx, fantasy.PrepareStepResult{Model: in.Model, Messages: in.Messages}, nil
@@ -966,54 +969,62 @@ func raw(v any) json.RawMessage      { b, _ := json.Marshal(v); return b }
 func mustJSON(v any) json.RawMessage { return raw(v) }
 
 func contextMessages(history []session.Message, prompt string, limit int, force bool) ([]fantasy.Message, bool, string, string) {
-	msgs, _, compacted, summary, dropped, _ := contextMessagesDetailed(history, prompt, 0, limit, force)
+	msgs, _, compacted, summary, preparation, _ := contextMessagesDetailed(history, prompt, 0, limit, force)
+	dropped := ""
+	if preparation != nil {
+		dropped = preparation.material()
+	}
 	return msgs, compacted, summary, dropped
 }
 
-func contextMessagesDetailed(history []session.Message, prompt string, promptSeq uint64, limit int, force bool) ([]fantasy.Message, []uint64, bool, string, string, int) {
-	var total int
-	for _, m := range history {
-		total += len(m.Text) + len(m.ToolInput) + len(m.ToolName)
-	}
-	total += len(prompt)
+func contextMessagesDetailed(history []session.Message, prompt string, promptSeq uint64, limit int, force bool) ([]fantasy.Message, []uint64, bool, string, *compactionPreparation, int) {
+	msgs, seqs, historyIndex := buildContextMessages(history, prompt, promptSeq)
+	tokens := estimateMessagesTokens(msgs)
 	// A forced compaction should do useful work whenever there is a prior
 	// message that can be dropped. The old >2 guard made /compact a no-op after
 	// the first completed exchange (history then has exactly two messages).
-	compacted := total > limit || (force && len(history) > 1 && total > 0)
-	start := 0
-	summary := ""
-	dropped := ""
-	if compacted {
-		keep := limit / 2
-		if force && keep >= total {
-			keep = total / 2
-		}
-		if keep < 1 {
-			keep = 1
-		}
-		for start < len(history) && total > keep {
-			total -= len(history[start].Text) + len(history[start].ToolInput) + len(history[start].ToolName)
-			start++
-		}
-		var b strings.Builder
-		for _, m := range history[:start] {
-			b.WriteString(m.Role)
-			if m.ToolName != "" {
-				b.WriteString(" ")
-				b.WriteString(m.ToolName)
-				b.WriteString(" ")
-				b.WriteString(m.ToolInput)
-			}
-			b.WriteString(": ")
-			b.WriteString(m.Text)
-			b.WriteString("\n")
-		}
-		dropped = compactUserRequests(history[:start]) + "\n\n" + b.String()
-		summary = fmt.Sprintf("Earlier conversation context omitted; %d recent messages retained (summary unavailable).", len(history)-start)
+	compacted := tokens*4 > int64(limit) || (force && len(history) > 1 && tokens > 0)
+	if !compacted {
+		return msgs, seqs, false, "", nil, 0
 	}
-	msgs := make([]fantasy.Message, 0, len(history)-start+1)
-	var seqs []uint64
-	for _, m := range history[start:] {
+	start := 0
+	previousSummary := ""
+	if len(msgs) > 0 && msgs[0].Role == fantasy.MessageRoleSystem {
+		if body, ok := contextSummaryBody(messageText(msgs[0])); ok {
+			previousSummary = body
+			start = 1
+		}
+	}
+	keepRecent := defaultCompactionKeepRecentTokens
+	if force {
+		// /compact should make progress even on a short session. Pi's manual
+		// compaction refuses when keepRecentTokens covers the whole session.
+		keepRecent = 0
+	}
+	preparation, ok := prepareCompaction(msgs, start, keepRecent, previousSummary)
+	if !ok {
+		return msgs, seqs, false, "", nil, 0
+	}
+	firstKept := preparation.firstKept
+	historyStart := len(history)
+	if firstKept >= 0 && firstKept < len(historyIndex) {
+		historyStart = historyIndex[firstKept]
+	}
+	if historyStart > len(history) {
+		historyStart = len(history)
+	}
+	summary := fmt.Sprintf("Earlier conversation context omitted; %d recent messages retained (summary unavailable).", len(history)-historyStart)
+	return msgs[firstKept:], seqs[firstKept:], true, summary, preparation, historyStart
+}
+
+// buildContextMessages expands session history into Fantasy's message
+// sequence.  historyIndex maps each Fantasy message back to its source history
+// entry so a Pi-style cut can be reported as a covered sequence number.
+func buildContextMessages(history []session.Message, prompt string, promptSeq uint64) ([]fantasy.Message, []uint64, []int) {
+	msgs := make([]fantasy.Message, 0, len(history)+1)
+	seqs := make([]uint64, 0, len(history)+1)
+	historyIndex := make([]int, 0, len(history)+1)
+	for i, m := range history {
 		if m.Role == "tool" && m.ToolID != "" && m.ToolName != "" {
 			msgs = append(msgs, fantasy.Message{Role: fantasy.MessageRoleAssistant, Content: []fantasy.MessagePart{fantasy.ToolCallPart{ToolCallID: m.ToolID, ToolName: m.ToolName, Input: m.ToolInput}}})
 			var output fantasy.ToolResultOutputContent = fantasy.ToolResultOutputContentText{Text: m.Text}
@@ -1022,6 +1033,7 @@ func contextMessagesDetailed(history []session.Message, prompt string, promptSeq
 			}
 			msgs = append(msgs, fantasy.Message{Role: fantasy.MessageRoleTool, Content: []fantasy.MessagePart{fantasy.ToolResultPart{ToolCallID: m.ToolID, Output: output}}})
 			seqs = append(seqs, m.Seq, m.Seq)
+			historyIndex = append(historyIndex, i, i)
 			continue
 		}
 		role := fantasy.MessageRoleUser
@@ -1036,12 +1048,14 @@ func contextMessagesDetailed(history []session.Message, prompt string, promptSeq
 		}
 		msgs = append(msgs, fantasy.Message{Role: role, Content: parts})
 		seqs = append(seqs, m.Seq)
+		historyIndex = append(historyIndex, i)
 	}
 	if prompt != "" {
 		msgs = append(msgs, fantasy.NewUserMessage(prompt))
 		seqs = append(seqs, promptSeq)
+		historyIndex = append(historyIndex, len(history))
 	}
-	return msgs, seqs, compacted, summary, dropped, start
+	return msgs, seqs, historyIndex
 }
 
 func appendImageParts(parts []fantasy.MessagePart, images []session.Image) []fantasy.MessagePart {
@@ -1049,59 +1063,6 @@ func appendImageParts(parts []fantasy.MessagePart, images []session.Image) []fan
 		parts = append(parts, fantasy.FilePart{Filename: image.Name, MediaType: image.MediaType, Data: image.Data})
 	}
 	return parts
-}
-
-func summarize(ctx context.Context, model fantasy.LanguageModel, dropped string) (string, error) {
-	if len(dropped) > 24000 {
-		// Retain the explicit user requests at the front and the most recent
-		// activity at the end; tool output in the middle is less useful.
-		dropped = dropped[:12000] + "\n[earlier activity omitted]\n" + dropped[len(dropped)-12000:]
-	}
-	agent := fantasy.NewAgent(model, fantasy.WithStopConditions(fantasy.StepCountIs(1)))
-	res, err := agent.Generate(ctx, fantasy.AgentCall{Prompt: "Summarize the following earlier agent context for continuity. Preserve the user's requests and active task, decisions, files, errors, and pending work concisely:\n\n" + dropped})
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(res.Response.Content.Text()), nil
-}
-
-func compactUserRequests(history []session.Message) string {
-	var requests []string
-	for _, m := range history {
-		if m.Role != "user" || strings.TrimSpace(m.Text) == "" {
-			continue
-		}
-		text := m.Text
-		if len(text) > 2000 {
-			text = text[:2000] + "…"
-		}
-		requests = append(requests, text)
-	}
-	var b strings.Builder
-	b.WriteString("User requests (in order):\n")
-	if len(requests) == 0 {
-		return b.String()
-	}
-	// Preserve both the first request and the newest requests when there are
-	// too many to fit, so an old task cannot crowd out the active one.
-	selected := []string{requests[0]}
-	size := len(requests[0])
-	for i := len(requests) - 1; i > 0; i-- {
-		if size+len(requests[i]) > 10000 {
-			break
-		}
-		selected = append(selected, requests[i])
-		size += len(requests[i])
-	}
-	for i := 1; i < (len(selected)+1)/2; i++ {
-		selected[i], selected[len(selected)-i] = selected[len(selected)-i], selected[i]
-	}
-	for _, text := range selected {
-		b.WriteString("- ")
-		b.WriteString(text)
-		b.WriteByte('\n')
-	}
-	return b.String()
 }
 
 // CredentialStore is separate from ordinary config/history and writes with
