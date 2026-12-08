@@ -145,3 +145,20 @@ func TestMarkdownCodeInsideLinkDoesNotLeakStyleCodes(t *testing.T) {
 		}
 	}
 }
+
+// Long runs of CJK characters are break points for ansi.Wrap, but the
+// wrapper never breaks such a run once the line is full, so the line
+// overflowed the terminal width and the terminal's own wrapping garbled the
+// output. Every emitted line must fit the available width.
+func TestMarkdownLongCJKRunNeverOverflowsWidth(t *testing.T) {
+	source := "- 第二項 **超長中文粗體" + strings.Repeat("中文內容", 12) + "結尾** 結束\n\n" +
+		"這是一段" + strings.Repeat("很長的文字沒有空格", 12) + "需要換行處理。"
+	for _, width := range []int{20, 40, 60, 80} {
+		for _, row := range renderMarkdownLines(source, width) {
+			plain := stripANSI(row)
+			if w := runewidth.StringWidth(plain); w > width {
+				t.Fatalf("width %d: line %d cells too wide: %q", width, w, plain)
+			}
+		}
+	}
+}

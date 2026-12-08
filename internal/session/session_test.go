@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -941,5 +942,64 @@ func TestForkRejectsUnknownLeafWithoutCreatingSession(t *testing.T) {
 	}
 	if len(after) != len(before) {
 		t.Fatalf("created session on failure: before=%d after=%d", len(before), len(after))
+	}
+}
+
+type toolTimingRunner struct{}
+
+func (toolTimingRunner) Run(_ context.Context, _ Request, emit func(Event)) error {
+	emit(Event{Type: "tool_start", Text: "sleep", Data: json.RawMessage(`{"id":"t1","name":"sleep"}`)})
+	time.Sleep(30 * time.Millisecond)
+	emit(Event{Type: "tool_end", Data: json.RawMessage(`{"tool_call_id":"t1","tool_name":"sleep"}`)})
+	emit(Event{Type: "text", Text: "done"})
+	return nil
+}
+
+func TestTurnEndReportsDurationAndToolTime(t *testing.T) {
+	m, e := New(t.TempDir(), toolTimingRunner{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	s, e := m.Create(t.TempDir(), "model", "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	_, ch, closeSub, e := m.Subscribe(s.ID, 0)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer closeSub()
+	if _, e = m.Submit(s.ID, "r1", "hello", ""); e != nil {
+		t.Fatal(e)
+	}
+	deadline := time.After(2 * time.Second)
+	var turnEnd Event
+	for turnEnd.Type != "turn_end" {
+		select {
+		case ev, ok := <-ch:
+			if !ok {
+				t.Fatal("subscription closed before turn_end")
+			}
+			turnEnd = ev
+		case <-deadline:
+			t.Fatal("timed out waiting for turn_end")
+		}
+	}
+	var data struct {
+		Status     string `json:"status"`
+		DurationMS int64  `json:"duration_ms"`
+		ToolsMS    int64  `json:"tools_ms"`
+	}
+	if e := json.Unmarshal(turnEnd.Data, &data); e != nil {
+		t.Fatal(e)
+	}
+	if data.Status != "completed" {
+		t.Fatalf("status=%q", data.Status)
+	}
+	if data.DurationMS <= 0 {
+		t.Fatalf("duration_ms=%d", data.DurationMS)
+	}
+	if data.ToolsMS < 25 {
+		t.Fatalf("tools_ms=%d, want >= 25 (tool ran ~30ms)", data.ToolsMS)
 	}
 }

@@ -106,15 +106,22 @@ type sessionState struct {
 	contextUsageKnown bool
 	turnText          string
 	permissionMode    string
-	subs              map[uint64]chan Event
-	nextSub           uint64
-	done              bool
-	stopping          bool
-	seen              map[string]string
-	pending           map[string]*permissionWait
-	runner            Runner
-	wg                sync.WaitGroup
-	writeErr          error
+	// turnStartedAt marks when the current turn began; finish reports the
+	// total turn duration (LLM plus tool execution) to frontends.
+	turnStartedAt time.Time
+	// toolStarts tracks in-flight tool call ids so tool durations can be
+	// accumulated into turnToolMS while the turn is running.
+	toolStarts map[string]time.Time
+	turnToolMS int64
+	subs       map[uint64]chan Event
+	nextSub    uint64
+	done       bool
+	stopping   bool
+	seen       map[string]string
+	pending    map[string]*permissionWait
+	runner     Runner
+	wg         sync.WaitGroup
+	writeErr   error
 }
 type queued struct {
 	id, prompt string
@@ -658,6 +665,9 @@ func (s *sessionState) startLocked(tid, prompt string, images []Image) {
 	s.turnID = tid
 	s.text = ""
 	s.turnText = ""
+	s.turnStartedAt = time.Now().UTC()
+	s.toolStarts = make(map[string]time.Time)
+	s.turnToolMS = 0
 	var data json.RawMessage
 	if len(images) > 0 {
 		data, _ = json.Marshal(struct {
@@ -718,6 +728,7 @@ func (s *sessionState) run(ctx context.Context, tid, prompt string, images []Ima
 			now := time.Now().UTC()
 			e.Timestamp = &now
 		}
+		s.trackToolTimingLocked(e)
 		if e.Type == "text" || e.Type == "delta" || e.Type == "token" {
 			s.text += e.Text
 			s.turnText += e.Text
@@ -745,6 +756,39 @@ func (s *sessionState) flushTextLocked() {
 	s.appendLocked(Entry{Role: "assistant", Text: text, Type: "message", Data: json.RawMessage(`{"segment":true}`)})
 }
 
+// trackToolTimingLocked records the wall time of each tool call so the turn
+// total can report how much of it was spent executing tools.
+func (s *sessionState) trackToolTimingLocked(e Event) {
+	if s.toolStarts == nil {
+		return
+	}
+	var data map[string]any
+	if len(e.Data) > 0 && json.Unmarshal(e.Data, &data) != nil {
+		return
+	}
+	switch e.Type {
+	case "tool_start", "tool_input":
+		id, _ := data["id"].(string)
+		if id == "" {
+			id, _ = data["tool_call_id"].(string)
+		}
+		if id != "" {
+			if _, ok := s.toolStarts[id]; !ok {
+				s.toolStarts[id] = time.Now().UTC()
+			}
+		}
+	case "tool_end":
+		id, _ := data["tool_call_id"].(string)
+		if id == "" {
+			id, _ = data["id"].(string)
+		}
+		if start, ok := s.toolStarts[id]; ok {
+			s.turnToolMS += max(0, time.Since(start).Milliseconds())
+			delete(s.toolStarts, id)
+		}
+	}
+}
+
 func (s *sessionState) finish(tid string, err error) {
 	s.mu.Lock()
 	if s.turnID != tid {
@@ -762,7 +806,18 @@ func (s *sessionState) finish(tid string, err error) {
 	if err != nil {
 		s.appendLocked(Entry{Role: "system", Text: err.Error(), Type: "error"})
 	}
-	s.appendLocked(Entry{Type: "turn_end", Text: status, Data: json.RawMessage(fmt.Sprintf(`{"status":%q}`, status))})
+	// Report the total turn duration (LLM plus tool execution) so frontends
+	// can render it after the whole turn ends, plus the portion spent in
+	// tools.
+	turnFields := map[string]any{"status": status}
+	if !s.turnStartedAt.IsZero() {
+		turnFields["duration_ms"] = max(0, time.Since(s.turnStartedAt).Milliseconds())
+	}
+	if s.turnToolMS > 0 {
+		turnFields["tools_ms"] = s.turnToolMS
+	}
+	turnData, _ := json.Marshal(turnFields)
+	s.appendLocked(Entry{Type: "turn_end", Text: status, Data: turnData})
 	s.busy = false
 	s.cancel = nil
 	s.turnID = ""

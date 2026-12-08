@@ -206,6 +206,12 @@ type usage struct {
 	used, max int64
 	usedKnown bool
 	maxKnown  bool
+	// Cumulative prompt-token counts for the cache hit rate: input counts
+	// non-cached prompt tokens, so the rate is cacheRead/(input+cacheRead+cacheWrite).
+	input      int64
+	cacheRead  int64
+	cacheWrite int64
+	cacheKnown bool
 }
 type eventsMsg struct {
 	events   []session.Event
@@ -2295,6 +2301,19 @@ func wrap(s string, width int) []string {
 	for _, para := range strings.Split(s, "\n") {
 		line := ""
 		for _, word := range strings.Fields(para) {
+			// A word that cannot fit on any line (a long URL or an
+			// unspaceable CJK run) must be split; otherwise clipText
+			// downstream would silently truncate it.
+			if runewidth.StringWidth(word) > width {
+				if line != "" {
+					out = append(out, line)
+					line = ""
+				}
+				parts := wrapCodeLine(word, width)
+				out = append(out, parts[:len(parts)-1]...)
+				line = parts[len(parts)-1]
+				continue
+			}
 			if line != "" && runewidth.StringWidth(line)+1+runewidth.StringWidth(word) > width {
 				out = append(out, line)
 				line = word
@@ -2315,10 +2334,14 @@ func wrap(s string, width int) []string {
 }
 func decodeUsage(raw []byte, max int64) usage {
 	var x struct {
-		TPS  float64 `json:"tps"`
-		TTFT int64   `json:"ttft_ms"`
-		Used int64   `json:"context_used"`
-		Max  int64   `json:"context_max"`
+		TPS        float64 `json:"tps"`
+		TTFT       int64   `json:"ttft_ms"`
+		Used       int64   `json:"context_used"`
+		Max        int64   `json:"context_max"`
+		Input      int64   `json:"input"`
+		CacheRead  int64   `json:"cache_read"`
+		CacheWrite int64   `json:"cache_write"`
+		CacheKnown bool    `json:"cache_known"`
 	}
 	_ = json.Unmarshal(raw, &x)
 	var fields map[string]json.RawMessage
@@ -2341,7 +2364,8 @@ func decodeUsage(raw []byte, max int64) usage {
 	} else if xmax <= 0 {
 		maxKnown = maxKnown || max > 0
 	}
-	return usage{tps: x.TPS, ttft: x.TTFT, used: x.Used, max: xmax, usedKnown: usedKnown, maxKnown: maxKnown}
+	return usage{tps: x.TPS, ttft: x.TTFT, used: x.Used, max: xmax, usedKnown: usedKnown, maxKnown: maxKnown,
+		input: x.Input, cacheRead: x.CacheRead, cacheWrite: x.CacheWrite, cacheKnown: x.CacheKnown}
 }
 
 func mergeUsage(previous usage, raw []byte, fallbackMax int64) usage {
@@ -2358,5 +2382,27 @@ func mergeUsage(previous usage, raw []byte, fallbackMax int64) usage {
 	if !next.maxKnown && previous.maxKnown {
 		next.max, next.maxKnown = previous.max, true
 	}
+	// Cache counters accumulate across every LLM call in the scope so the
+	// reported rate covers the whole turn (or session), not just the last
+	// call.
+	next.input += previous.input
+	next.cacheRead += previous.cacheRead
+	next.cacheWrite += previous.cacheWrite
+	if !next.cacheKnown && previous.cacheKnown {
+		next.cacheKnown = true
+	}
 	return next
+}
+
+// formatCacheRate renders the cache hit rate (cache-read tokens over all
+// prompt tokens) or "" when the provider did not report cache usage.
+func formatCacheRate(v usage) string {
+	if !v.cacheKnown {
+		return ""
+	}
+	total := v.input + v.cacheRead + v.cacheWrite
+	if total <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("Cache %.0f%%", float64(v.cacheRead)*100/float64(total))
 }

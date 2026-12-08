@@ -50,7 +50,18 @@ func (r *markdownTerminal) add(s, prefix string) {
 			breakpoints.WriteRune(ch)
 		}
 	}
-	for _, part := range strings.Split(ansi.Wrap(s, available, breakpoints.String()), "\n") {
+	// ansi.Wrap never breaks a run of consecutive breakpoint (wide)
+	// characters once the line is full, so long CJK runs overflow the
+	// terminal width and the terminal's own wrapping garbles the output.
+	// Hard-wrap any over-wide line so every emitted line fits.
+	var parts []string
+	for _, line := range strings.Split(ansi.Wrap(s, available, breakpoints.String()), "\n") {
+		if available >= 2 && ansi.StringWidth(line) > available {
+			line = ansi.Hardwrap(line, available, false)
+		}
+		parts = append(parts, strings.Split(line, "\n")...)
+	}
+	for _, part := range parts {
 		r.lines = append(r.lines, prefix+part)
 	}
 }

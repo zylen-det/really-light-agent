@@ -28,21 +28,26 @@ const (
 )
 
 type messageBlock struct {
-	key                  string
-	kind                 messageBlockKind
-	turnID               string
-	text                 string
-	toolID               string
-	toolName             string
-	detail               string
-	input                string
-	toolState            string
-	streaming            bool
-	expanded             bool
-	metrics              usage
-	firstSeq             uint64
-	startedAt            time.Time
-	endedAt              time.Time
+	key       string
+	kind      messageBlockKind
+	turnID    string
+	text      string
+	toolID    string
+	toolName  string
+	detail    string
+	input     string
+	toolState string
+	streaming bool
+	expanded  bool
+	metrics   usage
+	firstSeq  uint64
+	startedAt time.Time
+	endedAt   time.Time
+	// durationMS is the authoritative whole-turn duration reported by the
+	// session backend (LLM plus tool execution); toolsMS is the portion
+	// spent inside tools.
+	durationMS           int64
+	toolsMS              int64
 	reasoningTokens      int64
 	reasoningTokensKnown bool
 }
@@ -143,19 +148,31 @@ func (m *Model) applyEvent(e session.Event) {
 		m.upsertBlock("steer:"+eventIdentity(e), blockUser, e.TurnID).text = e.Text
 		m.markTranscriptDirty()
 	case "turn_end":
-		if e.Timestamp != nil && e.TurnID != "" {
-			var start time.Time
-			for _, b := range m.blocks {
-				if b.kind == blockUser && b.turnID == e.TurnID && !b.startedAt.IsZero() {
-					start = b.startedAt
-					break
-				}
-			}
-			indices := m.assistantBlocks(e.TurnID)
-			if len(indices) > 0 && !start.IsZero() && !e.Timestamp.Before(start) {
-				b := &m.blocks[indices[len(indices)-1]]
-				b.startedAt, b.endedAt = start, *e.Timestamp
+		var turnData struct {
+			DurationMS int64 `json:"duration_ms"`
+			ToolsMS    int64 `json:"tools_ms"`
+		}
+		_ = json.Unmarshal(e.Data, &turnData)
+		indices := m.assistantBlocks(e.TurnID)
+		if len(indices) > 0 {
+			b := &m.blocks[indices[len(indices)-1]]
+			if turnData.DurationMS > 0 {
+				// The backend reports the duration after the whole turn
+				// ends, including intermediate tool execution time.
+				b.durationMS, b.toolsMS = turnData.DurationMS, turnData.ToolsMS
 				m.markTranscriptDirty()
+			} else if e.Timestamp != nil && e.TurnID != "" {
+				var start time.Time
+				for _, blk := range m.blocks {
+					if blk.kind == blockUser && blk.turnID == e.TurnID && !blk.startedAt.IsZero() {
+						start = blk.startedAt
+						break
+					}
+				}
+				if !start.IsZero() && !e.Timestamp.Before(start) {
+					b.startedAt, b.endedAt = start, *e.Timestamp
+					m.markTranscriptDirty()
+				}
 			}
 		}
 		m.active = false
@@ -699,7 +716,16 @@ func renderMessageBlock(block messageBlock, width int) []string {
 		if block.metrics.tps > 0 || block.metrics.ttft > 0 {
 			metadata = append(metadata, formatTPS(block.metrics.tps), formatTTFT(block.metrics.ttft))
 		}
-		if !block.startedAt.IsZero() && !block.endedAt.IsZero() && !block.endedAt.Before(block.startedAt) {
+		if rate := formatCacheRate(block.metrics); rate != "" {
+			metadata = append(metadata, rate)
+		}
+		if block.durationMS > 0 {
+			d := formatMessageDuration(time.Duration(block.durationMS) * time.Millisecond)
+			if block.toolsMS > 0 {
+				d += " (tools " + formatMessageDuration(time.Duration(block.toolsMS)*time.Millisecond) + ")"
+			}
+			metadata = append(metadata, d)
+		} else if !block.startedAt.IsZero() && !block.endedAt.IsZero() && !block.endedAt.Before(block.startedAt) {
 			metadata = append(metadata, formatMessageDuration(block.endedAt.Sub(block.startedAt)))
 		}
 		if len(metadata) > 0 {
