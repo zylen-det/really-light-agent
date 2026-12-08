@@ -87,7 +87,7 @@ Configure models via `/connect` or your config file:
 | `/mcp connect` | Open the MCP connection form |
 | `/mcp list` | List and toggle global MCP servers |
 | `/mcp connect NAME stdio COMMAND` | Register a local MCP command (confirmation required) |
-| `/mcp connect NAME http HTTPS_URL` | Register an HTTPS MCP server (confirmation required) |
+| `/mcp connect NAME http URL` | Register an HTTP or HTTPS MCP server (confirmation required) |
 | `/skill install` | Open the skill installation form |
 | `/skill list` | List and toggle global skills (`/skills` is an alias) |
 | `/skill install ABSOLUTE_PATH [NAME]` | Install a local skill directory (confirmation required) |
@@ -110,7 +110,8 @@ Skills and MCP servers are enabled or disabled globally. Use their `list`
 menus and press Enter on an item to toggle it. Installing a skill copies a local
 directory containing `SKILL.md`; registering an MCP server requires an explicit
 confirmation. MCP registration does not test or start the server: connections
-are made lazily when authorized use requires them. HTTP endpoints require HTTPS.
+are made lazily when a turn needs them. HTTP endpoints are accepted, including
+plain http for local and LAN servers.
 
 ### State files
 

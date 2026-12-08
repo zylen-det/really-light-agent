@@ -237,8 +237,9 @@ func (m *Manager) connectMCP(ctx context.Context, server string, cfg *MCPServer,
 }
 func safeMCPURL(raw string) (string, error) {
 	u, e := url.Parse(raw)
-	if e != nil || u.Scheme != "https" || u.Hostname() == "" {
-		return "", errors.New("MCP HTTP endpoint must use HTTPS")
+	// Plain http endpoints are allowed for local/LAN MCP servers.
+	if e != nil || u.Scheme != "http" && u.Scheme != "https" || u.Hostname() == "" {
+		return "", errors.New("MCP endpoint must use http or https")
 	}
 	return raw, nil
 }

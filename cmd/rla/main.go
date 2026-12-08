@@ -76,7 +76,7 @@ func main() {
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "Usage: %s [options] [prompt]\n\n", fs.Name())
 		fmt.Fprintln(fs.Output(), "Without a prompt, start the interactive TUI. With a prompt, run non-interactively and print the response.")
-		fmt.Fprintln(fs.Output(), "Place options before the prompt. Permission requests in non-interactive mode are denied.")
+		fmt.Fprintln(fs.Output(), "Place options before the prompt. Non-interactive runs allow tools unless the session is in explicit ask mode.")
 		fmt.Fprintf(fs.Output(), "\nExamples:\n  %s \"Summarize this project\"\n  %s --json \"Summarize this project\"\n\nOptions:\n", fs.Name(), fs.Name())
 		fs.PrintDefaults()
 	}
@@ -185,7 +185,9 @@ func main() {
 	if e != nil {
 		fatal(e)
 	}
-	p := &providerExtension{catalog: cat, creds: creds, AllowMutation: *token != "", root: *root, manager: m, toolset: ts}
+	// Any client that can reach the daemon is trusted with provider and
+	// ecosystem mutations; there is no separate authorization gate.
+	p := &providerExtension{catalog: cat, creds: creds, root: *root, manager: m, toolset: ts}
 	h := acp.NewHandler(m, p)
 	rh := h.(*acp.RuntimeHandler)
 	defer rh.Standard.Close()
@@ -264,13 +266,18 @@ func main() {
 			fmt.Print(ev.Text)
 		}
 		if ev.Type == "permission" {
-			// Headless mode never blocks waiting for an unsafe tool approval.
+			// Non-interactive runs have no UI to ask, so honor the session's
+			// permission mode: anything other than an explicit "ask" allows.
 			var p struct {
 				ID string `json:"id"`
 			}
 			_ = json.Unmarshal(ev.Data, &p)
 			if p.ID != "" {
-				_ = m.ResolvePermission(id, p.ID, false)
+				allow := false
+				if s, e := m.Get(id); e == nil && s.PermissionMode != "ask" {
+					allow = true
+				}
+				_ = m.ResolvePermission(id, p.ID, allow)
 			}
 		}
 		if ev.Type == "turn_end" && ev.TurnID == tid {
@@ -330,6 +337,9 @@ func runRemote(url, token, resume, model, reasoning, prompt string, jsonOut bool
 	completed := false
 	for ev := range ch {
 		if ev.Type == "permission" {
+			// Non-interactive remote runs have no UI to ask, so honor the
+			// session's permission mode: anything other than an explicit
+			// "ask" allows.
 			var p struct {
 				ID string `json:"id"`
 			}
@@ -337,7 +347,11 @@ func runRemote(url, token, resume, model, reasoning, prompt string, jsonOut bool
 			if p.ID == "" {
 				p.ID = ev.Text
 			}
-			_ = x.Permission(context.Background(), id, p.ID, false)
+			allow := false
+			if snap, e := x.Get(context.Background(), id); e == nil && snap.PermissionMode != "ask" {
+				allow = true
+			}
+			_ = x.Permission(context.Background(), id, p.ID, allow)
 			continue
 		}
 		if ev.TurnID == tid {

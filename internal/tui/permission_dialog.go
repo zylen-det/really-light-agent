@@ -7,6 +7,15 @@ import (
 	tea "charm.land/bubbletea/v2"
 )
 
+// normalizePermissionMode mirrors the session runtime: only an explicit
+// "ask" pauses for approval, so an unset mode displays as YOLO.
+func normalizePermissionMode(mode string) string {
+	if mode != "ask" {
+		return "yolo"
+	}
+	return mode
+}
+
 func (m *Model) openPermissionDialog() {
 	d := &m.permissionDialog
 	d.seq++

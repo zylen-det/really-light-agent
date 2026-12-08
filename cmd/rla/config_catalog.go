@@ -31,8 +31,8 @@ func catalogConfigOptions(p *providerExtension) func(session.Snapshot) []map[str
 			out = append(out, map[string]any{"configId": "reasoning", "type": "select", "name": "Reasoning effort", "currentValue": s.Reasoning, "options": ro})
 		}
 		permission := s.PermissionMode
-		if permission != "yolo" {
-			permission = "ask"
+		if permission != "ask" {
+			permission = "yolo"
 		}
 		return append(out, map[string]any{
 			"configId":     "permission",

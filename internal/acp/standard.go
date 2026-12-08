@@ -772,9 +772,11 @@ func (h *StandardHandler) requestPermission(ctx context.Context, sessionID strin
 	if p.Description == "" {
 		p.Description = ev.Text
 	}
-	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	result, err := c.Call(rctx, "session/request_permission", map[string]any{"sessionId": sessionID, "toolCall": map[string]any{"toolCallId": p.ID, "title": p.Description, "kind": "other", "rawInput": map[string]any{"tool": p.Tool}}, "options": []map[string]any{{"optionId": "allow", "name": "Allow", "kind": "allow_once"}, {"optionId": "deny", "name": "Deny", "kind": "reject_once"}}})
+	r := map[string]any{"sessionId": sessionID, "toolCall": map[string]any{"toolCallId": p.ID, "title": p.Description, "kind": "other", "rawInput": map[string]any{"tool": p.Tool}}, "options": []map[string]any{{"optionId": "allow", "name": "Allow", "kind": "allow_once"}, {"optionId": "deny", "name": "Deny", "kind": "reject_once"}}}
+	// No timeout: an approval waits for the client as long as the session
+	// itself is willing to wait. Only a disconnect (context cancellation)
+	// resolves the request.
+	result, err := c.Call(ctx, "session/request_permission", r)
 	allow := false
 	if err == nil {
 		var out struct {

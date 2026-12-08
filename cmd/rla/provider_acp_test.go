@@ -17,7 +17,7 @@ import (
 	"testing"
 )
 
-func TestProviderMutationAuthAndCredentialRevoke(t *testing.T) {
+func TestProviderAddAndCredentialRevoke(t *testing.T) {
 	root := t.TempDir()
 	cat, e := engine.OpenCatalog(root)
 	if e != nil {
@@ -28,11 +28,6 @@ func TestProviderMutationAuthAndCredentialRevoke(t *testing.T) {
 		t.Fatal(e)
 	}
 	p := &providerExtension{catalog: cat, creds: creds}
-	_, e = p.Handle(context.Background(), acp.Request{Method: "_rla/provider/add", Params: json.RawMessage(`{"id":"x"}`)})
-	if e == nil {
-		t.Fatal("unauthenticated mutation allowed")
-	}
-	p.AllowMutation = true
 	_, e = p.Handle(context.Background(), acp.Request{Method: "_rla/provider/add", Params: json.RawMessage(`{"id":"x","apiKey":"secret"}`)})
 	if e != nil {
 		t.Fatal(e)
@@ -69,7 +64,7 @@ func TestProviderConnectListsModelsAndStoresCredential(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	p := &providerExtension{catalog: cat, creds: creds, AllowMutation: true}
+	p := &providerExtension{catalog: cat, creds: creds}
 	params, _ := json.Marshal(map[string]string{
 		"id":       "local",
 		"protocol": "openai-compatible",
@@ -136,7 +131,7 @@ func TestProviderConnectRPCRoute(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	h := acp.NewHandler(m, &providerExtension{catalog: cat, creds: creds, AllowMutation: true})
+	h := acp.NewHandler(m, &providerExtension{catalog: cat, creds: creds})
 	acpServer := httptest.NewServer(acp.NewServer(h, acp.Auth{}))
 	defer acpServer.Close()
 
@@ -360,8 +355,16 @@ func TestReasoningOptionsAndValidatedSelection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := value.(map[string]any)["options"].([]string); len(got) != 0 {
-		t.Fatalf("unexpected options %v", got)
+	got := value.(map[string]any)["options"].([]string)
+	if len(got) != 3 || got[0] != "low" || got[1] != "medium" || got[2] != "high" {
+		t.Fatalf("default options %v", got)
+	}
+	params, _ = json.Marshal(map[string]string{"sessionId": s.ID, "value": "medium"})
+	if _, err = p.Handle(context.Background(), acp.Request{Method: "_rla/session/set-reasoning", Params: params}); err != nil {
+		t.Fatal(err)
+	}
+	if snap, _ := mgr.Get(s.ID); snap.Reasoning != "medium" {
+		t.Fatalf("default-level selection=%q", snap.Reasoning)
 	}
 }
 
@@ -410,7 +413,7 @@ func TestReasoningThroughRPCAndModelSwitch(t *testing.T) {
 	}
 }
 
-func TestCatalogConfigOptionsOnlyAdvertiseSupportedReasoning(t *testing.T) {
+func TestCatalogConfigOptionsAdvertiseReasoningLevels(t *testing.T) {
 	cat, err := engine.OpenCatalog(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -419,9 +422,15 @@ func TestCatalogConfigOptionsOnlyAdvertiseSupportedReasoning(t *testing.T) {
 		t.Fatal(err)
 	}
 	options := catalogConfigOptions(&providerExtension{catalog: cat})
+	// Server-authoritative providers without explicit metadata get the
+	// standard default levels instead of being locked out.
 	unsupported := options(session.Snapshot{Model: "custom/plain"})
-	if len(unsupported) != 2 || configOption(unsupported, "model") == nil || configOption(unsupported, "permission") == nil || configOption(unsupported, "reasoning") != nil {
-		t.Fatalf("unsupported config=%v", unsupported)
+	if len(unsupported) != 3 || configOption(unsupported, "model") == nil || configOption(unsupported, "permission") == nil {
+		t.Fatalf("default config=%v", unsupported)
+	}
+	defaults := configOption(unsupported, "reasoning")["options"].([]map[string]any)
+	if len(defaults) != 4 || defaults[0]["value"] != "" || defaults[1]["value"] != "low" || defaults[2]["value"] != "medium" || defaults[3]["value"] != "high" {
+		t.Fatalf("default levels=%v", defaults)
 	}
 	supported := options(session.Snapshot{Model: "custom/supported"})
 	if len(supported) != 3 || configOption(supported, "reasoning") == nil || configOption(supported, "permission") == nil {

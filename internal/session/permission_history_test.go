@@ -41,6 +41,9 @@ func TestPermissionResultHasUniqueHistoryID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := m.SetPermissionMode(snap.ID, "ask"); err != nil {
+		t.Fatal(err)
+	}
 	s, err := m.state(snap.ID)
 	if err != nil {
 		t.Fatal(err)

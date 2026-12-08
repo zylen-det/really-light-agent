@@ -435,7 +435,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.sessionCWD = v.snapshot.CWD
 			m.model = v.snapshot.Model
 			m.reasoning = v.snapshot.Reasoning
-			m.permissionMode = v.snapshot.PermissionMode
+			m.permissionMode = normalizePermissionMode(v.snapshot.PermissionMode)
 			if v.snapshot.Title != "" {
 				m.sessionTitle = clipText(v.snapshot.Title, 30)
 			}
@@ -816,7 +816,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if snapshot := v.snapshot; snapshot != nil {
 			m.compactCount = snapshot.CompactCount
 			m.applySnapshotContext(*snapshot)
-			m.sessionCWD, m.model, m.reasoning, m.permissionMode = snapshot.CWD, snapshot.Model, snapshot.Reasoning, snapshot.PermissionMode
+			m.sessionCWD, m.model, m.reasoning, m.permissionMode = snapshot.CWD, snapshot.Model, snapshot.Reasoning, normalizePermissionMode(snapshot.PermissionMode)
 			if snapshot.Title != "" {
 				m.sessionTitle = clipText(snapshot.Title, 30)
 			}
@@ -934,7 +934,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.sessionCWD = v.snapshot.CWD
 		m.model = v.snapshot.Model
 		m.reasoning = v.snapshot.Reasoning
-		m.permissionMode = v.snapshot.PermissionMode
+		m.permissionMode = normalizePermissionMode(v.snapshot.PermissionMode)
 		m.compactCount = v.snapshot.CompactCount
 		m.metrics = usage{max: m.contextMax, maxKnown: m.contextMax > 0}
 		m.applySnapshotContext(v.snapshot)

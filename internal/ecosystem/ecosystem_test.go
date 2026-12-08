@@ -94,12 +94,12 @@ func TestGlobalSkillDisablePersistsAndBlocksRead(t *testing.T) {
 	}
 }
 
-func TestMCPRegistrationRequiresValidHTTPSOrCommand(t *testing.T) {
+func TestMCPRegistrationRequiresValidURLSchemeOrCommand(t *testing.T) {
 	m := New(t.TempDir())
-	if err := m.RegisterMCP(MCPServer{Name: "bad", Transport: "http", URL: "http://example.com"}); err == nil {
-		t.Fatal("accepted insecure URL")
+	if err := m.RegisterMCP(MCPServer{Name: "bad", Transport: "http", URL: "ftp://example.com"}); err == nil {
+		t.Fatal("accepted unsupported scheme")
 	}
-	if err := m.RegisterMCP(MCPServer{Name: "ok", Transport: "http", URL: "https://example.com"}); err != nil {
+	if err := m.RegisterMCP(MCPServer{Name: "ok", Transport: "http", URL: "http://example.com"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.SetEnabled("mcp", "ok", false); err != nil {

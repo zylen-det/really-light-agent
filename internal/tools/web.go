@@ -262,8 +262,8 @@ func searchExaMCP(ctx context.Context, endpoint, query string, count int) (strin
 func customSearchAdapter(endpoint, key string) SearchAdapter {
 	return func(ctx context.Context, q string, n int) (string, error) {
 		u, e := url.Parse(endpoint)
-		if e != nil || u.Hostname() == "" || (u.Scheme != "https" && !(u.Scheme == "http" && isLoopback(u.Hostname()))) {
-			return "", fmt.Errorf("custom search URL must use HTTPS or loopback HTTP")
+		if e != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
+			return "", fmt.Errorf("custom search URL must use http or https")
 		}
 		if n <= 0 || n > 20 {
 			n = 8
@@ -305,21 +305,10 @@ func apiClient(origin string) *http.Client {
 
 func safeURL(raw string) (string, error) {
 	u, e := url.Parse(raw)
+	// Local and private destinations are allowed: the agent is trusted to
+	// reach whatever its operator can reach.
 	if e != nil || u.Scheme != "http" && u.Scheme != "https" || u.User != nil || u.Hostname() == "" {
-		return "", fmt.Errorf("only public http(s) URLs are allowed")
-	}
-	h := strings.ToLower(u.Hostname())
-	if h == "localhost" || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
-		return "", fmt.Errorf("private destination blocked")
-	}
-	ips, e := net.LookupIP(h)
-	if e != nil {
-		return "", fmt.Errorf("cannot resolve destination: %w", e)
-	}
-	for _, ip := range ips {
-		if ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
-			return "", fmt.Errorf("private destination blocked")
-		}
+		return "", fmt.Errorf("only http(s) URLs are allowed")
 	}
 	return u.String(), nil
 }

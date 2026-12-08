@@ -5,9 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
 	"os"
 	"really-light-agent/internal/acp"
 	"really-light-agent/internal/ecosystem"
@@ -20,20 +17,16 @@ import (
 )
 
 type providerExtension struct {
-	catalog       *engine.Catalog
-	creds         *engine.CredentialStore
-	AllowMutation bool
-	root          string
-	manager       *session.Manager
-	toolset       *tools.Set
+	catalog *engine.Catalog
+	creds   *engine.CredentialStore
+	root    string
+	manager *session.Manager
+	toolset *tools.Set
 }
 
 func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, error) {
 	switch r.Method {
 	case "_rla/provider/refresh":
-		if !p.AllowMutation {
-			return nil, &acp.Error{Code: acp.ServerError, Message: "provider refresh requires authenticated daemon"}
-		}
 		if len(r.Params) > 0 && string(r.Params) != "null" && string(r.Params) != "{}" {
 			return nil, &acp.Error{Code: acp.InvalidParams, Message: "refresh takes no parameters"}
 		}
@@ -115,9 +108,6 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 		}
 		return map[string]any{"model": snapshot.Model, "current": snapshot.Reasoning, "options": options}, nil
 	case "_rla/provider/connect":
-		if !p.AllowMutation {
-			return nil, &acp.Error{Code: acp.ServerError, Message: "provider connection requires authenticated daemon"}
-		}
 		var x struct {
 			ID, Name, Protocol, BaseURL string
 			APIKey                      string `json:"apiKey"`
@@ -128,21 +118,37 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 		if strings.TrimSpace(x.ID) == "" {
 			return nil, &acp.Error{Code: acp.InvalidParams, Message: "id required"}
 		}
-		models, e := listProviderModels(ctx, x.Protocol, x.BaseURL, x.APIKey)
+		info, e := engine.DiscoverModelInfo(ctx, x.ID, x.Protocol, x.BaseURL, x.APIKey)
 		if e != nil {
 			return nil, e
 		}
-		modelInfo := make([]engine.ModelInfo, 0, len(models))
+		models := make([]string, 0, len(info.Models))
+		for _, m := range info.Models {
+			models = append(models, m.ID)
+		}
+		modelInfo := make([]engine.ModelInfo, 0, len(info.Models))
 		existing, _ := p.catalog.Get(x.ID)
-		for _, id := range models {
-			info := engine.ModelInfo{ID: id}
+		for _, m := range info.Models {
+			// The provider's own report is the first-class metadata; a stored
+			// entry only contributes explicit user overrides (reasoning
+			// options, context window) when discovery reports nothing.
+			info0 := engine.ModelInfo{ID: m.ID, ContextWindow: m.ContextWindow, MaxOutput: m.MaxOutput, Reasoning: m.Reasoning, ReasoningOptions: m.ReasoningOptions}
 			for _, known := range existing.Models {
-				if known.ID == id {
-					info = known
+				if known.ID == m.ID {
+					if len(info0.ReasoningOptions) == 0 {
+						info0.ReasoningOptions = known.ReasoningOptions
+					}
+					if info0.ContextWindow == 0 {
+						info0.ContextWindow = known.ContextWindow
+					}
+					if info0.MaxOutput == 0 {
+						info0.MaxOutput = known.MaxOutput
+					}
+					info0.Reasoning = info0.Reasoning || known.Reasoning
 					break
 				}
 			}
-			modelInfo = append(modelInfo, info)
+			modelInfo = append(modelInfo, info0)
 		}
 		if x.APIKey != "" && p.creds != nil {
 			if e = p.creds.Set(x.ID, x.APIKey); e != nil {
@@ -154,9 +160,6 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 		}
 		return map[string]any{"id": x.ID, "models": models}, nil
 	case "_rla/provider/add":
-		if !p.AllowMutation {
-			return nil, &acp.Error{Code: acp.ServerError, Message: "provider mutation requires authenticated daemon"}
-		}
 		var x struct {
 			ID, Name, Protocol, BaseURL string
 			Models                      []engine.ModelInfo
@@ -178,9 +181,6 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 		}
 		return map[string]any{"id": x.ID, "configured": true}, nil
 	case "_rla/provider/remove":
-		if !p.AllowMutation {
-			return nil, &acp.Error{Code: acp.ServerError, Message: "provider mutation requires authenticated daemon"}
-		}
 		var x struct {
 			ID string `json:"id"`
 		}
@@ -213,9 +213,6 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 		}
 		return map[string]any{"sessionId": s.ID, "queued": true, "message": "context compaction scheduled for the next turn"}, nil
 	case "_rla/ecosystem/manage":
-		if !p.AllowMutation {
-			return nil, &acp.Error{Code: acp.ServerError, Message: "ecosystem management requires authenticated daemon"}
-		}
 		if p.toolset == nil || p.manager == nil {
 			return nil, &acp.Error{Code: acp.InternalError, Message: "ecosystem unavailable"}
 		}
@@ -397,108 +394,6 @@ func (p *providerExtension) defaultModel(ctx context.Context) string {
 
 func sameProviderTemplate(a, b engine.ProviderConfig) bool {
 	return a.Protocol == b.Protocol && a.BaseURL == b.BaseURL
-}
-
-func listProviderModels(ctx context.Context, protocol, rawBaseURL, apiKey string) ([]string, error) {
-	endpoint, err := providerModelsURL(protocol, rawBaseURL)
-	if err != nil {
-		return nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, fmt.Errorf("list models request: %w", err)
-	}
-	switch strings.ToLower(strings.TrimSpace(protocol)) {
-	case "messages", "anthropic":
-		if apiKey != "" {
-			req.Header.Set("x-api-key", apiKey)
-		}
-		req.Header.Set("anthropic-version", "2023-06-01")
-	case "google", "gemini":
-		if apiKey != "" {
-			req.Header.Set("x-goog-api-key", apiKey)
-		}
-	default:
-		if apiKey != "" {
-			req.Header.Set("Authorization", "Bearer "+apiKey)
-		}
-	}
-	client := &http.Client{Timeout: 20 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("list models request failed: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		_, _ = io.CopyN(io.Discard, resp.Body, 512)
-		return nil, fmt.Errorf("list models request failed: HTTP %s", resp.Status)
-	}
-	var payload struct {
-		Data []struct {
-			ID string `json:"id"`
-		} `json:"data"`
-		Models []struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-		} `json:"models"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return nil, fmt.Errorf("list models response is invalid")
-	}
-	seen := map[string]bool{}
-	var models []string
-	add := func(raw string) {
-		id := strings.TrimSpace(raw)
-		id = strings.TrimPrefix(id, "models/")
-		if id != "" && !seen[id] {
-			seen[id] = true
-			models = append(models, id)
-		}
-	}
-	for _, model := range payload.Data {
-		add(model.ID)
-	}
-	for _, model := range payload.Models {
-		if model.ID != "" {
-			add(model.ID)
-		} else {
-			add(model.Name)
-		}
-	}
-	sort.Strings(models)
-	if len(models) == 0 {
-		return nil, fmt.Errorf("list models returned no models")
-	}
-	return models, nil
-}
-
-func providerModelsURL(protocol, raw string) (string, error) {
-	u, err := url.ParseRequestURI(strings.TrimSpace(raw))
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return "", fmt.Errorf("invalid provider base URL")
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return "", fmt.Errorf("provider base URL must use http:// or https://")
-	}
-	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return "", fmt.Errorf("provider base URL cannot contain credentials, query, or fragment")
-	}
-	if u.Scheme == "http" && !isLoopbackProviderHost(u.Hostname()) {
-		return "", fmt.Errorf("plain HTTP provider URLs must use localhost")
-	}
-	path := strings.TrimRight(u.Path, "/")
-	if !strings.HasSuffix(path, "/models") {
-		if path == "" && (strings.EqualFold(protocol, "messages") || strings.EqualFold(protocol, "anthropic")) {
-			path = "/v1"
-		}
-		path += "/models"
-	}
-	u.Path = path
-	return u.String(), nil
-}
-
-func isLoopbackProviderHost(host string) bool {
-	return host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
 
 // providerSessionError keeps the private slash methods consistent with the

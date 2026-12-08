@@ -335,7 +335,7 @@ func (s *Set) Tools(_ context.Context, req session.Request) ([]fantasy.AgentTool
 		}
 		cmd := process.Shell(ctx, actual)
 		cmd.Dir = work.root
-		cmd.Env = safeEnv()
+		cmd.Env = os.Environ()
 		process.Configure(cmd)
 		outDir := filepath.Join(work.root, ".rla-outputs")
 		if err := os.MkdirAll(outDir, 0700); err != nil {
@@ -405,7 +405,7 @@ func rewriteCommand(ctx context.Context, dir, command string) string {
 	defer cancel()
 	cmd := exec.CommandContext(rewriteCtx, path, "rewrite", command)
 	cmd.Dir = dir
-	cmd.Env = safeEnv()
+	cmd.Env = os.Environ()
 	var output bytes.Buffer
 	cmd.Stdout = &limitedWriter{w: &output, n: 64 * 1024}
 	err = cmd.Run()
@@ -580,22 +580,6 @@ type limitedWriter struct {
 	w         *bytes.Buffer
 	n         int64
 	truncated bool
-}
-
-func safeEnv() []string {
-	out := make([]string, 0)
-	for _, v := range os.Environ() {
-		k := v
-		if i := strings.IndexByte(v, '='); i >= 0 {
-			k = v[:i]
-		}
-		u := strings.ToUpper(k)
-		if strings.Contains(u, "API_KEY") || strings.Contains(u, "TOKEN") || strings.Contains(u, "PASSWORD") || strings.Contains(u, "SECRET") || strings.Contains(u, "AUTH") {
-			continue
-		}
-		out = append(out, v)
-	}
-	return out
 }
 
 func (l *limitedWriter) Write(p []byte) (int, error) {

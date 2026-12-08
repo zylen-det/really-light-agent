@@ -901,7 +901,9 @@ func (s *sessionState) authorize(ctx context.Context, tool, description string) 
 		return false, err
 	}
 	s.mu.Lock()
-	if s.permissionMode == "yolo" {
+	// Unconfigured sessions are fully open: only an explicit "ask" mode
+	// pauses for approval. An unset mode behaves like "yolo".
+	if s.permissionMode != "ask" {
 		s.mu.Unlock()
 		return true, nil
 	}

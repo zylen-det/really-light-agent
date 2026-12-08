@@ -488,6 +488,9 @@ func TestPermissionReconnectAndCancel(t *testing.T) {
 	r := &gateRunner{started: make(chan struct{}), release: make(chan struct{}), authorize: make(chan struct{})}
 	m, _ := New(t.TempDir(), r)
 	s, _ := m.Create(".", "", "")
+	if err := m.SetPermissionMode(s.ID, "ask"); err != nil {
+		t.Fatal(err)
+	}
 	m.Submit(s.ID, "p", "ask", "")
 	<-r.started
 	deadline := time.Now().Add(time.Second)
@@ -512,6 +515,9 @@ func TestPermissionReconnectAndCancel(t *testing.T) {
 	r2 := &gateRunner{started: make(chan struct{}), release: make(chan struct{}), authorize: make(chan struct{})}
 	m.runner = r2
 	s, _ = m.Create(".", "", "")
+	if err := m.SetPermissionMode(s.ID, "ask"); err != nil {
+		t.Fatal(err)
+	}
 	m.Submit(s.ID, "c", "cancel", "")
 	<-r2.started
 	for {
