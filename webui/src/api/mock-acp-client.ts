@@ -114,7 +114,7 @@ export class MockAcpClient implements AcpClient {
   async resumeSession(request: ResumeSessionRequest): Promise<ResumeSessionResponse> {
     this.#activeSessionId = request.sessionId;
     this.#sessionOpen = true;
-    if (request.replayFrom?.type === "start" && request.sessionId === "auth") this.#replayDemo(request.sessionId);
+    if (request.replayFrom && request.sessionId === "auth") this.#replayDemo(request.sessionId);
     this.#emit({ type: "toast", message: request.replayFrom ? "session/resume · history replayed" : "session/resume" });
     return { configOptions: structuredClone(this.#configOptions) };
   }

@@ -5,6 +5,7 @@ import type {
   AgentInfo,
   CreateElicitationResponse,
   DeleteSessionRequest,
+  HistoryPage,
   InitializeRequest,
   InitializeResponse,
   ListSessionsRequest,
@@ -248,6 +249,10 @@ export class WebSocketAcpClient implements AcpClient {
     return this.#request("session/set_config_option", request);
   }
 
+  historyBefore(sessionId: string, before: number, limit = 80): Promise<HistoryPage> {
+    return this.#request<HistoryPage>("_rla/session/replay-before", { sessionId, before, limit });
+  }
+
   close() {
     this.#closedByUser = true;
     if (this.#reconnectTimer !== undefined) window.clearTimeout(this.#reconnectTimer);
@@ -347,7 +352,7 @@ export class WebSocketAcpClient implements AcpClient {
       for (const request of this.#resumed.values()) {
         if (socket.readyState !== WebSocket.OPEN) return;
         const id = this.#nextRequestId++;
-        const replay = { ...stripAgent(request), replayFrom: { type: "start" } };
+        const replay = { ...stripAgent(request), replayFrom: request.replayFrom ?? { type: "recent", limit: 80 } };
         const done = new Promise<void>((resolve, reject) => this.#pending.set(key(id), { resolve, reject }));
         socket.send(JSON.stringify({ jsonrpc: "2.0", id, method: "session/load", params: replay }));
         await done;

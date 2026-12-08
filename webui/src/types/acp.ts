@@ -151,6 +151,13 @@ export type AcpEvent =
 export type AcpEventListener = (event: AcpEvent) => void;
 export const requestIdKey = (requestId: RequestId) => `${typeof requestId}:${String(requestId)}`;
 
+export interface HistoryPage {
+  updates: UpdateSessionNotification["update"][];
+  oldest: number;
+  newest: number;
+  count: number;
+}
+
 /**
  * Transport-independent client boundary using ACP v2 request, response, and
  * notification payloads. Connection framing remains the adapter's concern.
@@ -159,6 +166,7 @@ export interface AcpClient {
   subscribe(listener: AcpEventListener): () => void;
   endpoint?(): Promise<string> | string;
   setEndpoint?(url: string): Promise<void> | void;
+  historyBefore?(sessionId: string, before: number, limit?: number): Promise<HistoryPage>;
   initialize(request: InitializeRequest): Promise<InitializeResponse>;
   listAgents(): Promise<{ agents: AgentInfo[] }>;
   listSessions(request?: ListSessionsRequest): Promise<ListSessionsResponse>;

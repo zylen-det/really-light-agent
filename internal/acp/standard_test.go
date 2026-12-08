@@ -3,6 +3,7 @@ package acp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"really-light-agent/internal/session"
 	"strings"
 	"testing"
@@ -281,5 +282,212 @@ func TestPermissionConfigOptionPersistsOnSession(t *testing.T) {
 	}
 	if snapshot.PermissionMode != "yolo" {
 		t.Fatalf("permission mode=%q", snapshot.PermissionMode)
+	}
+}
+
+func TestBuildSessionUpdateCarriesEventSeq(t *testing.T) {
+	_, update, ok := buildSessionUpdate(session.Event{Type: "message", Role: "user", Text: "hi", TurnID: "turn-1", Seq: 7}, 2, true)
+	if !ok {
+		t.Fatal("expected a user message update")
+	}
+	if update["seq"] != uint64(7) {
+		t.Fatalf("seq=%v", update["seq"])
+	}
+	if update["sessionUpdate"] != "user_message_chunk" {
+		t.Fatalf("update=%v", update)
+	}
+}
+
+func TestReplayBeforeReturnsMappedUpdates(t *testing.T) {
+	m, err := session.New(t.TempDir(), resumeRunner{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	snap, err := m.Create(t.TempDir(), "model", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := m.Submit(snap.ID, fmt.Sprintf("req-%d", i), fmt.Sprintf("prompt %d", i), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var entries []session.Entry
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if entries, err = m.History(snap.ID, 0, 0); err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) >= 3 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(entries) < 3 {
+		t.Fatalf("history did not settle: %d entries", len(entries))
+	}
+	newest := entries[len(entries)-1].Event().Seq
+	h := NewStandardHandler(m)
+	result, err := h.Handle(context.Background(), Request{Method: "_rla/session/replay-before", Params: raw(map[string]any{
+		"sessionId": snap.ID,
+		"before":    newest + 1,
+		"limit":     50,
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, ok := result.(map[string]any)
+	if !ok {
+		t.Fatalf("result type %T", result)
+	}
+	updates, _ := page["updates"].([]map[string]any)
+	if len(updates) == 0 {
+		t.Fatal("expected history updates")
+	}
+	first, _ := updates[0]["content"].(map[string]any)
+	if updates[0]["sessionUpdate"] != "user_message_chunk" || first["text"] != "prompt 0" {
+		t.Fatalf("first update=%v", updates[0])
+	}
+	if page["oldest"] != entries[0].Event().Seq {
+		t.Fatalf("oldest=%v want %d", page["oldest"], entries[0].Event().Seq)
+	}
+	for _, update := range updates {
+		if update["sessionUpdate"] == "usage_update" || update["sessionUpdate"] == "agent_turn_complete" {
+			t.Fatalf("unexpected historical update %v", update["sessionUpdate"])
+		}
+	}
+}
+
+func TestHistoryPageBeforeKeepsLeadingTurn(t *testing.T) {
+	m, err := session.New(t.TempDir(), resumeRunner{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	snap, err := m.Create(t.TempDir(), "model", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		if _, err := m.Submit(snap.ID, fmt.Sprintf("req-%d", i), fmt.Sprintf("prompt %d", i), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, err := historyPageBefore(m, snap.ID, 0, 2)
+	if err != nil || len(page) == 0 {
+		t.Fatalf("page len=%d err=%v", len(page), err)
+	}
+	first := page[0].Event()
+	prev, err := m.HistoryBefore(snap.ID, first.Seq, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prev) > 0 && prev[len(prev)-1].Event().TurnID == first.TurnID {
+		t.Fatalf("page starts mid-turn at seq %d", first.Seq)
+	}
+}
+
+func TestV2SessionLoadRecentReplaysTailOnly(t *testing.T) {
+	a, b := make(chan []byte, 64), make(chan []byte, 64)
+	serverWire := &memWire{in: a, out: b}
+	clientWire := &memWire{in: b, out: a}
+	m, err := session.New(t.TempDir(), resumeRunner{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	server := NewConn(serverWire, serverWire, nil)
+	server.SetHandler(NewStandardHandler(m))
+	updates := make(chan map[string]any, 64)
+	client := NewConn(clientWire, clientWire, nil)
+	client.SetHandler(HandlerFunc(func(_ context.Context, r Request) (any, error) {
+		if r.Method == "session/update" {
+			var params struct {
+				Update map[string]any `json:"update"`
+			}
+			if json.Unmarshal(r.Params, &params) == nil {
+				updates <- params.Update
+			}
+		}
+		return nil, nil
+	}))
+	go server.Serve(context.Background())
+	go client.Serve(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err = client.Call(ctx, "initialize", map[string]any{"protocolVersion": 2}); err != nil {
+		t.Fatal(err)
+	}
+	created, err := client.Call(ctx, "session/new", map[string]any{"cwd": t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result sessionCreateResult
+	createdJSON, _ := json.Marshal(created)
+	_ = json.Unmarshal(createdJSON, &result)
+	for i := 0; i < 4; i++ {
+		if _, err = client.Call(ctx, "session/prompt", map[string]any{"sessionId": result.SessionID, "prompt": fmt.Sprintf("prompt %d", i)}); err != nil {
+			t.Fatal(err)
+		}
+		waitForSessionState(t, updates, "idle")
+	}
+	for {
+		select {
+		case <-updates:
+		default:
+			goto drained
+		}
+	}
+drained:
+	if _, err = client.Call(ctx, "session/load", map[string]any{
+		"sessionId":  result.SessionID,
+		"replayFrom": map[string]any{"type": "recent", "limit": 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Notification handlers run concurrently, so collect updates in any order
+	// until the tail arrives rather than assuming wire order in this channel.
+	sawComplete, sawOld, sawTail := false, false, false
+	observe := func(update map[string]any) {
+		if update["sessionUpdate"] == "replay_complete" {
+			sawComplete = true
+			return
+		}
+		if update["sessionUpdate"] != "user_message_chunk" {
+			return
+		}
+		content, _ := update["content"].(map[string]any)
+		switch content["text"] {
+		case "prompt 0":
+			sawOld = true
+		case "prompt 3":
+			sawTail = true
+		}
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for !(sawComplete && sawTail) && time.Now().Before(deadline) {
+		select {
+		case update := <-updates:
+			observe(update)
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	// Let any updates dispatched just before replay_complete land.
+	time.Sleep(50 * time.Millisecond)
+	for {
+		select {
+		case update := <-updates:
+			observe(update)
+		default:
+			goto checked
+		}
+	}
+checked:
+	if sawOld {
+		t.Fatal("recent replay included an old turn")
+	}
+	if !sawTail {
+		t.Fatal("recent replay omitted the latest turn")
 	}
 }

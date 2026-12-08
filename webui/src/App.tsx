@@ -53,6 +53,11 @@ const decodeBase64 = (value: string) => {
   return Uint8Array.from(binary, (character) => character.charCodeAt(0));
 };
 
+// Initial session load replays only the tail; older turns are fetched when the
+// user scrolls above the loaded window.
+const recentReplayLimit = 80;
+const historyPageLimit = 80;
+
 const workspaceName = (cwd?: string) => cwd?.split("/").filter(Boolean).at(-1) ?? "workspace";
 
 export const App: Component<AppProps> = (props) => {
@@ -86,9 +91,16 @@ export const App: Component<AppProps> = (props) => {
   const terminalDecoders = new Map<string, TextDecoder>();
   const timelineKeys = new Set<string>();
   const messageSegments = new MessageSegments();
+  const historyMessageSegments = new MessageSegments();
   const userEchoes = new UserEchoes();
   let currentSessionId = "";
   let sessionOperationGeneration = 0;
+  let oldestLoadedSeq = 0;
+  let historyReady = false;
+  let historyLoading = false;
+  let historyExhausted = false;
+  let prependTimeline: ConversationItem[] | null = null;
+  let prependTimelineKeys: Set<string> | null = null;
   let conversationScroller: ConversationScroller | undefined;
   let composerElement!: HTMLElement;
   let composerResizeFrame: number | undefined;
@@ -121,16 +133,31 @@ export const App: Component<AppProps> = (props) => {
     setConfigOptions([]);
     terminalDecoders.clear();
     timelineKeys.clear();
+    oldestLoadedSeq = 0;
+    historyReady = false;
+    historyLoading = false;
+    historyExhausted = false;
+    prependTimeline = null;
+    prependTimelineKeys = null;
     messageSegments.reset();
+    historyMessageSegments.reset();
     userEchoes.reset();
   };
 
   const addTimelineItem = (kind: ConversationItem["kind"], id: string) => {
     const key = `${kind}:${id}`;
     if (timelineKeys.has(key)) return;
+    if (prependTimeline) {
+      if (prependTimelineKeys?.has(key)) return;
+      prependTimelineKeys?.add(key);
+      prependTimeline.push({ kind, id } as ConversationItem);
+      return;
+    }
     timelineKeys.add(key);
     setTimeline((current) => [...current, { kind, id } as ConversationItem]);
   };
+
+  const activeMessageSegments = () => prependTimeline ? historyMessageSegments : messageSegments;
 
   const textOfContent = (content: ContentBlock[] | undefined) => (content ?? [])
     .filter((block) => block.type === "text" && typeof (block as { text?: unknown }).text === "string")
@@ -138,7 +165,7 @@ export const App: Component<AppProps> = (props) => {
     .join("");
 
   const upsertMessage = (role: ChatMessage["role"], update: MessageUpdate | MessageChunk, append: boolean) => {
-    const messageId = messageSegments.message(role, update.messageId);
+    const messageId = activeMessageSegments().message(role, update.messageId);
     addTimelineItem("message", messageId);
     setMessages((current) => {
       const index = current.findIndex((message) => message.id === messageId);
@@ -171,7 +198,7 @@ export const App: Component<AppProps> = (props) => {
   };
 
   const upsertToolCall = (patch: ToolCallUpdate) => {
-    messageSegments.tool(patch.toolCallId);
+    activeMessageSegments().tool(patch.toolCallId);
     addTimelineItem("tool", patch.toolCallId);
     setToolCalls((current) => {
       const existing = current.find((toolCall) => toolCall.toolCallId === patch.toolCallId) ?? { toolCallId: patch.toolCallId };
@@ -192,7 +219,7 @@ export const App: Component<AppProps> = (props) => {
   };
 
   const appendToolContent = (chunk: ToolContentChunk) => {
-    messageSegments.tool(chunk.toolCallId);
+    activeMessageSegments().tool(chunk.toolCallId);
     addTimelineItem("tool", chunk.toolCallId);
     setToolCalls((current) => current.some((toolCall) => toolCall.toolCallId === chunk.toolCallId)
       ? current.map((toolCall) => toolCall.toolCallId === chunk.toolCallId
@@ -212,7 +239,13 @@ export const App: Component<AppProps> = (props) => {
     }
     if (sessionId !== currentSessionId) return;
 
+    const seq = (update as { seq?: unknown }).seq;
+    if (typeof seq === "number" && seq > 0 && (oldestLoadedSeq === 0 || seq < oldestLoadedSeq)) {
+      oldestLoadedSeq = seq;
+    }
+
     if (update.sessionUpdate === "replay_complete") {
+      historyReady = true;
       finishMessageStreaming();
       conversationScroller?.scrollToLatest("auto");
       window.requestAnimationFrame(() => conversationScroller?.scrollToLatest("auto"));
@@ -366,7 +399,7 @@ export const App: Component<AppProps> = (props) => {
       agentId: first.agentId,
       cwd: first.cwd,
       additionalDirectories: first.additionalDirectories,
-      replayFrom: { type: "start" },
+      replayFrom: { type: "recent", limit: recentReplayLimit },
     });
     if (operationGeneration !== sessionOperationGeneration || currentSessionId !== first.sessionId) return;
     finishMessageStreaming();
@@ -446,6 +479,45 @@ export const App: Component<AppProps> = (props) => {
   const activeSession = () => sessions().find((session) => session.sessionId === activeSessionId());
   const modeLabel = () => configSummary(configOptions());
 
+  const loadOlderMessages = () => {
+    if (!historyReady || historyLoading || historyExhausted) return;
+    if (typeof client.historyBefore !== "function") return;
+    const sessionId = currentSessionId;
+    if (!sessionId) return;
+    if (oldestLoadedSeq <= 1) {
+      historyExhausted = true;
+      return;
+    }
+    historyLoading = true;
+    void client.historyBefore(sessionId, oldestLoadedSeq, historyPageLimit).then((page) => {
+      if (sessionId !== currentSessionId) return;
+      if (!page || !Array.isArray(page.updates) || page.updates.length === 0 || !page.oldest) {
+        historyExhausted = true;
+        return;
+      }
+      const items: ConversationItem[] = [];
+      prependTimeline = items;
+      prependTimelineKeys = new Set<string>();
+      try {
+        for (const update of page.updates) applySessionUpdate(sessionId, update);
+      } finally {
+        prependTimeline = null;
+        prependTimelineKeys = null;
+      }
+      if (page.oldest > 0 && (oldestLoadedSeq === 0 || page.oldest < oldestLoadedSeq)) oldestLoadedSeq = page.oldest;
+      if (items.length > 0) {
+        for (const item of items) timelineKeys.add(`${item.kind}:${item.id}`);
+        setTimeline((current) => [...items, ...current]);
+      }
+      if (page.oldest <= 1) historyExhausted = true;
+    }).catch((error: unknown) => {
+      if (sessionId !== currentSessionId) return;
+      showToast(error instanceof Error ? error.message : "Unable to load earlier history");
+    }).finally(() => {
+      if (sessionId === currentSessionId) historyLoading = false;
+    });
+  };
+
   const selectSession = (session: SessionInfo) => {
     const operationGeneration = ++sessionOperationGeneration;
     setSidebarOpen(false);
@@ -464,7 +536,7 @@ export const App: Component<AppProps> = (props) => {
       agentId: session.agentId,
       cwd: session.cwd,
       additionalDirectories: session.additionalDirectories,
-      replayFrom: { type: "start" },
+      replayFrom: { type: "recent", limit: recentReplayLimit },
     }).then((response) => {
       if (operationGeneration !== sessionOperationGeneration || currentSessionId !== session.sessionId) return;
       finishMessageStreaming();
@@ -640,6 +712,7 @@ export const App: Component<AppProps> = (props) => {
           elicitations={elicitations()}
           onScrollerReady={(scroller) => { conversationScroller = scroller; }}
           onScrollStateChange={setShowScrollToBottom}
+          onLoadOlder={loadOlderMessages}
           onResolvePermission={resolvePermission}
           onRespondElicitation={respondElicitation}
         />

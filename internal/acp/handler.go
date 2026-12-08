@@ -42,7 +42,7 @@ func (h *RuntimeHandler) Handle(ctx context.Context, r Request) (any, error) {
 		}
 		if c := ConnFromContext(ctx); c != nil && c.ProtocolVersion() >= 2 {
 			switch r.Method {
-			case "session/new", "session/load", "session/resume", "session/list", "session/delete", "session/fork", "session/options", "session/set_config_option", "session/prompt", "_rla/session/prompt-images", "session/cancel", "session/resolve_permission", "session/permission_response":
+			case "session/new", "session/load", "session/resume", "session/list", "session/delete", "session/fork", "session/options", "session/set_config_option", "session/prompt", "_rla/session/prompt-images", "_rla/session/replay-before", "session/cancel", "session/resolve_permission", "session/permission_response":
 				return h.Standard.Handle(ctx, r)
 			}
 		}

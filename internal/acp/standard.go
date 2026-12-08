@@ -394,23 +394,38 @@ func (h *StandardHandler) Handle(ctx context.Context, r Request) (any, error) {
 			replay := exists && len(v) > 0 && string(v) != "null"
 			if replay {
 				var spec struct {
-					Type string `json:"type"`
+					Type  string `json:"type"`
+					Limit int    `json:"limit"`
 				}
-				if json.Unmarshal(v, &spec) != nil || spec.Type != "start" {
-					return nil, &Error{Code: InvalidParams, Message: "replayFrom must be {type:start}"}
+				if json.Unmarshal(v, &spec) != nil {
+					return nil, &Error{Code: InvalidParams, Message: "invalid replayFrom"}
 				}
-				after := uint64(0)
-				_, ch, closeFn, se := h.Manager.Subscribe(p.SessionID, after)
-				if se != nil {
-					return nil, se
+				switch spec.Type {
+				case "start":
+					after := uint64(0)
+					_, ch, closeFn, se := h.Manager.Subscribe(p.SessionID, after)
+					if se != nil {
+						return nil, se
+					}
+					// replayFrom:start means the client wants the complete durable
+					// transcript.  The subscription was intentionally opened at
+					// cursor zero above; passing snap.Seq here would discard every
+					// buffered history event because replayInitial treats its after
+					// argument as the event cursor.
+					first := h.replayInitial(ctx, p.SessionID, 0, ch)
+					go func() { defer closeFn(); h.forwardFrom(ctx, p.SessionID, snap.TurnID, ch, first, true, snap.Seq) }()
+				case "recent":
+					recent, ch, closeFn, se := h.Manager.SubscribeRecent(p.SessionID, spec.Limit)
+					if se != nil {
+						return nil, se
+					}
+					// Only the tail window is replayed; older turns are fetched on
+					// demand by the web UI as the user scrolls up.
+					first := h.replayInitial(ctx, p.SessionID, 0, ch)
+					go func() { defer closeFn(); h.forwardFrom(ctx, p.SessionID, recent.TurnID, ch, first, true, recent.Seq) }()
+				default:
+					return nil, &Error{Code: InvalidParams, Message: "replayFrom must be {type:start} or {type:recent,limit}"}
 				}
-				// replayFrom:start means the client wants the complete durable
-				// transcript.  The subscription was intentionally opened at
-				// cursor zero above; passing snap.Seq here would discard every
-				// buffered history event because replayInitial treats its after
-				// argument as the event cursor.
-				first := h.replayInitial(ctx, p.SessionID, 0, ch)
-				go func() { defer closeFn(); h.forwardFrom(ctx, p.SessionID, snap.TurnID, ch, first, true, snap.Seq) }()
 			} else {
 				if c := ConnFromContext(ctx); c != nil {
 					_ = c.Notify("session/update", map[string]any{"sessionId": p.SessionID, "update": map[string]any{"sessionUpdate": "state_update", "state": "idle"}})
@@ -441,6 +456,48 @@ func (h *StandardHandler) Handle(ctx context.Context, r Request) (any, error) {
 			return nil, sessionError(e, p.SessionID)
 		}
 		return map[string]any{}, nil
+	case "_rla/session/replay-before":
+		var p struct {
+			SessionID string `json:"sessionId"`
+			Before    uint64 `json:"before"`
+			Limit     int    `json:"limit"`
+		}
+		if e := json.Unmarshal(r.Params, &p); e != nil {
+			return nil, &Error{Code: InvalidParams, Message: e.Error()}
+		}
+		if p.SessionID == "" {
+			return nil, &Error{Code: InvalidParams, Message: "sessionId required"}
+		}
+		entries, e := historyPageBefore(h.Manager, p.SessionID, p.Before, p.Limit)
+		if e != nil {
+			return nil, sessionError(e, p.SessionID)
+		}
+		version := uint32(2)
+		if c := ConnFromContext(ctx); c != nil {
+			version = c.ProtocolVersion()
+		}
+		updates := make([]map[string]any, 0, len(entries))
+		var oldest, newest uint64
+		for _, entry := range entries {
+			ev := entry.Event()
+			// Historical usage snapshots must not overwrite the live context
+			// meter, and permissions are transcript records rather than prompts.
+			if ev.Type == "usage" || ev.Type == "permission" {
+				continue
+			}
+			_, update, ok := buildSessionUpdate(ev, version, true)
+			if !ok {
+				continue
+			}
+			updates = append(updates, update)
+			if oldest == 0 || ev.Seq < oldest {
+				oldest = ev.Seq
+			}
+			if ev.Seq > newest {
+				newest = ev.Seq
+			}
+		}
+		return map[string]any{"updates": updates, "oldest": oldest, "newest": newest, "count": len(updates)}, nil
 	case "session/resolve_permission", "session/permission_response":
 		var p struct {
 			SessionID, PermissionID string
@@ -746,15 +803,25 @@ func (h *StandardHandler) notifyWith(ctx context.Context, id string, ev session.
 	if allowClosed {
 		send = c.notifyClosed
 	}
+	method, update, ok := buildSessionUpdate(ev, c.ProtocolVersion(), replay)
+	if !ok {
+		return
+	}
+	_ = send(method, map[string]any{"sessionId": id, "update": update})
+}
+
+// buildSessionUpdate translates one session event to the ACP update payload.
+// It is shared by live forwarding and bounded history replay.
+func buildSessionUpdate(ev session.Event, protocolVersion uint32, replay bool) (string, map[string]any, bool) {
 	method := "session/update"
 	if ev.Type == "permission" {
 		method = "session/request_permission"
 	}
 	updateType := ev.Type
 	if ev.Type == "reasoning_start" || ev.Type == "reasoning_usage" || ev.Type == "reasoning_end" && !replay || ev.Type == "reasoning_delta" && replay {
-		return
+		return "", nil, false
 	}
-	if c.ProtocolVersion() >= 2 {
+	if protocolVersion >= 2 {
 		switch ev.Type {
 		case "reasoning_delta", "reasoning_end":
 			updateType = "agent_thought_chunk"
@@ -775,14 +842,14 @@ func (h *StandardHandler) notifyWith(ctx context.Context, id string, ev session.
 			// legacy agent_turn_complete discriminator is not in the v2
 			// SessionUpdate enum.
 			if replay {
-				return
+				return "", nil, false
 			}
 			updateType = "state_update"
 		case "usage":
 			updateType = "usage_update"
 		}
 	}
-	if c.ProtocolVersion() < 2 {
+	if protocolVersion < 2 {
 		if ev.Type == "reasoning_delta" || ev.Type == "reasoning_end" {
 			updateType = "agent_thought_chunk"
 		} else if ev.Type == "delta" || ev.Type == "text" {
@@ -790,12 +857,16 @@ func (h *StandardHandler) notifyWith(ctx context.Context, id string, ev session.
 		} else if ev.Type == "turn_end" {
 			updateType = "agent_turn_complete"
 		} else {
-			return
+			return "", nil, false
 		}
 	}
 	update := map[string]any{"sessionUpdate": updateType}
-	if updateType == "agent_turn_complete" && c.ProtocolVersion() < 2 {
-		return
+	if protocolVersion >= 2 && ev.Seq > 0 {
+		// Clients use the durable event cursor to page older history.
+		update["seq"] = ev.Seq
+	}
+	if updateType == "agent_turn_complete" && protocolVersion < 2 {
+		return "", nil, false
 	}
 	if updateType == "agent_message_chunk" || updateType == "agent_thought_chunk" || updateType == "user_message_chunk" {
 		update["content"] = map[string]any{"type": "text", "text": ev.Text}
@@ -858,7 +929,46 @@ func (h *StandardHandler) notifyWith(ctx context.Context, id string, ev session.
 			}
 		}
 	}
-	_ = send(method, map[string]any{"sessionId": id, "update": update})
+	return method, update, true
+}
+
+// historyPageBefore returns up to limit entries before the cursor, extending
+// the page backward so it starts at a turn boundary when possible. A page
+// boundary inside a turn would split assistant segments and tool call/result
+// groups across two independently rendered windows.
+func historyPageBefore(m *session.Manager, id string, before uint64, limit int) ([]session.Entry, error) {
+	entries, err := m.HistoryBefore(id, before, limit)
+	if err != nil || len(entries) == 0 {
+		return entries, err
+	}
+	turn := entries[0].Event().TurnID
+	if turn == "" {
+		return entries, nil
+	}
+	pageSize := limit
+	if pageSize <= 0 || pageSize > 500 {
+		pageSize = 200
+	}
+	for {
+		first := entries[0].Event()
+		prev, err := m.HistoryBefore(id, first.Seq, pageSize)
+		if err != nil || len(prev) == 0 {
+			return entries, err
+		}
+		start := len(prev)
+		for start > 0 && prev[start-1].Event().TurnID == turn {
+			start--
+		}
+		if start == len(prev) {
+			// The immediately preceding entry belongs to another turn, so the
+			// page already starts at a boundary.
+			return entries, nil
+		}
+		entries = append(append([]session.Entry(nil), prev[start:]...), entries...)
+		if start > 0 {
+			return entries, nil
+		}
+	}
 }
 
 func toolCallUpdate(ev session.Event) map[string]any {

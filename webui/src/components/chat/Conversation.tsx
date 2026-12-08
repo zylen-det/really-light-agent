@@ -46,6 +46,7 @@ interface ConversationProps {
   elicitations: readonly PendingElicitation[];
   onScrollerReady: (scroller: ConversationScroller) => void;
   onScrollStateChange: (showScrollToBottom: boolean) => void;
+  onLoadOlder?: () => void;
   onResolvePermission: (requestId: PendingPermission["requestId"], optionId: string) => void;
   onRespondElicitation: (requestId: PendingElicitation["requestId"], response: CreateElicitationResponse) => void;
 }
@@ -209,6 +210,7 @@ export const Conversation: Component<ConversationProps> = (props) => {
     if (atEnd) followingLatest = true;
     else if (instance.scrollDirection === "backward") followingLatest = false;
     props.onScrollStateChange(!followingLatest && !atEnd);
+    if (instance.scrollDirection === "backward" && (items[0]?.index ?? 1) <= 1) props.onLoadOlder?.();
   };
 
   const virtualizerOptions = (
@@ -418,8 +420,14 @@ export const Conversation: Component<ConversationProps> = (props) => {
     <main
       class="chat"
       ref={setChatRef}
-      onWheel={stopFollowingOnIntent}
-      onPointerDown={stopFollowingOnIntent}
+      onWheel={() => {
+        stopFollowingOnIntent();
+        if ((chatElement?.scrollTop ?? 1) <= 8) props.onLoadOlder?.();
+      }}
+      onPointerDown={() => {
+        stopFollowingOnIntent();
+        if ((chatElement?.scrollTop ?? 1) <= 8) props.onLoadOlder?.();
+      }}
       onTransitionRun={startDisclosureTransition}
       onTransitionEnd={finishDisclosureTransition}
       onTransitionCancel={finishDisclosureTransition}
