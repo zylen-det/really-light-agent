@@ -1189,7 +1189,7 @@ export const App: FC<AppProps> = ({ client }) => {
             sessionTitle={activeSession?.title ?? "Untitled session"}
             workspace={workspaceName(activeSession?.cwd)}
             usage={usage}
-            onOpenSessions={() => setSidebarOpen(true)}
+            onOpenSessions={() => setSidebarOpen((open) => !open)}
             onOpenUsage={() => setSheet("usage")}
             onOpenSettings={() => setSheet("session")}
           />

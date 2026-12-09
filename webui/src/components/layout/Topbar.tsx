@@ -31,7 +31,7 @@ export const Topbar: FC<TopbarProps> = ({
 }) => (
   <header className="topbar">
     <div className="top-left">
-      <button className="round" type="button" aria-label="Sessions" onClick={onOpenSessions}>
+      <button className="round sessions-btn" type="button" aria-label="Sessions" onClick={onOpenSessions}>
         <MenuIcon />
       </button>
       <div className="identity">

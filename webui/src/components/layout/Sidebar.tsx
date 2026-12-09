@@ -323,7 +323,7 @@ export const Sidebar: FC<SidebarProps> = ({
 
     const pointerDown = (event: PointerEvent) => {
       if (drag) return;
-      if (event.pointerType === "mouse" && event.button !== 0) return;
+      if (event.pointerType === "mouse" || !window.matchMedia("(pointer: coarse)").matches) return;
       const app = document.querySelector<HTMLElement>(".app");
       if (!app || isHorizontalScroller(event.target, app) || isBlockedInteractive(event.target)) return;
 

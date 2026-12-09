@@ -145,7 +145,7 @@ svg {
 /* ----- Topbar ----- */
 .topbar {
   position: fixed;
-  z-index: 30;
+  z-index: 45;
   inset: 0 0 auto;
   height: 76px;
   padding: 0 14px 8px;
@@ -160,6 +160,12 @@ svg {
   pointer-events: none;
 }
 .topbar > * {
+  pointer-events: auto;
+}
+.app.sidebar-open .topbar > * {
+  pointer-events: none;
+}
+.app.sidebar-open .topbar .sessions-btn {
   pointer-events: auto;
 }
 .top-left,
@@ -1640,13 +1646,8 @@ svg {
 .sidebar-shell.dragging {
   z-index: 50;
 }
-.sidebar-shell.open {
-  pointer-events: auto;
-}
-/* During drags only the drawer itself takes pointer events: flipping
-   pointer-events on the shell would recascade its whole subtree, since
-   pointer-events is inherited. (Document-level gesture listeners and
-   pointer capture are unaffected.) */
+/* During drags and open state only the drawer itself takes pointer events:
+   clicks outside the drawer fall through to .main-scrim and .sessions-btn. */
 .sidebar-shell.open .sidebar,
 .sidebar-shell.dragging .sidebar {
   pointer-events: auto;
