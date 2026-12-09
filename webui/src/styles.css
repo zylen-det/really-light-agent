@@ -1374,7 +1374,8 @@ svg {
     background 0.2s,
     border-color 0.2s;
 }
-.scroll-to-bottom.visible {
+.scroll-to-bottom.visible,
+.scroll-to-bottom:not(:disabled) {
   opacity: 1;
   visibility: visible;
   pointer-events: auto;

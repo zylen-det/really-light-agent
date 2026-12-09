@@ -1,5 +1,4 @@
-import { For, Show } from "solid-js";
-import type { Component } from "solid-js";
+import type { FC } from "react";
 import type { PendingPermission, ToolCallUpdate } from "../../types/acp";
 import { ShieldIcon } from "../Icons";
 
@@ -31,34 +30,40 @@ const resultLabel = (permission: PendingPermission) => {
   return "Resolved";
 };
 
-export const PermissionCard: Component<PermissionCardProps> = (props) => (
-  <div class={{ permission: true, resolved: Boolean(props.permission.response) }}>
-    <div class="permission-main">
-      <div class="permission-kicker"><ShieldIcon />Permission required</div>
-      <div class="permission-title">{props.permission.request.title}</div>
-      <Show when={props.permission.request.description}>
-        <div class="permission-desc">{props.permission.request.description}</div>
-      </Show>
-      <Show when={subjectDetail(props.permission)}>
-        <div class="command">{subjectDetail(props.permission)}</div>
-      </Show>
-    </div>
-    <Show when={!props.permission.response} fallback={
-      <div class="permission-resolved">{resultLabel(props.permission)} · session/request_permission resolved</div>
-    }>
-      <div class="permission-actions">
-        <For each={props.permission.request.options}>
-          {(option) => (
+export const PermissionCard: FC<PermissionCardProps> = ({ permission, onSelect }) => {
+  const detail = subjectDetail(permission);
+
+  return (
+    <div className={["permission", permission.response && "resolved"].filter(Boolean).join(" ")}>
+      <div className="permission-main">
+        <div className="permission-kicker">
+          <ShieldIcon />
+          Permission required
+        </div>
+        <div className="permission-title">{permission.request.title}</div>
+        {permission.request.description && (
+          <div className="permission-desc">{permission.request.description}</div>
+        )}
+        {detail && <div className="command">{detail}</div>}
+      </div>
+      {!permission.response ? (
+        <div className="permission-actions">
+          {permission.request.options.map((option) => (
             <button
-              class={option.kind.startsWith("allow") ? "allow" : "deny"}
+              key={option.optionId}
+              className={option.kind.startsWith("allow") ? "allow" : "deny"}
               type="button"
-              onClick={() => props.onSelect(option.optionId)}
+              onClick={() => onSelect(option.optionId)}
             >
               {option.name}
             </button>
-          )}
-        </For>
-      </div>
-    </Show>
-  </div>
-);
+          ))}
+        </div>
+      ) : (
+        <div className="permission-resolved">
+          {resultLabel(permission)} · session/request_permission resolved
+        </div>
+      )}
+    </div>
+  );
+};

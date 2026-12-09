@@ -1,82 +1,114 @@
-import { createSignal, Show, untrack } from "solid-js";
-import type { Component, Element } from "solid-js";
+import { useRef, useState } from "react";
+import type { FC, ReactNode } from "react";
 import { CheckIcon, ChevronIcon } from "../Icons";
 
 interface DisclosureProps {
   title: string;
-  meta: string | Element;
-  icon: Element;
+  meta: ReactNode;
+  icon: ReactNode;
   state?: "complete" | "running" | "failed";
   initiallyOpen?: boolean;
   onOpenChange?: (open: boolean) => void;
   onActivate?: () => void;
-  children: Element;
+  children: ReactNode;
   onExpand?: (element: HTMLElement) => void;
 }
 
-export const Disclosure: Component<DisclosureProps> = (props) => {
-  const [open, setOpen] = createSignal(untrack(() => props.initiallyOpen ?? false));
-  let root!: HTMLDivElement;
+export const Disclosure: FC<DisclosureProps> = ({
+  title,
+  meta,
+  icon,
+  state,
+  initiallyOpen = false,
+  onOpenChange,
+  onActivate,
+  children,
+  onExpand,
+}) => {
+  const [open, setOpen] = useState(initiallyOpen);
+  const rootRef = useRef<HTMLDivElement>(null);
 
   const toggle = () => {
-    if (props.onActivate) { props.onActivate(); return; }
-    const expanding = !open();
+    if (onActivate) {
+      onActivate();
+      return;
+    }
+    const expanding = !open;
     setOpen(expanding);
-    props.onOpenChange?.(expanding);
-    if (expanding) props.onExpand?.(root);
+    onOpenChange?.(expanding);
+    if (expanding && rootRef.current) onExpand?.(rootRef.current);
   };
 
   return (
-    <div ref={root} class={{ disclosure: true, open: open() }}>
-      <button class="disc-head" type="button" aria-expanded={open() ? "true" : "false"} onClick={toggle}>
-        <div class="disc-icon">{props.icon}</div>
-        <div class="disc-copy">
-          <div class="disc-title">{props.title}</div>
-          <div class="disc-meta">
-            {props.meta}
-            <Show when={props.state}><span aria-hidden="true">·</span></Show>
-            <Show when={props.state === "complete"}><span class="status-ok" aria-label="Complete"><CheckIcon /></span></Show>
-            <Show when={props.state === "running"}><span class="status-spin" aria-label="Pending" /></Show>
-            <Show when={props.state === "failed"}><span class="status-fail" aria-label="Failed">×</span></Show>
+    <div ref={rootRef} className={["disclosure", open && "open"].filter(Boolean).join(" ")}>
+      <button
+        className="disc-head"
+        type="button"
+        aria-expanded={open ? "true" : "false"}
+        onClick={toggle}
+      >
+        <div className="disc-icon">{icon}</div>
+        <div className="disc-copy">
+          <div className="disc-title">{title}</div>
+          <div className="disc-meta">
+            {meta}
+            {state && <span aria-hidden="true">·</span>}
+            {state === "complete" && (
+              <span className="status-ok" aria-label="Complete">
+                <CheckIcon />
+              </span>
+            )}
+            {state === "running" && <span className="status-spin" aria-label="Pending" />}
+            {state === "failed" && (
+              <span className="status-fail" aria-label="Failed">
+                ×
+              </span>
+            )}
           </div>
         </div>
-        <span class="direction-arrow tool-arrow"><ChevronIcon /></span>
+        <span className="direction-arrow tool-arrow">
+          <ChevronIcon />
+        </span>
       </button>
-      <div class="disc-panel"><div class="disc-clip"><div class="disc-content">{props.children}</div></div></div>
+      <div className="disc-panel">
+        <div className="disc-clip">
+          <div className="disc-content">{children}</div>
+        </div>
+      </div>
     </div>
   );
 };
 
 interface ThinkingProps {
   title: string;
-  children: Element;
+  children: ReactNode;
   onExpand?: (element: HTMLElement) => void;
 }
 
-export const Thinking: Component<ThinkingProps> = (props) => {
-  const [open, setOpen] = createSignal(false);
-  let root!: HTMLDivElement;
+export const Thinking: FC<ThinkingProps> = ({ title, children, onExpand }) => {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
 
   const toggle = () => {
-    const expanding = !open();
+    const expanding = !open;
     setOpen(expanding);
-    if (expanding) props.onExpand?.(root);
+    if (expanding && rootRef.current) onExpand?.(rootRef.current);
   };
 
   return (
-    <div ref={root} class={{ thinking: true, open: open() }}>
+    <div ref={rootRef} className={["thinking", open && "open"].filter(Boolean).join(" ")}>
       <button
-        class="thinking-summary"
+        className="thinking-summary"
         type="button"
-        aria-expanded={open() ? "true" : "false"}
+        aria-expanded={open ? "true" : "false"}
         onClick={toggle}
       >
-        {props.title}
-        <span class="direction-arrow thinking-arrow" aria-hidden="true" />
+        {title}
+        <span className="direction-arrow thinking-arrow" aria-hidden="true" />
       </button>
-      <div class="thinking-panel">
-        <div class="thinking-clip">
-          <div class="thinking-body">{props.children}</div>
+      <div className="thinking-panel">
+        <div className="thinking-clip">
+          <div className="thinking-body">{children}</div>
         </div>
       </div>
     </div>

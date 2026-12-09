@@ -1,13 +1,6 @@
-import { createEffect, createMemo, createSignal, For, Match, onCleanup, onSettled, Show, Switch } from "solid-js";
-import type { Accessor, Component, Setter } from "solid-js";
-import {
-  elementScroll,
-  measureElement as measureVirtualElement,
-  observeElementOffset,
-  observeElementRect,
-  Virtualizer,
-} from "@tanstack/virtual-core";
-import type { VirtualItem } from "@tanstack/virtual-core";
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { FC } from "react";
+import { MessagePrimitive, ThreadPrimitive, useAuiState } from "@assistant-ui/react";
 import { gsap } from "gsap";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
@@ -17,7 +10,6 @@ import type {
   AgentState,
   ChatMessage,
   ContentBlock,
-  ConversationItem,
   CreateElicitationResponse,
   PendingElicitation,
   PendingPermission,
@@ -25,7 +17,7 @@ import type {
   TerminalView,
   ToolCallUpdate,
 } from "../../types/acp";
-import { CheckIcon, FileIcon } from "../Icons";
+import { CheckIcon, DownIcon, FileIcon } from "../Icons";
 import { AgentErrorCard } from "./AgentErrorCard";
 import { Thinking } from "./Disclosure";
 import { ElicitationCard } from "./ElicitationCard";
@@ -34,61 +26,6 @@ import { PlanCard } from "./PlanCard";
 import { ToolActivity } from "./ToolActivity";
 import { BottomSheet } from "../layout/BottomSheet";
 
-interface ConversationProps {
-  timeline: readonly ConversationItem[];
-  agentState: AgentState;
-  messages: readonly ChatMessage[];
-  errors: readonly AgentError[];
-  plans: readonly PlanView[];
-  toolCalls: readonly ToolCallUpdate[];
-  terminals: readonly TerminalView[];
-  permissions: readonly PendingPermission[];
-  elicitations: readonly PendingElicitation[];
-  onScrollerReady: (scroller: ConversationScroller) => void;
-  onScrollStateChange: (showScrollToBottom: boolean) => void;
-  onLoadOlder?: () => void;
-  onResolvePermission: (requestId: PendingPermission["requestId"], optionId: string) => void;
-  onRespondElicitation: (requestId: PendingElicitation["requestId"], response: CreateElicitationResponse) => void;
-}
-
-export interface ConversationScroller {
-  scrollToLatest: (behavior?: "auto" | "smooth") => void;
-  reset: () => void;
-  syncLayout: () => void;
-}
-
-type ConversationRow =
-  | { kind: "date"; key: string }
-  | { kind: "timeline"; key: string; item: ConversationItem }
-  | { kind: "elicitation"; key: string; elicitation: PendingElicitation }
-  | { kind: "typing"; key: string };
-
-type RenderedVirtualRow = {
-  key: VirtualItem["key"];
-  index: Accessor<number>;
-  setIndex: Setter<number>;
-};
-
-const contentText = (block: ContentBlock) => block.type === "text" && "text" in block ? String(block.text) : undefined;
-const resourceLink = (block: ContentBlock) => block.type === "resource_link" && "uri" in block && "name" in block ? block : undefined;
-type RenderBlock = { kind: "text"; text: string } | { kind: "resource"; block: ContentBlock } | { kind: "image"; data: string; mimeType: string };
-
-const renderBlocks = (content: readonly ContentBlock[]) => content.reduce<RenderBlock[]>((blocks, block) => {
-  const text = contentText(block);
-  if (text !== undefined) {
-    const previous = blocks.at(-1);
-    if (previous?.kind === "text") previous.text += text;
-    else blocks.push({ kind: "text", text });
-  } else if (block.type === "image" && "data" in block && typeof block.data === "string" && "mimeType" in block && typeof block.mimeType === "string" && ["image/png", "image/jpeg", "image/gif", "image/webp"].includes(block.mimeType)) {
-    blocks.push({ kind: "image", data: block.data, mimeType: block.mimeType });
-  } else if (resourceLink(block)) {
-    blocks.push({ kind: "resource", block });
-  }
-  return blocks;
-}, []);
-
-// marked is framework-agnostic (solid-markdown only supports Solid v1 runtime).
-// DOMPurify strips any raw HTML / scripts from agent output; links open in a new tab.
 marked.setOptions({ gfm: true, breaks: true });
 DOMPurify.addHook("afterSanitizeAttributes", (node) => {
   if (node.tagName === "A") {
@@ -97,245 +34,276 @@ DOMPurify.addHook("afterSanitizeAttributes", (node) => {
   }
 });
 
-const MarkdownText: Component<{ text: string; streaming?: boolean }> = (props) => {
-  const html = createMemo(() => DOMPurify.sanitize(marked.parse(props.text, { async: false }) as string));
+const MarkdownText: FC<{ text: string; streaming?: boolean }> = ({ text, streaming }) => {
+  const html = useMemo(
+    () => DOMPurify.sanitize(marked.parse(text, { async: false }) as string),
+    [text],
+  );
   return (
-    <div class={["md", { "stream-cursor": Boolean(props.streaming) }]} innerHTML={html()} />
+    <div
+      className={["md", streaming && "stream-cursor"].filter(Boolean).join(" ")}
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
   );
 };
 
-const MessageContent: Component<{ message: ChatMessage }> = (props) => (
-  <For each={renderBlocks(props.message.content)}>
-    {(block) => (
-      <Show when={block.kind === "image" ? block : undefined} keyed fallback={<Show when={block.kind === "resource" ? resourceLink(block.block) : undefined} keyed fallback={
-        <Show
-          when={props.message.role === "user"}
-          fallback={<MarkdownText text={block.kind === "text" ? block.text : ""} streaming={props.message.streaming} />}
-        >
-          <p class={{ "stream-cursor": Boolean(props.message.streaming) }} style={{ "white-space": "pre-wrap" }}>
-            {block.kind === "text" ? block.text : ""}
-          </p>
-        </Show>
-      }>
-        {(resource) => (
-          <div class={props.message.role === "user" ? "attach-inline" : "result-area"}>
-            <div class={props.message.role === "user" ? "file-pill" : "resource"}>
-              <div class={props.message.role === "user" ? "file-icon" : "resource-icon"}><FileIcon /></div>
-              <div>
-                <div class={props.message.role === "user" ? "file-name" : "resource-name"}>{String(resource.name)}</div>
-                <div class={props.message.role === "user" ? "file-meta" : "resource-meta"}>
-                  {resource.mimeType ?? "Resource"}{typeof resource.size === "number" ? ` · ${(resource.size / 1000).toFixed(1)} KB` : resource.title ? ` · ${resource.title}` : ""}
-                </div>
-              </div>
-              <Show when={props.message.role !== "user"}><span class="resource-check"><CheckIcon /></span></Show>
-            </div>
-          </div>
-        )}
-      </Show>}>
-        {(image) => <img class="attachment-image" src={`data:${image.mimeType};base64,${image.data}`} alt="Attached image" />}
-      </Show>
-    )}
-  </For>
+interface ConversationDataContextValue {
+  messages: readonly ChatMessage[];
+  errors: readonly AgentError[];
+  plans: readonly PlanView[];
+  toolCalls: readonly ToolCallUpdate[];
+  terminals: readonly TerminalView[];
+  permissions: readonly PendingPermission[];
+  elicitations: readonly PendingElicitation[];
+  expandedToolCalls: Set<string>;
+  onExpandElement: (target: HTMLElement) => void;
+  onOpenMobileTool: (toolCallId: string) => void;
+  onResolvePermission: (requestId: PendingPermission["requestId"], optionId: string) => void;
+  onRespondElicitation: (
+    requestId: PendingElicitation["requestId"],
+    response: CreateElicitationResponse,
+  ) => void;
+}
+
+const ConversationDataContext = createContext<ConversationDataContextValue | null>(null);
+
+const useConversationData = () => {
+  const ctx = useContext(ConversationDataContext);
+  if (!ctx) throw new Error("Missing ConversationDataContext");
+  return ctx;
+};
+
+type ResourceBlock = Extract<ContentBlock, { type: "resource_link" }>;
+
+const ResourcePill: FC<{ role: "user" | "assistant" | "thought"; resource: ResourceBlock }> = ({
+  role,
+  resource,
+}) => (
+  <div className={role === "user" ? "attach-inline" : "result-area"}>
+    <div className={role === "user" ? "file-pill" : "resource"}>
+      <div className={role === "user" ? "file-icon" : "resource-icon"}>
+        <FileIcon />
+      </div>
+      <div>
+        <div className={role === "user" ? "file-name" : "resource-name"}>
+          {String(resource.name)}
+        </div>
+        <div className={role === "user" ? "file-meta" : "resource-meta"}>
+          {resource.mimeType ?? "Resource"}
+          {typeof resource.size === "number"
+            ? ` · ${(resource.size / 1000).toFixed(1)} KB`
+            : resource.title
+              ? ` · ${resource.title}`
+              : ""}
+        </div>
+      </div>
+      {role !== "user" && (
+        <span className="resource-check">
+          <CheckIcon />
+        </span>
+      )}
+    </div>
+  </div>
 );
 
-export const Conversation: Component<ConversationProps> = (props) => {
-  let chatElement: HTMLElement | undefined;
-  let expansionScrollTween: gsap.core.Tween | undefined;
-  let followingLatest = true;
-  const expandedToolCalls = new Set<string>();
-  const [sheetToolId, setSheetToolId] = createSignal<string>();
-  const sheetTool = () => props.toolCalls.find((tool) => tool.toolCallId === sheetToolId());
+const ConversationMessage: FC = () => {
+  const data = useConversationData();
+  const role = useAuiState((s) => s.message.role);
+  const status = useAuiState((s) => s.message.status);
+  const isStreaming = status?.type === "running";
 
-  const rows = createMemo<ConversationRow[]>(() => {
-    const conversationRows: ConversationRow[] = [
-      { kind: "date", key: "session-date" },
-      ...props.timeline.map((item) => ({
-        kind: "timeline" as const,
-        key: `timeline:${item.kind}:${item.id}`,
-        item,
-      })),
-      ...props.elicitations
-        .filter((candidate) => !("sessionId" in candidate.request))
-        .map((elicitation) => ({
-          kind: "elicitation" as const,
-          key: `global-elicitation:${requestIdKey(elicitation.requestId)}`,
-          elicitation,
-        })),
-    ];
-    if (props.agentState === "running" && !props.messages.some((message) => message.streaming)) {
-      conversationRows.push({ kind: "typing", key: "agent-typing" });
-    }
-    return conversationRows;
-  });
+  return (
+    <MessagePrimitive.Root className={["message", role === "user" && "user"].filter(Boolean).join(" ")}>
+      <div className={role === "user" ? "user-bubble" : "assistant"}>
+        <MessagePrimitive.Parts>
+          {({ part }) => {
+            if (part.type === "text") {
+              if (role === "user") {
+                return (
+                  <p
+                    className={isStreaming ? "stream-cursor" : undefined}
+                    style={{ whiteSpace: "pre-wrap" }}
+                  >
+                    {part.text}
+                  </p>
+                );
+              }
+              return <MarkdownText text={part.text} streaming={isStreaming} />;
+            }
 
-  const [scrollElement, setScrollElement] = createSignal<HTMLElement>();
-  const [renderedRows, setRenderedRows] = createSignal<RenderedVirtualRow[]>([]);
-  const virtualRowsByKey = new Map<VirtualItem["key"], RenderedVirtualRow>();
-  const animatingVirtualRows = new WeakSet<HTMLDivElement>();
-  const [paddingBefore, setPaddingBefore] = createSignal(0);
-  const [paddingAfter, setPaddingAfter] = createSignal(0);
+            if (part.type === "reasoning") {
+              return (
+                <Thinking title="Agent thought" onExpand={data.onExpandElement}>
+                  <MarkdownText text={part.text} streaming={isStreaming} />
+                </Thinking>
+              );
+            }
 
-  const syncVirtualState = (instance: Virtualizer<HTMLElement, HTMLDivElement>) => {
-    instance._willUpdate();
-    const items = instance.getVirtualItems();
-    const nextRows = items.map((item) => {
-      let rendered = virtualRowsByKey.get(item.key);
-      if (!rendered) {
-        const [index, setIndex] = createSignal(item.index);
-        rendered = { key: item.key, index, setIndex };
-        virtualRowsByKey.set(item.key, rendered);
-      } else {
-        rendered.setIndex(item.index);
-      }
-      return rendered;
-    });
+            if (part.type === "image") {
+              return <img className="attachment-image" src={part.image} alt="Attached image" />;
+            }
 
-    // Only the mounted range is virtualized. Rows inside that range remain in
-    // normal document flow, so expanding content moves its siblings through
-    // native layout instead of a ResizeObserver -> JS `top` update each frame.
-    const first = items[0];
-    const last = items.at(-1);
-    setPaddingBefore(first?.start ?? 0);
-    setPaddingAfter(last ? Math.max(0, instance.getTotalSize() - last.end) : 0);
-    setRenderedRows((current) => current.length === nextRows.length && current.every((row, index) => row === nextRows[index])
-      ? current
-      : nextRows);
+            if (part.type === "data") {
+              const payload = part.data as Record<string, unknown>;
+              if (part.name === "acp-resource") {
+                return (
+                  <ResourcePill
+                    role={payload.role as "user" | "assistant" | "thought"}
+                    resource={payload.resource as ResourceBlock}
+                  />
+                );
+              }
+              if (part.name === "acp-tool") {
+                const toolCall = data.toolCalls.find(
+                  (candidate) => candidate.toolCallId === payload.toolCallId,
+                );
+                if (!toolCall) return null;
+                return (
+                  <ToolActivity
+                    toolCalls={[toolCall]}
+                    terminals={data.terminals}
+                    onExpand={data.onExpandElement}
+                    onOpenMobile={data.onOpenMobileTool}
+                    isOpen={(id) => data.expandedToolCalls.has(id)}
+                    onOpenChange={(id, open) => {
+                      if (open) data.expandedToolCalls.add(id);
+                      else data.expandedToolCalls.delete(id);
+                    }}
+                  />
+                );
+              }
+              if (part.name === "acp-plan") {
+                const plan = data.plans.find((candidate) => candidate.planId === payload.planId);
+                if (!plan) return null;
+                return <PlanCard entries={plan.entries} />;
+              }
+              if (part.name === "acp-permission") {
+                const permission = data.permissions.find(
+                  (candidate) => requestIdKey(candidate.requestId) === payload.key,
+                );
+                if (!permission) return null;
+                return (
+                  <PermissionCard
+                    permission={permission}
+                    onSelect={(optionId) =>
+                      data.onResolvePermission(permission.requestId, optionId)
+                    }
+                  />
+                );
+              }
+              if (part.name === "acp-elicitation") {
+                const elicitation = data.elicitations.find(
+                  (candidate) => requestIdKey(candidate.requestId) === payload.key,
+                );
+                if (!elicitation) return null;
+                return (
+                  <ElicitationCard
+                    elicitation={elicitation}
+                    onRespond={(response) =>
+                      data.onRespondElicitation(elicitation.requestId, response)
+                    }
+                  />
+                );
+              }
+              if (part.name === "acp-error") {
+                const error = data.errors.find((candidate) => candidate.errorId === payload.errorId);
+                if (!error) return null;
+                return <AgentErrorCard error={error} />;
+              }
+            }
 
-    const visibleKeys = new Set(nextRows.map((row) => row.key));
-    for (const key of virtualRowsByKey.keys()) {
-      if (!visibleKeys.has(key)) virtualRowsByKey.delete(key);
-    }
-
-    const atEnd = instance.isAtEnd(24);
-    if (atEnd) followingLatest = true;
-    else if (instance.scrollDirection === "backward") followingLatest = false;
-    props.onScrollStateChange(!followingLatest && !atEnd);
-    if (instance.scrollDirection === "backward" && (items[0]?.index ?? 1) <= 1) props.onLoadOlder?.();
-  };
-
-  const virtualizerOptions = (
-    currentRows: readonly ConversationRow[],
-    currentScrollElement?: HTMLElement,
-  ) => ({
-    count: currentRows.length,
-    getScrollElement: () => currentScrollElement ?? null,
-    estimateSize: (index: number) => {
-      const row = currentRows[index];
-      if (row?.kind === "date") return 66;
-      if (row?.kind === "typing") return 48;
-      if (row?.kind === "timeline" && row.item.kind === "tool") return 72;
-      return 112;
-    },
-    getItemKey: (index: number) => currentRows[index]?.key ?? index,
-    // When virtualization is enabled after the user has already scrolled,
-    // preserve the viewport's current position instead of letting the
-    // virtualizer's default initial offset reset it to the top.
-    initialOffset: () => currentScrollElement?.scrollTop ?? 0,
-    overscan: 4,
-    anchorTo: "end" as const,
-    followOnAppend: "auto" as const,
-    scrollEndThreshold: 24,
-    shouldAdjustScrollPositionOnItemSizeChange: (_item: VirtualItem, _delta: number, instance: Virtualizer<HTMLElement, HTMLDivElement>) => {
-      const viewportHeight = instance.scrollRect?.height ?? 0;
-      const scrollOffset = instance.scrollOffset ?? 0;
-      const remainingDistance = instance.getTotalSize() - (scrollOffset + viewportHeight);
-      return remainingDistance > 24;
-    },
-    useAnimationFrameWithResizeObserver: true,
-    measureElement: (
-      element: HTMLDivElement,
-      entry: ResizeObserverEntry | undefined,
-      instance: Virtualizer<HTMLElement, HTMLDivElement>,
-    ) => {
-      if (entry && animatingVirtualRows.has(element)) {
-        const index = instance.indexFromElement(element);
-        const key = instance.options.getItemKey(index);
-        const cached = instance.itemSizeCache.get(key);
-        if (cached !== undefined) return cached;
-      }
-      return measureVirtualElement(element, entry, instance);
-    },
-    paddingStart: 37,
-    observeElementRect,
-    observeElementOffset,
-    scrollToFn: elementScroll,
-    onChange: syncVirtualState,
-  });
-
-  const rowVirtualizer = new Virtualizer<HTMLElement, HTMLDivElement>(virtualizerOptions([]));
-
-  createEffect(
-    () => [rows(), scrollElement()] as const,
-    ([currentRows, currentScrollElement]) => {
-      rowVirtualizer.setOptions(virtualizerOptions(currentRows, currentScrollElement));
-      syncVirtualState(rowVirtualizer);
-    },
+            return null;
+          }}
+        </MessagePrimitive.Parts>
+      </div>
+    </MessagePrimitive.Root>
   );
+};
 
-  const cleanupVirtualizer = rowVirtualizer._didMount();
-  onCleanup(cleanupVirtualizer);
+const ScrollToBottomButton: FC = () => (
+  <ThreadPrimitive.ScrollToBottom
+    behavior="smooth"
+    className="scroll-to-bottom"
+    aria-label="Go to latest message"
+  >
+    <DownIcon />
+  </ThreadPrimitive.ScrollToBottom>
+);
 
-  const scrollToLatest = (behavior: "auto" | "smooth" = "smooth") => {
-    followingLatest = true;
-    props.onScrollStateChange(false);
-    onSettled(() => rowVirtualizer.scrollToEnd({ behavior }));
-  };
+export interface ConversationScroller {
+  scrollToLatest: (behavior?: "auto" | "smooth") => void;
+  reset: () => void;
+  syncLayout: () => void;
+}
 
-  const reset = () => {
-    expandedToolCalls.clear();
-    setSheetToolId(undefined);
-    followingLatest = true;
-    props.onScrollStateChange(false);
-    onSettled(() => rowVirtualizer.scrollToOffset(0, { behavior: "auto" }));
-  };
+interface ConversationProps {
+  agentState: AgentState;
+  snapToken: number;
+  messages: readonly ChatMessage[];
+  errors: readonly AgentError[];
+  plans: readonly PlanView[];
+  toolCalls: readonly ToolCallUpdate[];
+  terminals: readonly TerminalView[];
+  permissions: readonly PendingPermission[];
+  elicitations: readonly PendingElicitation[];
+  onScrollerReady: (scroller: ConversationScroller) => void;
+  onLoadOlder?: () => void;
+  onResolvePermission: (requestId: PendingPermission["requestId"], optionId: string) => void;
+  onRespondElicitation: (
+    requestId: PendingElicitation["requestId"],
+    response: CreateElicitationResponse,
+  ) => void;
+}
 
-  const syncLayout = () => {
-    if (followingLatest) scrollToLatest("auto");
-  };
+export const Conversation: FC<ConversationProps> = ({
+  agentState,
+  snapToken,
+  messages,
+  errors,
+  plans,
+  toolCalls,
+  terminals,
+  permissions,
+  elicitations,
+  onScrollerReady,
+  onLoadOlder,
+  onResolvePermission,
+  onRespondElicitation,
+}) => {
+  const chatRef = useRef<HTMLDivElement>(null);
+  const expansionScrollTweenRef = useRef<gsap.core.Tween | undefined>(undefined);
+  const expandedToolCallsRef = useRef(new Set<string>());
+  const scrollAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
+  const [sheetToolId, setSheetToolId] = useState<string>();
+  const sheetTool = toolCalls.find((tool) => tool.toolCallId === sheetToolId);
 
-  const setChatRef = (element: HTMLElement) => {
-    chatElement = element;
-    setScrollElement(element);
-    props.onScrollerReady({ scrollToLatest, reset, syncLayout });
-  };
+  useLayoutEffect(() => {
+    const el = chatRef.current;
+    if (!el || snapToken === 0) return;
+    scrollAnchorRef.current = null;
+    el.scrollTop = el.scrollHeight;
+  }, [snapToken]);
 
-  const stopFollowingOnIntent = () => {
-    if (rowVirtualizer.isAtEnd(24)) return;
-    followingLatest = false;
-    rowVirtualizer.scrollToOffset(rowVirtualizer.scrollOffset ?? 0, { behavior: "auto" });
-    props.onScrollStateChange(true);
-  };
-
-  const disclosureTransitionRow = (event: TransitionEvent) => {
-    if (event.propertyName !== "grid-template-rows" || !(event.target instanceof HTMLElement)) return;
-    if (!event.target.matches(".disc-panel, .thinking-panel")) return;
-    return event.target.closest<HTMLDivElement>(".virtual-row") ?? undefined;
-  };
-
-  const startDisclosureTransition = (event: TransitionEvent) => {
-    const row = disclosureTransitionRow(event);
-    if (row) animatingVirtualRows.add(row);
-  };
-
-  const finishDisclosureTransition = (event: TransitionEvent) => {
-    const row = disclosureTransitionRow(event);
-    if (!row) return;
-    animatingVirtualRows.delete(row);
-    const index = Number(row.dataset.index);
-    if (row.isConnected && Number.isInteger(index)) {
-      rowVirtualizer.resizeItem(index, row.getBoundingClientRect().height);
+  useLayoutEffect(() => {
+    const el = chatRef.current;
+    const anchor = scrollAnchorRef.current;
+    if (!el || !anchor) return;
+    const delta = el.scrollHeight - anchor.scrollHeight;
+    if (delta > 0) {
+      el.scrollTop = anchor.scrollTop + delta;
+      scrollAnchorRef.current = null;
     }
-  };
+  });
 
   const finishExpansionScroll = () => {
-    chatElement?.classList.remove("syncing-expansion");
-    expansionScrollTween = undefined;
+    chatRef.current?.classList.remove("syncing-expansion");
+    expansionScrollTweenRef.current = undefined;
   };
 
   const revealExpandedContent = (target: HTMLElement) => {
-    expansionScrollTween?.kill();
+    expansionScrollTweenRef.current?.kill();
     finishExpansionScroll();
-    const scrollElement = chatElement;
+    const scrollElement = chatRef.current;
     if (!scrollElement) return;
 
     const panel = target.querySelector<HTMLElement>(".disc-panel, .thinking-panel");
@@ -349,13 +317,16 @@ export const Conversation: Component<ConversationProps> = (props) => {
     const finalOverflow = target.getBoundingClientRect().bottom + expandedBy - visibleBottom;
     if (finalOverflow <= 0) return;
 
-    const futureMaxScrollTop = Math.max(0, scrollElement.scrollHeight + expandedBy - scrollElement.clientHeight);
+    const futureMaxScrollTop = Math.max(
+      0,
+      scrollElement.scrollHeight + expandedBy - scrollElement.clientHeight,
+    );
     const destination = Math.min(futureMaxScrollTop, scrollElement.scrollTop + finalOverflow);
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const duration = reducedMotion ? 0.01 : target.classList.contains("thinking") ? 0.34 : 0.42;
 
     scrollElement.classList.add("syncing-expansion");
-    expansionScrollTween = gsap.to(scrollElement, {
+    expansionScrollTweenRef.current = gsap.to(scrollElement, {
       scrollTop: destination,
       duration,
       ease: "power3.out",
@@ -365,122 +336,121 @@ export const Conversation: Component<ConversationProps> = (props) => {
     });
   };
 
-  const renderTimelineItem = (item: ConversationItem) => {
-    const message = () => props.messages.find((candidate) => candidate.id === item.id);
-    const error = () => props.errors.find((candidate) => candidate.errorId === item.id);
-    const plan = () => props.plans.find((candidate) => candidate.planId === item.id);
-    const toolCall = () => props.toolCalls.find((candidate) => candidate.toolCallId === item.id);
-    const permission = () => props.permissions.find((candidate) => requestIdKey(candidate.requestId) === item.id);
-    const elicitation = () => props.elicitations.find((candidate) => requestIdKey(candidate.requestId) === item.id);
-    return (
-      <Switch>
-        <Match when={item.kind === "message" && message()} keyed>
-          {(current) => (
-            <Show when={current.role === "thought"} fallback={
-              <div class={{ message: true, user: current.role === "user" }}>
-                <Show when={current.role === "user"} fallback={
-                  <div class="assistant"><MessageContent message={current} /></div>
-                }>
-                  <div class="user-bubble"><MessageContent message={current} /></div>
-                </Show>
-              </div>
-            }>
-              <div class="message"><div class="assistant">
-                <Thinking title="Agent thought" onExpand={revealExpandedContent}><MessageContent message={current} /></Thinking>
-              </div></div>
-            </Show>
-          )}
-        </Match>
-        <Match when={item.kind === "error" && error()} keyed>
-          {(current) => <div class="message"><div class="assistant"><AgentErrorCard error={current} /></div></div>}
-        </Match>
-        <Match when={item.kind === "plan" && plan()} keyed>
-          {(current) => <div class="message"><div class="assistant"><PlanCard entries={current.entries} /></div></div>}
-        </Match>
-        <Match when={item.kind === "tool" && toolCall()} keyed>
-          {(current) => <div class="message"><div class="assistant"><ToolActivity toolCalls={[current]} terminals={props.terminals} onExpand={revealExpandedContent} onOpenMobile={setSheetToolId} isOpen={(id) => expandedToolCalls.has(id)} onOpenChange={(id, open) => { if (open) expandedToolCalls.add(id); else expandedToolCalls.delete(id); }} /></div></div>}
-        </Match>
-        <Match when={item.kind === "permission" && permission()} keyed>
-          {(current) => <div class="message"><div class="assistant"><PermissionCard permission={current} onSelect={(optionId) => props.onResolvePermission(current.requestId, optionId)} /></div></div>}
-        </Match>
-        <Match when={item.kind === "elicitation" && elicitation()} keyed>
-          {(current) => <div class="message"><div class="assistant"><ElicitationCard elicitation={current} onRespond={(response) => props.onRespondElicitation(current.requestId, response)} /></div></div>}
-        </Match>
-      </Switch>
-    );
-  };
+  useEffect(() => {
+    const scrollToLatest = (behavior: "auto" | "smooth" = "smooth") => {
+      const el = chatRef.current;
+      if (!el) return;
+      el.scrollTo({ top: el.scrollHeight, behavior });
+    };
 
-  onCleanup(() => {
-    expansionScrollTween?.kill();
-    chatElement?.classList.remove("syncing-expansion");
-    virtualRowsByKey.clear();
-  });
+    const reset = () => {
+      expandedToolCallsRef.current.clear();
+      setSheetToolId(undefined);
+      const el = chatRef.current;
+      if (el) el.scrollTop = 0;
+    };
+
+    const syncLayout = () => {
+      const el = chatRef.current;
+      if (!el) return;
+      const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 28;
+      if (atBottom) scrollToLatest("auto");
+    };
+
+    onScrollerReady({ scrollToLatest, reset, syncLayout });
+
+    return () => {
+      expansionScrollTweenRef.current?.kill();
+      chatRef.current?.classList.remove("syncing-expansion");
+    };
+  }, [onScrollerReady]);
+
+  const contextValue = useMemo<ConversationDataContextValue>(
+    () => ({
+      messages,
+      errors,
+      plans,
+      toolCalls,
+      terminals,
+      permissions,
+      elicitations,
+      expandedToolCalls: expandedToolCallsRef.current,
+      onExpandElement: revealExpandedContent,
+      onOpenMobileTool: setSheetToolId,
+      onResolvePermission,
+      onRespondElicitation,
+    }),
+    [
+      messages,
+      errors,
+      plans,
+      toolCalls,
+      terminals,
+      permissions,
+      elicitations,
+      onResolvePermission,
+      onRespondElicitation,
+    ],
+  );
+
+  const hasStreaming = messages.some((message) => message.streaming);
 
   return (
-    <main
-      class="chat"
-      ref={setChatRef}
-      onWheel={() => {
-        stopFollowingOnIntent();
-        if ((chatElement?.scrollTop ?? 1) <= 8) props.onLoadOlder?.();
-      }}
-      onPointerDown={() => {
-        stopFollowingOnIntent();
-        if ((chatElement?.scrollTop ?? 1) <= 8) props.onLoadOlder?.();
-      }}
-      onTransitionRun={startDisclosureTransition}
-      onTransitionEnd={finishDisclosureTransition}
-      onTransitionCancel={finishDisclosureTransition}
-    >
-      <div class="thread">
-        <div class="virtual-spacer" style={{ height: `${paddingBefore()}px` }} aria-hidden="true" />
-        <For each={renderedRows()}>
-          {(virtualRow) => {
-            const row = () => rows()[virtualRow.index()];
-            return (
-              <div
-                class="virtual-row"
-                data-index={virtualRow.index()}
-                ref={(element) => {
-                  // Solid invokes refs before applying attributes or children.
-                  // Defer so TanStack sees both the index and final row content.
-                  queueMicrotask(() => {
-                    if (element.isConnected) rowVirtualizer.measureElement(element);
-                  });
-                }}
-              >
-                <Switch>
-                  <Match when={row()?.kind === "date"}>
-                    <div class="date">ACP v2 session</div>
-                  </Match>
-                  <Match when={row()?.kind === "timeline" ? row() as Extract<ConversationRow, { kind: "timeline" }> : undefined} keyed>
-                    {(current) => renderTimelineItem(current.item)}
-                  </Match>
-                  <Match when={row()?.kind === "elicitation" ? row() as Extract<ConversationRow, { kind: "elicitation" }> : undefined} keyed>
-                    {(current) => (
-                      <div class="message"><div class="assistant">
-                        <ElicitationCard elicitation={current.elicitation} onRespond={(response) => props.onRespondElicitation(current.elicitation.requestId, response)} />
-                      </div></div>
-                    )}
-                  </Match>
-                  <Match when={row()?.kind === "typing"}>
-                    <div class="message"><div class="assistant">
-                      <div class="typing" role="status" aria-label="Agent is working"><i /><i /><i /></div>
-                    </div></div>
-                  </Match>
-                </Switch>
-              </div>
-            );
+    <ConversationDataContext.Provider value={contextValue}>
+      <ThreadPrimitive.Root style={{ display: "contents" }}>
+        <ThreadPrimitive.Viewport
+          ref={chatRef}
+          className="chat"
+          autoScroll
+          scrollToBottomOnInitialize
+          scrollToBottomOnRunStart
+          scrollToBottomOnThreadSwitch
+          onScroll={() => {
+            const el = chatRef.current;
+            if (el && el.scrollTop <= 8 && el.scrollHeight > el.clientHeight) {
+              scrollAnchorRef.current = { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop };
+              onLoadOlder?.();
+            }
           }}
-        </For>
-        <div class="virtual-spacer" style={{ height: `${paddingAfter()}px` }} aria-hidden="true" />
-      </div>
-      <BottomSheet open={Boolean(sheetTool())} title="Tool call" description="" onClose={() => setSheetToolId(undefined)}>
-        <div class="tool-sheet-content">
-          <button class="tool-sheet-close" type="button" aria-label="Close tool details" onClick={() => setSheetToolId(undefined)}>×</button>
-          <Show when={sheetTool()} keyed>{(tool) => <ToolActivity toolCalls={[tool]} terminals={props.terminals} sheetDetail />}</Show>
-        </div>
-      </BottomSheet>
-    </main>
+        >
+          <div className="thread">
+            <div className="date">ACP v2 session</div>
+            <ThreadPrimitive.Messages>{() => <ConversationMessage />}</ThreadPrimitive.Messages>
+            {agentState === "running" && !hasStreaming && (
+              <div className="message">
+                <div className="assistant">
+                  <div className="typing" role="status" aria-label="Agent is working">
+                    <i />
+                    <i />
+                    <i />
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+          <BottomSheet
+            open={Boolean(sheetTool)}
+            title="Tool call"
+            description=""
+            onClose={() => setSheetToolId(undefined)}
+          >
+            <div className="tool-sheet-content">
+              <button
+                className="tool-sheet-close"
+                type="button"
+                aria-label="Close tool details"
+                onClick={() => setSheetToolId(undefined)}
+              >
+                ×
+              </button>
+              {sheetTool && (
+                <ToolActivity toolCalls={[sheetTool]} terminals={terminals} sheetDetail />
+              )}
+            </div>
+          </BottomSheet>
+        </ThreadPrimitive.Viewport>
+        <ScrollToBottomButton />
+      </ThreadPrimitive.Root>
+    </ConversationDataContext.Provider>
   );
 };
