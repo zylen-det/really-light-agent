@@ -56,7 +56,7 @@ func ensureDaemon(root, ecoConfig string) (string, string, error) {
 	if e != nil {
 		return "", "", e
 	}
-	cmd := []string{"--serve", "--state", root, "--listen", "127.0.0.1:0", "--token-file", tokFile, "--url-file", urlFile}
+	cmd := []string{"--serve=127.0.0.1:0", "--state", root, "--token-file", tokFile, "--url-file", urlFile}
 	if ecoConfig != "" {
 		cmd = append(cmd, "--ecosystem-config", ecoConfig)
 	}

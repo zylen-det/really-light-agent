@@ -8,10 +8,10 @@
 
 ```bash
 cd /path/to/really-light-agent
-rla --serve
+rla --serve 127.0.0.1:8788
 ```
 
-目前 `--serve` 的預設 endpoint 是：
+`--serve` 接受 `[host:port]` 參數（例如 `rla --serve 127.0.0.1:8788`，或等價的 `--serve=127.0.0.1:8788`）。Web UI 預設連的 endpoint：
 
 ```text
 ws://127.0.0.1:8788
@@ -20,7 +20,7 @@ ws://127.0.0.1:8788
 從原始碼執行也可以：
 
 ```bash
-go run ./cmd/rla --serve
+go run ./cmd/rla --serve 127.0.0.1:8788
 ```
 
 然後啟動 Web UI：
@@ -57,7 +57,7 @@ TUI / Browser UI / other ACP client
               │
        ACP v2 JSON-RPC
               │
-      rla --serve daemon :8788
+      rla --serve daemon 127.0.0.1:8788
               │
    session / engine / tools / provider
 ```
@@ -75,7 +75,7 @@ bun run build
 Integration test 需要先準備 daemon：
 
 ```bash
-rla --serve
+rla --serve 127.0.0.1:8788
 bun run test:integration
 ```
 

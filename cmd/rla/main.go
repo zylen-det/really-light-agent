@@ -95,14 +95,20 @@ func main() {
 	tlsKey := fs.String("tls-key", "", "TLS private key for remote ACP")
 	idleTimeout := fs.Duration("idle-timeout", 0, "shutdown daemon after idle duration (zero persists)")
 	stdio := fs.Bool("stdio", false, "serve ACP over stdio")
-	serve := fs.Bool("serve", false, "serve ACP over WebSocket")
-	listenAddr := fs.String("listen", "", "serve address; specifying it starts the ACP daemon (default 127.0.0.1:8788)")
+	// --serve is a string flag, not a bool: its value is the listen address,
+	// so `--serve 0.0.0.0:8888` (or --serve=...) starts the daemon on that
+	// address. An empty value falls back to the default bind.
+	serve := fs.String("serve", "", "serve ACP over WebSocket at [host:port] (default 127.0.0.1:8788)")
+	// --listen is a deprecated alias kept for internal callers and scripts.
+	listenAddr := fs.String("listen", "", "deprecated alias for --serve [host:port]")
 	_ = fs.Parse(os.Args[1:])
-	// Specifying --listen alone is enough to run the daemon; --serve stays
-	// as an explicit alias so internal callers keep working.
-	daemonMode := *serve || *listenAddr != ""
-	if daemonMode && *listenAddr == "" {
-		*listenAddr = "127.0.0.1:8788"
+	daemonMode := *serve != "" || *listenAddr != ""
+	addr := *serve
+	if addr == "" {
+		addr = *listenAddr
+	}
+	if addr == "" && daemonMode {
+		addr = "127.0.0.1:8788"
 	}
 	if p := os.Getenv("RLA_METRICS_FILE"); p != "" {
 		defer writeMetrics(p)
@@ -214,13 +220,13 @@ func main() {
 			if *tlsCert == "" || *tlsKey == "" {
 				fatal(fmt.Errorf("--tls-cert and --tls-key must be used together"))
 			}
-			serveNotice("wss://"+*listenAddr, *root, *idleTimeout, auth.Token != "")
-			e = acp.ListenAndServeTLS(serveCtx, *listenAddr, *tlsCert, *tlsKey, h, auth)
+			serveNotice("wss://"+addr, *root, *idleTimeout, auth.Token != "")
+			e = acp.ListenAndServeTLS(serveCtx, addr, *tlsCert, *tlsKey, h, auth)
 		} else if *idleTimeout > 0 {
-			serveNotice("ws://"+*listenAddr, *root, *idleTimeout, auth.Token != "")
-			e = acp.ListenAndServeIdle(serveCtx, *listenAddr, h, auth, *idleTimeout, m.Busy)
+			serveNotice("ws://"+addr, *root, *idleTimeout, auth.Token != "")
+			e = acp.ListenAndServeIdle(serveCtx, addr, h, auth, *idleTimeout, m.Busy)
 		} else {
-			e = acp.ListenAndServeReady(serveCtx, *listenAddr, h, auth, func(addr string) {
+			e = acp.ListenAndServeReady(serveCtx, addr, h, auth, func(addr string) {
 				if *urlFile != "" {
 					_ = os.WriteFile(*urlFile, []byte("ws://"+addr), 0600)
 				}

@@ -21,7 +21,7 @@ for entry in Path("/proc").iterdir():
     try:
         args = (entry / "cmdline").read_bytes().split(b"\0")
         args = [os.fsdecode(x) for x in args if x]
-        if "--serve" not in args or "--state" not in args or "--url-file" not in args:
+        if not any(a.startswith("--serve") for a in args) or "--state" not in args or "--url-file" not in args:
             continue
         cwd = os.readlink(entry / "cwd")
         state = os.path.abspath(os.path.join(cwd, args[args.index("--state") + 1]))
