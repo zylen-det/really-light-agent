@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FC, ReactNode } from "react";
 import { gsap } from "gsap";
 import type { ConnectionState, SessionInfo } from "../../types/acp";
@@ -231,6 +231,8 @@ export const Sidebar: FC<SidebarProps> = ({
 }) => {
   const [dragging, setDragging] = useState(false);
   const sidebarRef = useRef<HTMLElement>(null);
+  const pendingSettleRef = useRef(false);
+  const clearDragInlineStylesRef = useRef<(() => void) | null>(null);
   const openRef = useRef(open);
   const onOpenRef = useRef(onOpen);
   const onCloseRef = useRef(onClose);
@@ -247,6 +249,16 @@ export const Sidebar: FC<SidebarProps> = ({
     }
     return Array.from(groups, ([cwd, groupSessions]) => ({ cwd, sessions: groupSessions }));
   }, [sessions]);
+
+  useLayoutEffect(() => {
+    if (dragging || !pendingSettleRef.current) return;
+    pendingSettleRef.current = false;
+    // Flush computed styles after `.dragging` (`transition: none`) is removed
+    // while the dragged inline transform is still present, so clearing inline
+    // styles transitions smoothly from the release position instead of snapping.
+    void sidebarRef.current?.offsetWidth;
+    clearDragInlineStylesRef.current?.();
+  }, [open, dragging]);
 
   useEffect(() => {
     const sidebarElement = sidebarRef.current;
@@ -283,6 +295,7 @@ export const Sidebar: FC<SidebarProps> = ({
       scrimElement?.style.removeProperty("opacity");
       edgeElement?.style.removeProperty("opacity");
     };
+    clearDragInlineStylesRef.current = clearDragInlineStyles;
 
     const renderDragProgress = (progress: number, snap: (value: number) => number = (v) => v) => {
       if (mainElement) {
@@ -387,12 +400,15 @@ export const Sidebar: FC<SidebarProps> = ({
     const finishDrag = (cancelled: boolean, event: PointerEvent) => {
       if (!drag || event.pointerId !== drag.pointerId) return;
       const completed = drag;
+      if (dragDirty && completed.engaged) flushDragFrame();
       drag = null;
       dragDirty = false;
-      clearDragInlineStyles();
       mainElement?.classList.remove("edge-rounded");
       getChatElement()?.classList.remove("chat-locked");
-      if (!completed.engaged) return;
+      if (!completed.engaged) {
+        clearDragInlineStyles();
+        return;
+      }
 
       const shouldOpen = cancelled
         ? completed.startProgress >= 0.5
@@ -402,6 +418,7 @@ export const Sidebar: FC<SidebarProps> = ({
             ? completed.progress >= OPEN_SNAP_RATIO
             : completed.progress > 1 - CLOSE_SNAP_RATIO;
       lastDragEnd = performance.now();
+      pendingSettleRef.current = true;
       settle(shouldOpen);
     };
 
