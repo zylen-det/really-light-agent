@@ -1,6 +1,6 @@
 import { defineConfig } from "vite";
-import solid from "@solidjs/vite-plugin";
+import react from "@vitejs/plugin-react";
 
 export default defineConfig({
-  plugins: [solid()],
+  plugins: [react()],
 });

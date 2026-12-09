@@ -10,8 +10,8 @@
     "noEmit": true,
     "strict": true,
     "skipLibCheck": true,
-    "jsx": "preserve",
-    "jsxImportSource": "@solidjs/web",
+    "jsx": "react-jsx",
+    "jsxImportSource": "react",
     "types": ["vite/client"]
   },
   "include": ["src", "vite.config.ts"]

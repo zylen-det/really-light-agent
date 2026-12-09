@@ -1,6 +1,4 @@
-import { For } from "solid-js";
-import type { Component } from "solid-js";
-import { Dynamic } from "@solidjs/web";
+import type { FC } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -22,60 +20,38 @@ import {
   Terminal,
   Trash2,
   Wrench,
-} from "lucide";
+} from "lucide-react";
+import type { LucideIcon } from "lucide-react";
 
-type LucideNode = readonly [
-  tag: string,
-  attributes: Record<string, string | number | undefined>,
-];
-type LucideIconData = readonly LucideNode[];
+const wrap =
+  (Icon: LucideIcon, className?: string): FC =>
+  () => (
+    <Icon
+      className={className}
+      size={24}
+      stroke="var(--color-current)"
+      strokeWidth={2}
+      aria-hidden="true"
+    />
+  );
 
-interface LucideIconProps {
-  icon: LucideIconData;
-  class?: string;
-}
-
-const LucideIcon: Component<LucideIconProps> = (props) => (
-  <svg
-    class={props.class}
-    xmlns="http://www.w3.org/2000/svg"
-    width="24"
-    height="24"
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="var(--color-current)"
-    stroke-width="2"
-    stroke-linecap="round"
-    stroke-linejoin="round"
-    aria-hidden="true"
-  >
-    <For each={props.icon}>
-      {(node) => <Dynamic component={node[0] as "path"} {...node[1]} />}
-    </For>
-  </svg>
-);
-
-const icon =
-  (data: LucideIconData, className?: string): Component =>
-  () => <LucideIcon icon={data} class={className} />;
-
-export const MenuIcon = icon(Menu);
-export const MoreIcon = icon(Ellipsis);
-export const PlusIcon = icon(Plus);
-export const SearchIcon = icon(Search);
-export const CheckIcon = icon(Check);
-export const ChevronIcon = icon(ChevronDown, "chev");
-export const ErrorIcon = icon(CircleAlert);
-export const FileIcon = icon(File);
-export const TerminalIcon = icon(Terminal);
-export const StopIcon = icon(Square);
-export const SendIcon = icon(ArrowUp, "arrow");
-export const DownIcon = icon(ArrowDown);
-export const ShieldIcon = icon(ShieldCheck);
-export const EditIcon = icon(Pencil);
-export const LinesIcon = icon(List);
-export const ResumeIcon = icon(History);
-export const LinkIcon = icon(Link);
-export const ModelIcon = icon(Bot);
-export const WrenchIcon = icon(Wrench);
-export const TrashIcon = icon(Trash2);
+export const MenuIcon = wrap(Menu);
+export const MoreIcon = wrap(Ellipsis);
+export const PlusIcon = wrap(Plus);
+export const SearchIcon = wrap(Search);
+export const CheckIcon = wrap(Check);
+export const ChevronIcon = wrap(ChevronDown, "chev");
+export const ErrorIcon = wrap(CircleAlert);
+export const FileIcon = wrap(File);
+export const TerminalIcon = wrap(Terminal);
+export const StopIcon = wrap(Square);
+export const SendIcon = wrap(ArrowUp, "arrow");
+export const DownIcon = wrap(ArrowDown);
+export const ShieldIcon = wrap(ShieldCheck);
+export const EditIcon = wrap(Pencil);
+export const LinesIcon = wrap(List);
+export const ResumeIcon = wrap(History);
+export const LinkIcon = wrap(Link);
+export const ModelIcon = wrap(Bot);
+export const WrenchIcon = wrap(Wrench);
+export const TrashIcon = wrap(Trash2);
