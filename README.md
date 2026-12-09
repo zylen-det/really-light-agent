@@ -47,6 +47,20 @@ Most coding agents force a trade-off between raw capability and overhead. `rla` 
 - **Detached execution:** Closing a terminal window disconnects the frontend without interrupting active turns or killing background tasks. Reconnect anytime to pick up where it left off.
 - **Multi-frontend sync:** Multiple TUI instances can attach to a single session out of the box—no extra flags or setup required. State, streaming tokens, and user inputs stay synchronized across all connected views.
 
+Running `rla` with no flags starts the TUI and spawns a local daemon
+automatically. To run the daemon yourself, use `--serve`:
+
+```sh
+rla --serve                # bind a free port; the startup log reports it
+rla --serve 127.0.0.1:8788 # bind a specific address
+```
+
+For non-loopback addresses, protect the daemon with `--token`/`--token-file`
+and/or `--tls-cert`/`--tls-key`—any client that can reach it is trusted.
+Use `--idle-timeout DURATION` to shut down after a period of inactivity, and
+`--url-file PATH` to write the effective daemon URL for other clients
+(`rla --connect ws://...`).
+
 ## Built-in tools
 
 | Tool | Purpose |
