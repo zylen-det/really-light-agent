@@ -1,4 +1,3 @@
-import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { acpClient as mockAcpClient } from "./api/mock-acp-client";
@@ -21,8 +20,4 @@ if (!root) throw new Error("Missing #root mount element");
 
 const acpClient = import.meta.env.VITE_ACP_MODE === "mock" ? mockAcpClient : openCodeAcpClient;
 
-createRoot(root).render(
-  <StrictMode>
-    <App client={acpClient} />
-  </StrictMode>,
-);
+createRoot(root).render(<App client={acpClient} />);
