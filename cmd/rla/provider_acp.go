@@ -87,7 +87,7 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 		}
 		ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		defer cancel()
-		options, err := engine.ReasoningOptions(ctx, p.catalog, snapshot.Model)
+		options, err := engine.ReasoningOptionsFor(ctx, p.catalog, p.creds, snapshot.Model)
 		if err != nil {
 			return nil, err
 		}

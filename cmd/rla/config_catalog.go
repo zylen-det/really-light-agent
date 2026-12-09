@@ -17,7 +17,7 @@ func catalogConfigOptions(p *providerExtension) func(session.Snapshot) []map[str
 		if len(models) == 0 {
 			models = append(models, map[string]any{"value": s.Model, "name": s.Model})
 		}
-		reason, _ := engine.ReasoningOptions(ctx, p.catalog, s.Model)
+		reason, _ := engine.ReasoningOptionsFor(ctx, p.catalog, p.creds, s.Model)
 		cancel()
 		out := []map[string]any{{"configId": "model", "type": "select", "name": "Model", "currentValue": s.Model, "options": models}}
 		if len(reason) > 0 {

@@ -322,10 +322,12 @@ func (c *Catalog) List() []ProviderConfig {
 	return out
 }
 
-// defaultReasoningEfforts is offered when an OpenAI-compatible server does not
-// report reasoning metadata of its own. Those servers are the first-class
-// authority on what their models accept, so instead of blocking selection we
-// offer the standard levels and let the server reject what it does not take.
+// defaultReasoningEfforts is offered when a non-llama.cpp OpenAI-compatible
+// server does not report reasoning metadata of its own. llama.cpp providers
+// probe the server for the template's real levels first (see
+// reasoning_levels.go); those servers are the first-class authority on what
+// their models accept, so instead of blocking selection we offer the standard
+// levels and let the server reject what it does not take.
 var defaultReasoningEfforts = []string{"low", "medium", "high"}
 
 // reasoningPassthrough reports whether requests go straight to a server that
@@ -339,10 +341,18 @@ func reasoningPassthrough(protocol string) bool {
 }
 
 // ReasoningOptions resolves selectable effort levels for a model. Explicit
-// catalog metadata (from the server or user overrides) wins; OpenAI-compatible
-// providers fall back to the standard levels; other providers keep the
-// conservative behavior of only answering with embedded catalog metadata.
+// catalog metadata (from the server or user overrides) wins; llama.cpp
+// providers then probe /props for the levels the model's chat template
+// accepts; other OpenAI-compatible providers fall back to the standard
+// levels; the remaining providers keep the conservative behavior of only
+// answering with embedded catalog metadata.
 func ReasoningOptions(ctx context.Context, catalog *Catalog, model string) ([]string, error) {
+	return ReasoningOptionsFor(ctx, catalog, nil, model)
+}
+
+// ReasoningOptionsFor is ReasoningOptions with optional credentials, used to
+// probe authenticated llama.cpp servers.
+func ReasoningOptionsFor(ctx context.Context, catalog *Catalog, credentials *CredentialStore, model string) ([]string, error) {
 	provider, id := splitModel(model)
 	if strings.EqualFold(provider, "codex") {
 		return CodexReasoningOptions(ctx, id)
@@ -369,6 +379,22 @@ func ReasoningOptions(ctx context.Context, catalog *Catalog, model string) ([]st
 	if selected != nil && len(selected.ReasoningOptions) > 0 {
 		return append([]string(nil), selected.ReasoningOptions...), nil
 	}
+	// llama.cpp is the authority on what its models accept: probe /props for
+	// the chat template's reasoning effort levels and offer only those.
+	// Servers without the probe (or a model not loaded yet) report nothing and
+	// fall through to the static default list below. Generic
+	// openai-compatible custom endpoints are probed too: only llama.cpp-style
+	// servers answer with chat_template_caps, so adoption is self-limiting.
+	probe := (isLlamaCppServer(provider, cp.Protocol) || strings.EqualFold(cp.Protocol, "openai-compatible")) && cp.BaseURL != ""
+	if probe {
+		key := ""
+		if credentials != nil {
+			key, _ = credentials.Secret(provider)
+		}
+		if levels, ok := CachedReasoningEffortLevels(ctx, cp.BaseURL, id, key); ok {
+			return levels, nil
+		}
+	}
 	if reasoningPassthrough(cp.Protocol) || reasoningPassthrough(provider) {
 		return append([]string(nil), defaultReasoningEfforts...), nil
 	}
@@ -389,6 +415,8 @@ func reasoningProtocol(provider, protocol string) string {
 	switch strings.ToLower(protocol) {
 	case "openai-compatible", "completions":
 		return "openai-compatible"
+	case "llamacpp", "llama.cpp":
+		return "llamacpp"
 	}
 	switch strings.ToLower(provider) {
 	case "codex", "openai", "anthropic", "openai-compatible", "llamacpp", "llama.cpp":
@@ -650,7 +678,7 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 	}
 	providerOptions := reasoningProviderOptions(reasoningProtocol(provider, protocol), req.Reasoning)
 	if req.Reasoning != "" && !strings.EqualFold(provider, "codex") {
-		options, _ := ReasoningOptions(ctx, r.catalog, req.Model)
+		options, _ := ReasoningOptionsFor(ctx, r.catalog, r.credentials, req.Model)
 		valid := false
 		for _, value := range options {
 			if value == req.Reasoning {
