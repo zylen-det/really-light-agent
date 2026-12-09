@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -97,18 +98,32 @@ func main() {
 	stdio := fs.Bool("stdio", false, "serve ACP over stdio")
 	// --serve is a string flag, not a bool: its value is the listen address,
 	// so `--serve 0.0.0.0:8888` (or --serve=...) starts the daemon on that
-	// address. An empty value falls back to the default bind.
-	serve := fs.String("serve", "", "serve ACP over WebSocket at [host:port] (default 127.0.0.1:8788)")
+	// address. A bare --serve picks a free port, reported in the startup log.
+	serve := fs.String("serve", "", "serve ACP over WebSocket at [host:port] (bare --serve picks a free port)")
 	// --listen is a deprecated alias kept for internal callers and scripts.
 	listenAddr := fs.String("listen", "", "deprecated alias for --serve [host:port]")
-	_ = fs.Parse(os.Args[1:])
+	// The standard flag package requires a value for string flags, so rewrite
+	// a bare --serve (or -serve) to --serve=127.0.0.1:0 before parsing: the
+	// daemon then binds a free port and the startup log reports it. Only
+	// rewrite when no address follows: a bare flag at the end of the args, or
+	// followed by another option (addresses never start with "-").
+	args := os.Args[1:]
+	for i, a := range args {
+		if a != "--serve" && a != "-serve" {
+			continue
+		}
+		if i == len(args)-1 || strings.HasPrefix(args[i+1], "-") {
+			args[i] = "--serve=127.0.0.1:0"
+		}
+	}
+	_ = fs.Parse(args)
 	daemonMode := *serve != "" || *listenAddr != ""
 	addr := *serve
 	if addr == "" {
 		addr = *listenAddr
 	}
-	if addr == "" && daemonMode {
-		addr = "127.0.0.1:8788"
+	if daemonMode && addr == "" {
+		addr = "127.0.0.1:0"
 	}
 	if p := os.Getenv("RLA_METRICS_FILE"); p != "" {
 		defer writeMetrics(p)
@@ -220,10 +235,18 @@ func main() {
 			if *tlsCert == "" || *tlsKey == "" {
 				fatal(fmt.Errorf("--tls-cert and --tls-key must be used together"))
 			}
-			serveNotice("wss://"+addr, *root, *idleTimeout, auth.Token != "")
-			e = acp.ListenAndServeTLS(serveCtx, addr, *tlsCert, *tlsKey, h, auth)
+			e = acp.ListenAndServeTLS(serveCtx, addr, *tlsCert, *tlsKey, h, auth, func(addr string) {
+				serveNotice("wss://"+addr, *root, *idleTimeout, auth.Token != "")
+			})
 		} else if *idleTimeout > 0 {
-			serveNotice("ws://"+addr, *root, *idleTimeout, auth.Token != "")
+			// The idle server does not report a bound address, so resolve a
+			// bare --serve (port 0) up front to keep the startup log honest.
+			notice := addr
+			if ln, e := net.Listen("tcp", addr); e == nil {
+				notice = ln.Addr().String()
+				_ = ln.Close()
+			}
+			serveNotice("ws://"+notice, *root, *idleTimeout, auth.Token != "")
 			e = acp.ListenAndServeIdle(serveCtx, addr, h, auth, *idleTimeout, m.Busy)
 		} else {
 			e = acp.ListenAndServeReady(serveCtx, addr, h, auth, func(addr string) {

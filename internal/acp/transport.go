@@ -151,10 +151,17 @@ func ListenAndServeReady(ctx context.Context, addr string, h Handler, auth Auth,
 	go func() { <-ctx.Done(); _ = srv.Shutdown(context.Background()) }()
 	return srv.Serve(ln)
 }
-func ListenAndServeTLS(ctx context.Context, addr, certFile, keyFile string, h Handler, auth Auth) error {
-	srv := &http.Server{Addr: addr, Handler: NewServer(h, auth)}
+func ListenAndServeTLS(ctx context.Context, addr, certFile, keyFile string, h Handler, auth Auth, ready func(string)) error {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{Handler: NewServer(h, auth)}
+	if ready != nil {
+		ready(ln.Addr().String())
+	}
 	go func() { <-ctx.Done(); _ = srv.Shutdown(context.Background()) }()
-	return srv.ListenAndServeTLS(certFile, keyFile)
+	return srv.ServeTLS(ln, certFile, keyFile)
 }
 
 func DialWebSocket(ctx context.Context, url string, token string) (*Conn, error) {
