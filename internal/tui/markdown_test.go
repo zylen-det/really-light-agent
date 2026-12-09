@@ -162,3 +162,45 @@ func TestMarkdownLongCJKRunNeverOverflowsWidth(t *testing.T) {
 		}
 	}
 }
+
+// Table rows are fixed-column lines; a cell wider than the terminal used to
+// flow through the text wrapper, which tore the │/├─┼─┤ grid apart and
+// garbled the layout at wrap points. Wide cells must now be clipped so every
+// row fits the width and the grid stays intact.
+func TestMarkdownWideTableCellsClipInsteadOfTearingGrid(t *testing.T) {
+	cjk := strings.Repeat("很長的文字內容需要換行處理", 4)
+	sources := []string{
+		"| A | B |\n|---|---|\n| alpha | **" + cjk + "** |\n",
+		"| A | B |\n|---|---|\n| alpha | `" + strings.Repeat("xxxxxxxxxx", 6) + "` | tail |\n",
+		"| A | B |\n|---|---|\n| alpha | [label " + cjk + "](https://example.com/some/long/path) |\n",
+		"| A | B |\n|---|---|\n| alpha | " + cjk + " |\n",
+	}
+	for _, source := range sources {
+		for _, width := range []int{20, 40, 80} {
+			rows := renderMarkdownLines(source, width)
+			if len(rows) < 3 {
+				t.Fatalf("width %d: table lost rows: %q", width, rows)
+			}
+			for _, row := range rows {
+				if w := ansi.StringWidth(row); w > width {
+					t.Fatalf("width %d: row %d cells too wide: %q", width, w, stripANSI(row))
+				}
+			}
+			// The separator row must stay one unbroken line so the grid
+			// columns line up.
+			sep := stripANSI(rows[1])
+			if !strings.HasPrefix(sep, "├") || !strings.HasSuffix(sep, "┤") || strings.Contains(sep, " ") {
+				t.Fatalf("width %d: broken separator: %q", width, sep)
+			}
+		}
+	}
+}
+
+func TestMarkdownTableContentNotLostWhenClipped(t *testing.T) {
+	// Narrow-but-fitting tables keep full content; only overflow is clipped.
+	rows := renderMarkdownLines("| Name | Value |\n|---|---|\n| alpha | a longer value here |\n", 60)
+	joined := stripANSI(strings.Join(rows, "\n"))
+	if !strings.Contains(joined, "a longer value here") || !strings.Contains(joined, "alpha") {
+		t.Fatalf("content lost: %q", joined)
+	}
+}

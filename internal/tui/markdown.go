@@ -102,6 +102,11 @@ func (r *markdownTerminal) blocks(parent ast.Node, prefix string) {
 		case *ast.ThematicBreak:
 			r.add(strings.Repeat("─", max(1, r.width-lipgloss.Width(prefix))), prefix)
 		case *extast.Table:
+			// Table rows are drawn as fixed-column lines, not flowed text.
+			// Columns wider than the terminal are clipped instead of wrapped,
+			// so a long cell can never tear the │/├─┼─┤ grid apart.
+			const tableFrame = 3
+			available := max(8, r.width-lipgloss.Width(prefix)-tableFrame)
 			var rows [][]string
 			var widths []int
 			for row := n.FirstChild(); row != nil; row = row.NextSibling() {
@@ -117,21 +122,53 @@ func (r *markdownTerminal) blocks(parent ast.Node, prefix string) {
 				}
 				rows = append(rows, cells)
 			}
+			// Shrink the widest columns until the whole table fits.
+			total := func() int {
+				sum := 0
+				for _, w := range widths {
+					sum += w
+				}
+				return sum
+			}
+			// A single column that cannot even fit its frame is not a table;
+			// fall back to wrapped text so content is not truncated away.
+			if len(widths) == 1 && widths[0]+tableFrame > available {
+				for _, cells := range rows {
+					r.add(cells[0], prefix)
+				}
+				return
+			}
+			for len(widths) > 0 && total()+len(widths)*tableFrame > available {
+				widest := 0
+				for j, w := range widths {
+					if w > widths[widest] {
+						widest = j
+					}
+				}
+				widths[widest] = max(1, widths[widest]-1)
+			}
+			addTableLine := func(line string) {
+				r.lines = append(r.lines, prefix+ansi.Truncate(line, max(1, r.width-lipgloss.Width(prefix)), ""))
+			}
 			for i, cells := range rows {
 				var pieces []string
 				for j, cell := range cells {
 					if i == 0 {
 						cell = headingStyle.Render(cell)
 					}
-					pieces = append(pieces, cell+strings.Repeat(" ", max(0, widths[j]-lipgloss.Width(cell))))
+					// ansi.Truncate is escape-aware so styled cells (bold,
+					// inline code, links) survive clipping with intact SGR
+					// sequences.
+					piece := ansi.Truncate(cell, widths[j], "")
+					pieces = append(pieces, piece+strings.Repeat(" ", max(0, widths[j]-ansi.StringWidth(piece))))
 				}
-				r.add(accentStyle.Render("│ ")+strings.Join(pieces, accentStyle.Render(" │ "))+accentStyle.Render(" │"), prefix)
+				addTableLine(accentStyle.Render("│ ") + strings.Join(pieces, accentStyle.Render(" │ ")) + accentStyle.Render(" │"))
 				if i == 0 && len(widths) > 0 {
 					var bars []string
 					for _, w := range widths {
 						bars = append(bars, strings.Repeat("─", max(1, w)))
 					}
-					r.add(accentStyle.Render("├─"+strings.Join(bars, "─┼─")+"─┤"), prefix)
+					addTableLine(accentStyle.Render("├─" + strings.Join(bars, "─┼─") + "─┤"))
 				}
 			}
 		case *ast.HTMLBlock:
