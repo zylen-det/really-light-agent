@@ -86,7 +86,6 @@ func main() {
 	reasoning := fs.String("reasoning", "", "reasoning mode")
 	jsonOut := fs.Bool("json", false, "emit JSONL")
 	fps := fs.Int("fps", 20, "TUI streaming refresh rate (1-120)")
-	listen := fs.String("listen", "127.0.0.1:8788", "serve address")
 	connect := fs.String("connect", "", "ACP WebSocket URL (use an existing daemon)")
 	ecoConfig := fs.String("ecosystem-config", "", "explicit trusted skills/MCP JSON")
 	token := fs.String("token", "", "ACP bearer token")
@@ -97,7 +96,14 @@ func main() {
 	idleTimeout := fs.Duration("idle-timeout", 0, "shutdown daemon after idle duration (zero persists)")
 	stdio := fs.Bool("stdio", false, "serve ACP over stdio")
 	serve := fs.Bool("serve", false, "serve ACP over WebSocket")
+	listenAddr := fs.String("listen", "", "serve address; specifying it starts the ACP daemon (default 127.0.0.1:8788)")
 	_ = fs.Parse(os.Args[1:])
+	// Specifying --listen alone is enough to run the daemon; --serve stays
+	// as an explicit alias so internal callers keep working.
+	daemonMode := *serve || *listenAddr != ""
+	if daemonMode && *listenAddr == "" {
+		*listenAddr = "127.0.0.1:8788"
+	}
 	if p := os.Getenv("RLA_METRICS_FILE"); p != "" {
 		defer writeMetrics(p)
 	}
@@ -119,7 +125,7 @@ func main() {
 		return
 	}
 	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
-	if *connect != "" && !*serve && !*stdio {
+	if *connect != "" && !daemonMode && !*stdio {
 		if prompt == "" {
 			x, e := newRPCClient(context.Background(), *connect, *token)
 			if e != nil {
@@ -141,7 +147,7 @@ func main() {
 		runRemote(*connect, *token, *resume, *model, *reasoning, prompt, *jsonOut)
 		return
 	}
-	if !*serve && !*stdio && prompt != "" {
+	if !daemonMode && !*stdio && prompt != "" {
 		u, t, e := ensureDaemon(*root, *ecoConfig)
 		if e != nil {
 			fatal(e)
@@ -149,7 +155,7 @@ func main() {
 		runRemote(u, t, *resume, *model, *reasoning, prompt, *jsonOut)
 		return
 	}
-	if !*serve && !*stdio && prompt == "" {
+	if !daemonMode && !*stdio && prompt == "" {
 		u, t, e := ensureDaemon(*root, *ecoConfig)
 		if e != nil {
 			fatal(e)
@@ -199,7 +205,7 @@ func main() {
 		}
 		return
 	}
-	if *serve {
+	if daemonMode {
 		serveCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		auth := acp.Auth{Token: *token, Remote: *token != ""}
@@ -208,13 +214,13 @@ func main() {
 			if *tlsCert == "" || *tlsKey == "" {
 				fatal(fmt.Errorf("--tls-cert and --tls-key must be used together"))
 			}
-			serveNotice("wss://"+*listen, *root, *idleTimeout, auth.Token != "")
-			e = acp.ListenAndServeTLS(serveCtx, *listen, *tlsCert, *tlsKey, h, auth)
+			serveNotice("wss://"+*listenAddr, *root, *idleTimeout, auth.Token != "")
+			e = acp.ListenAndServeTLS(serveCtx, *listenAddr, *tlsCert, *tlsKey, h, auth)
 		} else if *idleTimeout > 0 {
-			serveNotice("ws://"+*listen, *root, *idleTimeout, auth.Token != "")
-			e = acp.ListenAndServeIdle(serveCtx, *listen, h, auth, *idleTimeout, m.Busy)
+			serveNotice("ws://"+*listenAddr, *root, *idleTimeout, auth.Token != "")
+			e = acp.ListenAndServeIdle(serveCtx, *listenAddr, h, auth, *idleTimeout, m.Busy)
 		} else {
-			e = acp.ListenAndServeReady(serveCtx, *listen, h, auth, func(addr string) {
+			e = acp.ListenAndServeReady(serveCtx, *listenAddr, h, auth, func(addr string) {
 				if *urlFile != "" {
 					_ = os.WriteFile(*urlFile, []byte("ws://"+addr), 0600)
 				}
