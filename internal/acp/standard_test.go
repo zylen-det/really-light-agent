@@ -491,3 +491,17 @@ checked:
 		t.Fatal("recent replay omitted the latest turn")
 	}
 }
+
+func TestBuildSessionUpdateSuppressesLiveFlushedAssistantMessage(t *testing.T) {
+	assistantMsg := session.Event{Type: "message", Role: "assistant", Text: "hello world"}
+	if _, _, ok := buildSessionUpdate(assistantMsg, 2, false); ok {
+		t.Fatal("expected live flushed assistant message to be suppressed")
+	}
+	if _, update, ok := buildSessionUpdate(assistantMsg, 2, true); !ok || update["sessionUpdate"] != "agent_message_chunk" {
+		t.Fatalf("expected replayed assistant message as agent_message_chunk, got ok=%t update=%v", ok, update)
+	}
+	userMsg := session.Event{Type: "message", Role: "user", Text: "hi"}
+	if _, update, ok := buildSessionUpdate(userMsg, 2, false); !ok || update["sessionUpdate"] != "user_message_chunk" {
+		t.Fatalf("expected live user message as user_message_chunk, got ok=%t update=%v", ok, update)
+	}
+}

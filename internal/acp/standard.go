@@ -820,7 +820,9 @@ func buildSessionUpdate(ev session.Event, protocolVersion uint32, replay bool) (
 		method = "session/request_permission"
 	}
 	updateType := ev.Type
-	if ev.Type == "reasoning_start" || ev.Type == "reasoning_usage" || ev.Type == "reasoning_end" && !replay || ev.Type == "reasoning_delta" && replay {
+	// During live forwarding, delta/text already streamed the assistant reply;
+	// the flushed assistant message entry is only for durable history replay.
+	if ev.Type == "reasoning_start" || ev.Type == "reasoning_usage" || ev.Type == "reasoning_end" && !replay || ev.Type == "reasoning_delta" && replay || ev.Type == "message" && ev.Role != "user" && !replay {
 		return "", nil, false
 	}
 	if protocolVersion >= 2 {
