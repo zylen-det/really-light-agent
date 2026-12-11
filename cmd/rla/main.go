@@ -160,7 +160,9 @@ func main() {
 				}
 				id = s.ID
 			}
-			if _, e := tea.NewProgram(tui.New(tui.Options{Client: x, SessionID: id, Model: *model, FPS: *fps})).Run(); e != nil {
+			m := tui.New(tui.Options{Client: x, SessionID: id, Model: *model, FPS: *fps})
+			defer m.CloseHerdr()
+			if _, e := tea.NewProgram(m).Run(); e != nil {
 				fatal(e)
 			}
 			return
@@ -193,7 +195,9 @@ func main() {
 			}
 			id = s.ID
 		}
-		if _, e := tea.NewProgram(tui.New(tui.Options{Client: x, SessionID: id, Model: *model, FPS: *fps})).Run(); e != nil {
+		m := tui.New(tui.Options{Client: x, SessionID: id, Model: *model, FPS: *fps})
+		defer m.CloseHerdr()
+		if _, e := tea.NewProgram(m).Run(); e != nil {
 			fatal(e)
 		}
 		return

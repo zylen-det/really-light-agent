@@ -116,6 +116,7 @@ type Options struct {
 	Model      string
 	ContextMax int64
 	FPS        int
+	Herdr      *herdrReporter
 }
 type Model struct {
 	client                Client
@@ -206,6 +207,8 @@ type Model struct {
 	searchPos             uint64
 	searchNotice          string
 	interrupting          bool
+	herdrKey              string
+	herdr                 *herdrReporter
 }
 type usage struct {
 	tps       float64
@@ -328,7 +331,11 @@ func New(o Options) *Model {
 	// Epoch zero is reserved for messages created synchronously by Update (for
 	// example help/context output).  Async commands carry the current epoch so
 	// a result from a connection/session that was replaced cannot be applied.
-	m := &Model{client: o.Client, sessionID: o.SessionID, model: strings.TrimSpace(o.Model), contextMax: o.ContextMax, width: 80, height: 24, epoch: 1, frame: time.Second / time.Duration(fps), historyIndex: -1, inputCursor: -1, connectDialog: newConnectDialog(), providerDialog: newProviderDialog(), modelDialog: newModelDialog(), resumeDialog: newResumeDialog(), jumptoDialog: newJumptoDialog(), ecoForm: newEcosystemForm()}
+	herdr := o.Herdr
+	if herdr == nil {
+		herdr = newHerdrReporterFromEnv()
+	}
+	m := &Model{client: o.Client, sessionID: o.SessionID, model: strings.TrimSpace(o.Model), contextMax: o.ContextMax, width: 80, height: 24, epoch: 1, frame: time.Second / time.Duration(fps), historyIndex: -1, inputCursor: -1, connectDialog: newConnectDialog(), providerDialog: newProviderDialog(), modelDialog: newModelDialog(), resumeDialog: newResumeDialog(), jumptoDialog: newJumptoDialog(), ecoForm: newEcosystemForm(), herdr: herdr}
 	if o.ContextMax > 0 {
 		m.metrics.max, m.metrics.maxKnown = o.ContextMax, true
 	}
@@ -336,6 +343,7 @@ func New(o Options) *Model {
 	return m
 }
 func (m *Model) Init() tea.Cmd {
+	m.syncHerdrStatus()
 	m.mu.Lock()
 	hasClient := m.client != nil
 	m.mu.Unlock()
@@ -449,6 +457,11 @@ func (m *Model) listen() tea.Cmd {
 	}
 }
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	next, cmd := m.update(msg)
+	m.syncHerdrStatus()
+	return next, cmd
+}
+func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch v := msg.(type) {
 	case sessionInfoMsg:
 		if v.epoch == m.epoch && v.err == nil && v.snapshot.ID == m.sessionID {
@@ -1087,6 +1100,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.resumeDialog.close()
 		m.jumptoDialog.close()
 		m.err = nil
+		m.herdrKey = ""
 		m.mu.Unlock()
 		if oldConn, ok := old.(ConnectionControls); ok {
 			_ = oldConn.Disconnect(context.Background())
