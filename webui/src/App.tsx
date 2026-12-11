@@ -130,6 +130,7 @@ export const App: FC<AppProps> = ({ client }) => {
   const [sessionSearch, setSessionSearch] = useState("");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sheet, setSheet] = useState<SheetKind>(null);
+  const [sheetToolId, setSheetToolId] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<File[]>([]);
   const [timeline, setTimeline] = useState<ConversationItem[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -1155,6 +1156,11 @@ export const App: FC<AppProps> = ({ client }) => {
     conversationScrollerRef.current = scroller;
   }, []);
 
+  const sheetTool =
+    sheet === "tool" && sheetToolId
+      ? toolCalls.find((tool) => tool.toolCallId === sheetToolId)
+      : undefined;
+
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <div className={["app", sidebarOpen && "sidebar-open"].filter(Boolean).join(" ")}>
@@ -1205,6 +1211,10 @@ export const App: FC<AppProps> = ({ client }) => {
             elicitations={elicitations}
             onScrollerReady={handleScrollerReady}
             onLoadOlder={loadOlderMessages}
+            onOpenMobileTool={(toolCallId) => {
+              setSheetToolId(toolCallId);
+              setSheet("tool");
+            }}
             onResolvePermission={resolvePermission}
             onRespondElicitation={respondElicitation}
           />
@@ -1253,18 +1263,23 @@ export const App: FC<AppProps> = ({ client }) => {
           />
         </main>
         <AppSheet
-          kind={sheet}
+          kind={sheet === "tool" && !sheetTool ? null : sheet}
           initialization={initialization}
           connection={connection}
           agents={agents}
           configOptions={configOptions}
           usage={usage}
+          toolCall={sheetTool}
+          terminals={terminals}
           defaultCwd={activeSession?.cwd ?? ""}
           defaultAgentId={activeSession?.agentId ?? agents[0]?.id ?? "rla"}
           clientSupportsFormElicitation
           endpoint={endpoint}
           onConnectEndpoint={typeof client.setEndpoint === "function" ? changeEndpoint : undefined}
-          onClose={() => setSheet(null)}
+          onClose={() => {
+            setSheet(null);
+            setSheetToolId(null);
+          }}
           onConfigChange={updateConfig}
           onCreateSession={createSession}
           onDeleteSession={deleteActiveSession}

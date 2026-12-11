@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import type { FC } from "react";
 import { MessagePrimitive, ThreadPrimitive, useAuiState } from "@assistant-ui/react";
 import { gsap } from "gsap";
@@ -24,7 +24,6 @@ import { ElicitationCard } from "./ElicitationCard";
 import { PermissionCard } from "./PermissionCard";
 import { PlanCard } from "./PlanCard";
 import { ToolActivity } from "./ToolActivity";
-import { BottomSheet } from "../layout/BottomSheet";
 
 marked.setOptions({ gfm: true, breaks: true });
 DOMPurify.addHook("afterSanitizeAttributes", (node) => {
@@ -248,6 +247,7 @@ interface ConversationProps {
   elicitations: readonly PendingElicitation[];
   onScrollerReady: (scroller: ConversationScroller) => void;
   onLoadOlder?: () => void;
+  onOpenMobileTool?: (toolCallId: string) => void;
   onResolvePermission: (requestId: PendingPermission["requestId"], optionId: string) => void;
   onRespondElicitation: (
     requestId: PendingElicitation["requestId"],
@@ -267,6 +267,7 @@ export const Conversation: FC<ConversationProps> = ({
   elicitations,
   onScrollerReady,
   onLoadOlder,
+  onOpenMobileTool,
   onResolvePermission,
   onRespondElicitation,
 }) => {
@@ -274,8 +275,6 @@ export const Conversation: FC<ConversationProps> = ({
   const expansionScrollTweenRef = useRef<gsap.core.Tween | undefined>(undefined);
   const expandedToolCallsRef = useRef(new Set<string>());
   const scrollAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
-  const [sheetToolId, setSheetToolId] = useState<string>();
-  const sheetTool = toolCalls.find((tool) => tool.toolCallId === sheetToolId);
 
   useLayoutEffect(() => {
     const el = chatRef.current;
@@ -345,7 +344,6 @@ export const Conversation: FC<ConversationProps> = ({
 
     const reset = () => {
       expandedToolCallsRef.current.clear();
-      setSheetToolId(undefined);
       const el = chatRef.current;
       if (el) el.scrollTop = 0;
     };
@@ -376,7 +374,7 @@ export const Conversation: FC<ConversationProps> = ({
       elicitations,
       expandedToolCalls: expandedToolCallsRef.current,
       onExpandElement: revealExpandedContent,
-      onOpenMobileTool: setSheetToolId,
+      onOpenMobileTool: onOpenMobileTool ?? (() => {}),
       onResolvePermission,
       onRespondElicitation,
     }),
@@ -388,6 +386,7 @@ export const Conversation: FC<ConversationProps> = ({
       terminals,
       permissions,
       elicitations,
+      onOpenMobileTool,
       onResolvePermission,
       onRespondElicitation,
     ],
@@ -428,26 +427,6 @@ export const Conversation: FC<ConversationProps> = ({
               </div>
             )}
           </div>
-          <BottomSheet
-            open={Boolean(sheetTool)}
-            title="Tool call"
-            description=""
-            onClose={() => setSheetToolId(undefined)}
-          >
-            <div className="tool-sheet-content">
-              <button
-                className="tool-sheet-close"
-                type="button"
-                aria-label="Close tool details"
-                onClick={() => setSheetToolId(undefined)}
-              >
-                ×
-              </button>
-              {sheetTool && (
-                <ToolActivity toolCalls={[sheetTool]} terminals={terminals} sheetDetail />
-              )}
-            </div>
-          </BottomSheet>
         </ThreadPrimitive.Viewport>
         <ScrollToBottomButton />
       </ThreadPrimitive.Root>

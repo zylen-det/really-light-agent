@@ -7,12 +7,15 @@ import type {
   ConnectionState,
   InitializeResponse,
   SessionConfigOption,
+  TerminalView,
+  ToolCallUpdate,
   UsageUpdate,
 } from "../../types/acp";
 import { CheckIcon, LinkIcon, ModelIcon, SearchIcon, TrashIcon } from "../Icons";
+import { ToolActivity } from "../chat/ToolActivity";
 import { BottomSheet } from "./BottomSheet";
 
-export type SheetKind = "config" | "usage" | "connection" | "session" | "create" | null;
+export type SheetKind = "config" | "usage" | "connection" | "session" | "create" | "tool" | null;
 
 interface AppSheetProps {
   kind: SheetKind;
@@ -21,6 +24,8 @@ interface AppSheetProps {
   agents: readonly AgentInfo[];
   configOptions: readonly SessionConfigOption[];
   usage?: UsageUpdate;
+  toolCall?: ToolCallUpdate;
+  terminals?: readonly TerminalView[];
   defaultCwd: string;
   defaultAgentId: AgentId;
   clientSupportsFormElicitation: boolean;
@@ -51,6 +56,7 @@ const titleFor = (kind: SheetKind) =>
     connection: "Agent connection",
     session: "Session",
     create: "New session",
+    tool: "Tool call",
   })[kind ?? "config"];
 
 const descriptionFor = (kind: SheetKind) =>
@@ -60,6 +66,7 @@ const descriptionFor = (kind: SheetKind) =>
     connection: "Connected rla ACP daemon endpoint and status.",
     session: "Actions for the active session.",
     create: "Start an rla session in any workspace.",
+    tool: "",
   })[kind ?? "config"];
 
 const SheetSearch: FC<{ value: string; placeholder: string; onInput: (value: string) => void }> = ({
@@ -307,6 +314,8 @@ export const AppSheet: FC<AppSheetProps> = ({
   agents,
   configOptions,
   usage,
+  toolCall,
+  terminals = [],
   defaultCwd,
   defaultAgentId,
   onClose,
@@ -416,6 +425,11 @@ export const AppSheet: FC<AppSheetProps> = ({
         agentId={defaultAgentId}
         onCreate={onCreateSession}
       />
+    )}
+    {kind === "tool" && toolCall && (
+      <div className="tool-sheet-content">
+        <ToolActivity toolCalls={[toolCall]} terminals={terminals} sheetDetail />
+      </div>
     )}
   </BottomSheet>
 );
