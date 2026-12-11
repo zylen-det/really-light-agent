@@ -74,6 +74,7 @@ func TestGlobalSkillDisablePersistsAndBlocksRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := New(root)
+	m.SetHome("")
 	if err := m.InstallSkill(source, "example"); err != nil {
 		t.Fatal(err)
 	}
@@ -81,6 +82,7 @@ func TestGlobalSkillDisablePersistsAndBlocksRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	m = New(root)
+	m.SetHome("")
 	items, err := m.ManagedList(context.Background(), "skill")
 	if err != nil {
 		t.Fatal(err)
@@ -91,6 +93,49 @@ func TestGlobalSkillDisablePersistsAndBlocksRead(t *testing.T) {
 	req := session.Request{SessionID: "other", Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}
 	if _, err := m.Read(context.Background(), req, "xd://skills/example"); err == nil {
 		t.Fatal("disabled skill remains readable")
+	}
+}
+
+func TestDiscoverIncludesHomeDirectorySkillsByDefault(t *testing.T) {
+	root := t.TempDir()
+	home := t.TempDir()
+	skillDir := filepath.Join(home, ".agents", "skills", "home-skill")
+	if err := os.MkdirAll(skillDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: home-skill\ndescription: from home\n---\nbody"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// A skill in the state root must still be discovered alongside the home one.
+	stateDir := filepath.Join(root, ".agents", "skills", "state-skill")
+	if err := os.MkdirAll(stateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "SKILL.md"), []byte("---\nname: state-skill\ndescription: from state\n---\nbody"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m := New(root)
+	m.SetHome(home)
+	items, err := m.Discover(context.Background(), session.Request{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]bool{}
+	for _, it := range items {
+		if it.Kind == "skill" {
+			found[it.Name] = true
+		}
+	}
+	if !found["home-skill"] {
+		t.Fatalf("home skill not discovered: %+v", items)
+	}
+	if !found["state-skill"] {
+		t.Fatalf("state-root skill not discovered: %+v", items)
+	}
+	// The @-reference content path must resolve home skills too.
+	body, ok := m.SkillContent("home-skill")
+	if !ok || !strings.Contains(body, "from home") {
+		t.Fatalf("SkillContent(home-skill)=%q ok=%v", body, ok)
 	}
 }
 

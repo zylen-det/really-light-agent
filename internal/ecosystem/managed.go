@@ -132,7 +132,15 @@ func (m *Manager) InstallSkill(source, name string) error {
 		return errors.New("skill source must be an absolute directory")
 	}
 	if name == "" {
-		name = filepath.Base(filepath.Clean(source))
+		// Default to the SKILL.md frontmatter name so the install directory,
+		// the xd:// URI, and every list surface agree on one identity. Fall
+		// back to the source directory's base name when the frontmatter name
+		// is missing or unusable as a directory name.
+		if fm, _, e := metadata(filepath.Join(source, "SKILL.md")); e == nil && validName(fm) {
+			name = fm
+		} else {
+			name = filepath.Base(filepath.Clean(source))
+		}
 	}
 	if !validName(name) {
 		return errors.New("invalid skill name")

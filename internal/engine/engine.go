@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -492,6 +493,9 @@ type Config struct {
 	MaxHistoryChars int
 	Credentials     *CredentialStore
 	Catalog         *Catalog
+	// SkillLookup resolves @skill references in prompts to SKILL.md content.
+	// Unknown or disabled skills report false and are left untouched.
+	SkillLookup func(name string) (string, bool)
 }
 
 type Runner struct {
@@ -500,6 +504,7 @@ type Runner struct {
 	maxHistory  int
 	catalog     *Catalog
 	credentials *CredentialStore
+	skills      func(name string) (string, bool)
 	root        string
 }
 
@@ -514,7 +519,7 @@ func New(root string, cfg Config) *Runner {
 	if cfg.Factory == nil {
 		cfg.Factory = DefaultFactory(cfg.Credentials, cfg.Catalog)
 	}
-	return &Runner{factory: cfg.Factory, tools: cfg.Tools, maxHistory: max, catalog: cfg.Catalog, credentials: cfg.Credentials, root: root}
+	return &Runner{factory: cfg.Factory, tools: cfg.Tools, maxHistory: max, catalog: cfg.Catalog, credentials: cfg.Credentials, skills: cfg.SkillLookup, root: root}
 }
 
 // DefaultFactory lazily creates Fantasy providers. A missing key is allowed
@@ -700,7 +705,14 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 	if maxChars <= 0 {
 		maxChars = 120000
 	}
-	msgs, msgSeqs, compacted, summary, preparation, start := contextMessagesDetailed(req.History, req.Prompt, req.PromptSeq, maxChars, req.ForceCompact)
+	// Expand @skill references (inserted by the TUI composer's "@" picker)
+	// into the model-facing prompt. The persisted transcript keeps the short
+	// @name token; only the model view carries the full skill body.
+	prompt := req.Prompt
+	if r.skills != nil && strings.Contains(prompt, "@") {
+		prompt = expandSkillRefs(prompt, r.skills)
+	}
+	msgs, msgSeqs, compacted, summary, preparation, start := contextMessagesDetailed(req.History, prompt, req.PromptSeq, maxChars, req.ForceCompact)
 	if len(req.Images) > 0 {
 		if req.Prompt == "" {
 			msgs = append(msgs, fantasy.Message{Role: fantasy.MessageRoleUser})
@@ -760,6 +772,26 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 		return r.stream(ctx, agent, req, msgs, msgSeqs, contextMax, maxOutput, providerOptions, revisions, discoverContext, emit)
 	}
 	return r.stream(ctx, fantasy.NewAgent(lm), req, msgs, msgSeqs, contextMax, maxOutput, providerOptions, revisions, discoverContext, emit)
+}
+
+// skillRefRe matches @skill references: "@" followed by a name that is safe
+// to use as a skill directory name. Email-like or URL-like usages (@user,
+// @domain.tld after a dot) still resolve when the token names an installed
+// skill and are left verbatim otherwise.
+var skillRefRe = regexp.MustCompile(`@([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)`)
+
+// expandSkillRefs replaces resolvable @name tokens with the skill's SKILL.md
+// content wrapped in a tag the model can follow. Unresolvable tokens stay as
+// typed so ordinary text containing "@" is never altered.
+func expandSkillRefs(prompt string, lookup func(name string) (string, bool)) string {
+	return skillRefRe.ReplaceAllStringFunc(prompt, func(token string) string {
+		name := token[1:]
+		body, ok := lookup(name)
+		if !ok {
+			return token
+		}
+		return "<skill name=\"" + name + "\">\n" + strings.TrimSpace(body) + "\n</skill>"
+	})
 }
 
 func summaryDigest(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:8]) }

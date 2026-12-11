@@ -29,6 +29,7 @@ func (m *Model) ecosystemList(kind string) tea.Cmd {
 	d.loading = true
 	d.tree = false
 	d.settings = false
+	d.skillpick = false
 	d.ecosystem = kind
 	d.items = nil
 	d.err = ""
@@ -47,6 +48,28 @@ func (m *Model) ecosystemList(kind string) tea.Cmd {
 		items, err := c.Ecosystem(context.Background(), id, kind, "list", "", "", "", false, false)
 		return ecosystemMsg{items: items, kind: kind, epoch: epoch, seq: seq, err: err}
 	}
+}
+
+// skillPicker opens the ecosystem selector in "pick" mode: choosing a skill
+// inserts an @name reference into the composer instead of toggling state.
+func (m *Model) skillPicker() tea.Cmd {
+	cmd := m.ecosystemList("skill")
+	m.jumptoDialog.skillpick = true
+	return cmd
+}
+
+// skillPick inserts the chosen skill reference into the composer. The
+// trailing "@" that opened the picker is replaced by "@name ".
+func (m *Model) skillPick(item jumptoMessage) tea.Cmd {
+	m.jumptoDialog.close()
+	m.jumptoDialog.skillpick = false
+	if item.parent != "on" {
+		m.recordError(fmt.Errorf("skill %q is disabled; enable it via /skill list", item.id))
+		return nil
+	}
+	m.input = strings.TrimSuffix(m.input, "@")
+	m.insertInput("@" + item.id + " ")
+	return nil
 }
 func (m *Model) ecosystemToggle(item jumptoMessage) tea.Cmd {
 	client, id, epoch := m.current()
@@ -105,6 +128,7 @@ func (m *Model) confirmEcosystem(p ecosystemPending) tea.Cmd {
 	d.open = true
 	d.loading = false
 	d.settings = false
+	d.skillpick = false
 	d.tree = false
 	d.ecosystem = "confirm"
 	d.err = ""

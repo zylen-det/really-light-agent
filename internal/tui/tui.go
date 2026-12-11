@@ -1467,6 +1467,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					if d.ecosystem == "confirm" {
 						return m, m.ecosystemConfirm(item)
 					}
+					if d.skillpick {
+						return m, m.skillPick(item)
+					}
 					if d.ecosystem != "" {
 						return m, m.ecosystemToggle(item)
 					}
@@ -1643,6 +1646,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if k.Text == "/" && strings.TrimSpace(m.input) == "" {
 				m.openPalette()
 				return m, nil
+			}
+			if k.Text == "@" {
+				// "@" opens the skill picker; choosing a skill replaces the
+				// "@" with an @name reference the engine expands at turn time.
+				m.insertInput("@")
+				return m, m.skillPicker()
 			}
 			m.historyIndex = -1
 			return m, m.editComposer(v)

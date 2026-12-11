@@ -44,6 +44,15 @@ func (s *Set) Configure(skills []string, mcp []ecosystem.MCPServer) {
 		}
 	}
 }
+
+// SkillContent exposes the enabled skill's SKILL.md content by canonical name
+// for prompt-time @skill expansion. Disabled or unknown skills report false.
+func (s *Set) SkillContent(name string) (string, bool) {
+	if s.eco == nil {
+		return "", false
+	}
+	return s.eco.SkillContent(name)
+}
 func New(root string) *Set {
 	s := &Set{root: root, browsers: make(map[string]*browserState), eco: ecosystem.New(root)}
 	if endpoint := os.Getenv("RLA_SEARCH_URL"); endpoint != "" {
@@ -122,6 +131,14 @@ func (s *Set) ManagedList(ctx context.Context, kind string) ([]ecosystem.Managed
 }
 func (s *Set) SetEcosystemEnabled(kind, name string, enabled bool) error {
 	return s.eco.SetEnabled(kind, name, enabled)
+}
+
+// SetHome overrides the implicit ~/.agents/skills scan on the underlying
+// ecosystem manager. An empty string disables the home scan.
+func (s *Set) SetHome(home string) {
+	if s != nil && s.eco != nil {
+		s.eco.SetHome(home)
+	}
 }
 func (s *Set) InstallSkill(source, name string) error       { return s.eco.InstallSkill(source, name) }
 func (s *Set) RegisterMCP(server ecosystem.MCPServer) error { return s.eco.RegisterMCP(server) }

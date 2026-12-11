@@ -24,17 +24,18 @@ type jumptoMessage struct {
 }
 
 type jumptoDialog struct {
-	open, loading       bool
-	tree                bool
-	settings            bool
-	ecosystem           string
-	offset              int
-	seq                 uint64
-	items               []jumptoMessage
-	selected            int
-	err                 string
-	row, first, visible int
-	query               textinput.Model
+	open, loading        bool
+	tree                 bool
+	settings             bool
+	skillpick            bool
+	ecosystem            string
+	offset               int
+	seq                  uint64
+	items                []jumptoMessage
+	selected             int
+	err                  string
+	row, first, visible  int
+	query                textinput.Model
 }
 
 func newJumptoDialog() jumptoDialog {
@@ -106,6 +107,7 @@ func (m *Model) openJumptoDialog(arg string) tea.Cmd {
 	d.seq++
 	d.tree = false
 	d.settings = false
+	d.skillpick = false
 	d.ecosystem = ""
 	d.open = true
 	d.loading = true
@@ -168,6 +170,9 @@ func (d *jumptoDialog) lines(width, height int) []string {
 	title := "Jump to message"
 	if d.ecosystem != "" {
 		title = "Global " + d.ecosystem
+	}
+	if d.skillpick {
+		title = "Insert skill reference"
 	}
 	if d.settings {
 		title = "Session settings"

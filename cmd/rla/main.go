@@ -64,7 +64,7 @@ func runtime(root string, ecoPath string) (*session.Manager, *tools.Set, error) 
 		}
 		ts.Configure(cfg.Skills, cfg.MCP)
 	}
-	r := engine.New(root, engine.Config{Tools: ts.Tools})
+	r := engine.New(root, engine.Config{Tools: ts.Tools, SkillLookup: ts.SkillContent})
 	m, e := session.New(filepath.Join(root, "sessions"), r)
 	if e != nil {
 		_ = ts.Close()
@@ -221,7 +221,10 @@ func main() {
 	rh.Standard.ConfigOptions = catalogConfigOptions(p)
 	rh.Standard.DefaultModel = p.defaultModel
 	if *stdio {
-		if e := acp.ServeStdio(context.Background(), os.Stdin, os.Stdout, rh.Standard); e != nil {
+		// Serve the full runtime handler: the standard handler alone drops
+		// every _rla/* extension method (ecosystem, providers) with
+		// "not implemented" over stdio.
+		if e := acp.ServeStdio(context.Background(), os.Stdin, os.Stdout, h); e != nil {
 			fatal(e)
 		}
 		return

@@ -38,6 +38,8 @@ type MCPServer struct {
 }
 type Manager struct {
 	root    string
+	home    string
+	noHome  bool // suppress the implicit ~/.agents/skills scan (tests/hermetic setups)
 	skills  []string
 	mcp     []MCPServer
 	mu      sync.Mutex
@@ -45,7 +47,28 @@ type Manager struct {
 }
 
 func New(root string) *Manager {
-	return &Manager{root: root, clients: make(map[string]*mcp.ClientSession)}
+	home, _ := os.UserHomeDir()
+	return &Manager{root: root, home: home, clients: make(map[string]*mcp.ClientSession)}
+}
+
+// SetHome overrides the home directory used for the implicit ~/.agents/skills
+// scan. Passing an empty string disables the home scan entirely.
+func (m *Manager) SetHome(home string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.home = home
+}
+
+// defaultSkillPaths returns the implicitly scanned skill directories: the
+// state root's .agents/skills plus the user-level ~/.agents/skills convention
+// (mirrors ~/.claude/skills style user-level discovery). Extra operator
+// configured paths are appended separately via AddSkillPath.
+func (m *Manager) defaultSkillPaths() []string {
+	paths := []string{filepath.Join(m.root, ".agents", "skills")}
+	if m.home != "" && !m.noHome {
+		paths = append(paths, filepath.Join(m.home, ".agents", "skills"))
+	}
+	return paths
 }
 func (m *Manager) AddSkillPath(path string) { m.skills = append(m.skills, path) }
 func (m *Manager) AddMCP(s MCPServer)       { m.mcp = append(m.mcp, s) }
@@ -259,7 +282,8 @@ func (m *Manager) Close() error {
 func (m *Manager) Discover(ctx context.Context, req session.Request) ([]Item, error) {
 	_ = ctx
 	var out []Item
-	paths := append([]string{filepath.Join(m.root, ".agents", "skills")}, m.skills...)
+	paths := m.defaultSkillPaths()
+	paths = append(paths, m.skills...)
 	for _, base := range paths {
 		ents, _ := os.ReadDir(base)
 		for _, e := range ents {
@@ -267,11 +291,15 @@ func (m *Manager) Discover(ctx context.Context, req session.Request) ([]Item, er
 				continue
 			}
 			p := filepath.Join(base, e.Name(), "SKILL.md")
-			name, desc, err := metadata(p)
+			_, desc, err := metadata(p)
 			if err != nil {
 				continue
 			}
-			out = append(out, Item{Kind: "skill", Name: name, Description: desc, URI: "xd://skills/" + e.Name()})
+			// The directory name is the canonical skill identity: it is what
+			// the xd:// URI, Read, and the managed list all use. The
+			// frontmatter name may differ; showing it here would make the
+			// discover list disagree with every other surface.
+			out = append(out, Item{Kind: "skill", Name: e.Name(), Description: desc, URI: "xd://skills/" + e.Name()})
 		}
 	}
 	cfg, err := m.loadManaged()
@@ -333,11 +361,30 @@ func (m *Manager) Read(ctx context.Context, req session.Request, uri string) ([]
 	}
 	return nil, os.ErrNotExist
 }
+// SkillContent returns the bounded SKILL.md content of an enabled skill,
+// addressed by its canonical directory name (the xd://skills/<name>
+// identity). It is the internal read path used to expand @skill references
+// in prompts; disabled and unknown skills report false.
+func (m *Manager) SkillContent(name string) (string, bool) {
+	if !m.enabled("skill", name) {
+		return "", false
+	}
+	base := m.skillDir(name)
+	if base == "" {
+		return "", false
+	}
+	b, e := bounded(filepath.Join(base, "SKILL.md"))
+	if e != nil {
+		return "", false
+	}
+	return string(b), true
+}
+
 func (m *Manager) skillDir(name string) string {
 	if name == "" || strings.Contains(name, "/") || name == "." || name == ".." {
 		return ""
 	}
-	for _, base := range append([]string{filepath.Join(m.root, ".agents", "skills")}, m.skills...) {
+	for _, base := range append(m.defaultSkillPaths(), m.skills...) {
 		p := filepath.Join(base, name)
 		if st, e := os.Stat(filepath.Join(p, "SKILL.md")); e == nil && !st.IsDir() {
 			return p

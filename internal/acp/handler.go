@@ -20,6 +20,16 @@ func NewHandler(m *session.Manager, ext Handler) Handler {
 	return &RuntimeHandler{Manager: m, Extension: ext, Standard: NewStandardHandler(m)}
 }
 
+// Close releases resources owned by the embedded standard handler (MCP child
+// processes) so callers that type-assert io.Closer — such as acp.ServeStdio —
+// can clean up when serving a RuntimeHandler directly.
+func (h *RuntimeHandler) Close() error {
+	if h.Standard != nil {
+		return h.Standard.Close()
+	}
+	return nil
+}
+
 type EventSource struct {
 	Snapshot       Snapshot
 	Initial        []session.Event
