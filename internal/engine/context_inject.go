@@ -1,0 +1,84 @@
+package engine
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+const agentFilename = "AGENT.md"
+
+// GlobalSystemContextPath returns the path to the user-editable global system
+// prompt file stored in the state root.
+func GlobalSystemContextPath(root string) string {
+	return filepath.Join(root, "system.md")
+}
+
+// ReadGlobalSystemContext reads the global system prompt file. Returns empty
+// string if the file does not exist or is empty.
+func ReadGlobalSystemContext(root string) string {
+	return readFileTrimmed(GlobalSystemContextPath(root))
+}
+
+// WriteGlobalSystemContext persists the global system prompt. An empty string
+// deletes the file.
+func WriteGlobalSystemContext(root string, content string) error {
+	p := GlobalSystemContextPath(root)
+	content = strings.TrimSpace(content)
+	if content == "" {
+		err := os.Remove(p)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+		return err
+	}
+	return os.WriteFile(p, []byte(content+"\n"), 0600)
+}
+
+// DiscoverAgentMD walks upward from cwd looking for AGENT.md. It returns the
+// first file found and its content. If none is found, it returns "".
+func DiscoverAgentMD(cwd string) string {
+	if cwd == "" {
+		return ""
+	}
+	dir, err := filepath.Abs(cwd)
+	if err != nil {
+		return ""
+	}
+	for {
+		p := filepath.Join(dir, agentFilename)
+		if content := readFileTrimmed(p); content != "" {
+			return content
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return ""
+}
+
+// systemContext combines global and project context into a single system
+// prompt string. Returns empty if neither source has content.
+func systemContext(root, cwd string) string {
+	var parts []string
+	if global := ReadGlobalSystemContext(root); global != "" {
+		parts = append(parts, global)
+	}
+	if project := DiscoverAgentMD(cwd); project != "" {
+		parts = append(parts, project)
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func readFileTrimmed(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}

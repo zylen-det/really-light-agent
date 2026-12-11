@@ -104,6 +104,12 @@ type ProviderTemplateControls interface {
 	ProviderTemplates(context.Context) ([]ProviderTemplate, error)
 }
 
+// SystemContextControls allows the TUI to read/write the global system context.
+type SystemContextControls interface {
+	GetSystemContext(context.Context) (string, error)
+	SetSystemContext(context.Context, string) error
+}
+
 type Options struct {
 	Client     Client
 	SessionID  string
@@ -188,6 +194,7 @@ type Model struct {
 	ecoForm               ecosystemForm
 	resumeDialog          resumeDialog
 	jumptoDialog          jumptoDialog
+	systemContextEditor   *longTextEditor
 	model                 string
 	reasoning             string
 	permissionMode        string
@@ -297,6 +304,17 @@ type connectionMsg struct {
 	err        error
 	connectSeq uint64
 	popup      bool
+}
+
+type systemContextSavedMsg struct {
+	err   error
+	epoch uint64
+}
+
+type systemContextLoadedMsg struct {
+	content string
+	err     error
+	epoch   uint64
 }
 
 func New(o Options) *Model {
@@ -472,6 +490,27 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, m.returnToSettings()
 				}
 			}
+		}
+		return m, nil
+	case systemContextLoadedMsg:
+		if v.epoch != m.epoch {
+			return m, nil
+		}
+		if v.err != nil {
+			m.recordError(v.err)
+			return m, nil
+		}
+		m.systemContextEditor = newLongTextEditor(v.content, len([]rune(v.content)), m.width, m.height)
+		return m, nil
+	case systemContextSavedMsg:
+		if v.epoch != m.epoch {
+			return m, nil
+		}
+		if v.err != nil {
+			m.recordError(v.err)
+		}
+		if m.settingsParent {
+			return m, m.returnToSettings()
 		}
 		return m, nil
 	case composerHistoryMsg:
@@ -782,6 +821,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width, m.height = v.Width, v.Height
 		if m.longEditor != nil {
 			m.longEditor.resize(m.width, m.height)
+		}
+		if m.systemContextEditor != nil {
+			m.systemContextEditor.resize(m.width, m.height)
 		}
 		if m.initialSizePending && v.Width > 0 && v.Height > 0 {
 			m.initialSizePending = false
@@ -1246,6 +1288,29 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			var cmd tea.Cmd
 			m.longEditor.textarea, cmd = m.longEditor.textarea.Update(v)
+			return m, cmd
+		}
+		if m.systemContextEditor != nil {
+			if k.Mod&tea.ModCtrl != 0 && (k.Code == 's' || k.Code == 'S') {
+				content := m.systemContextEditor.textarea.Value()
+				m.systemContextEditor = nil
+				client, _, epoch := m.current()
+				if sc, ok := client.(SystemContextControls); ok && client != nil {
+					return m, func() tea.Msg {
+						return systemContextSavedMsg{err: sc.SetSystemContext(context.Background(), content), epoch: epoch}
+					}
+				}
+				return m, nil
+			}
+			if k.Code == tea.KeyEscape {
+				m.systemContextEditor = nil
+				return m, nil
+			}
+			if isPasteKey(k) {
+				return m, clipboardPasteCmd()
+			}
+			var cmd tea.Cmd
+			m.systemContextEditor.textarea, cmd = m.systemContextEditor.textarea.Update(v)
 			return m, cmd
 		}
 		if isInterruptKey(k) {
@@ -1960,6 +2025,9 @@ func (m *Model) View() tea.View {
 	}
 	if m.longEditor != nil {
 		return m.longEditor.view(m.width)
+	}
+	if m.systemContextEditor != nil {
+		return m.systemContextEditor.view(m.width)
 	}
 	showHeader := m.height >= 6
 	header := headerLine(m.sessionTitle, m.sessionCWD, m.width)

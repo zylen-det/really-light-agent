@@ -500,6 +500,7 @@ type Runner struct {
 	maxHistory  int
 	catalog     *Catalog
 	credentials *CredentialStore
+	root        string
 }
 
 func New(root string, cfg Config) *Runner {
@@ -513,7 +514,7 @@ func New(root string, cfg Config) *Runner {
 	if cfg.Factory == nil {
 		cfg.Factory = DefaultFactory(cfg.Credentials, cfg.Catalog)
 	}
-	return &Runner{factory: cfg.Factory, tools: cfg.Tools, maxHistory: max, catalog: cfg.Catalog, credentials: cfg.Credentials}
+	return &Runner{factory: cfg.Factory, tools: cfg.Tools, maxHistory: max, catalog: cfg.Catalog, credentials: cfg.Credentials, root: root}
 }
 
 // DefaultFactory lazily creates Fantasy providers. A missing key is allowed
@@ -741,6 +742,13 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 			emit(session.Event{Type: "summary", Text: summaryText, Data: mustJSON(map[string]uint64{"covered_seq": covered})})
 		}
 		msgs = append([]fantasy.Message{{Role: fantasy.MessageRoleSystem, Content: []fantasy.MessagePart{fantasy.TextPart{Text: summaryText}}}}, msgs...)
+		msgSeqs = append([]uint64{0}, msgSeqs...)
+	}
+	// Inject system context (global system.md + project AGENT.md) as a leading
+	// system message. Placed after compaction so instructions come first.
+	if sys := systemContext(r.root, req.CWD); sys != "" {
+		sysMsg := fantasy.Message{Role: fantasy.MessageRoleSystem, Content: []fantasy.MessagePart{fantasy.TextPart{Text: sys}}}
+		msgs = append([]fantasy.Message{sysMsg}, msgs...)
 		msgSeqs = append([]uint64{0}, msgSeqs...)
 	}
 	if r.tools != nil {

@@ -26,6 +26,19 @@ type providerExtension struct {
 
 func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, error) {
 	switch r.Method {
+	case "_rla/system-context/get":
+		return map[string]string{"content": engine.ReadGlobalSystemContext(p.root)}, nil
+	case "_rla/system-context/set":
+		var x struct {
+			Content string `json:"content"`
+		}
+		if e := json.Unmarshal(r.Params, &x); e != nil {
+			return nil, &acp.Error{Code: acp.InvalidParams, Message: e.Error()}
+		}
+		if e := engine.WriteGlobalSystemContext(p.root, x.Content); e != nil {
+			return nil, e
+		}
+		return map[string]bool{"ok": true}, nil
 	case "_rla/provider/refresh":
 		if len(r.Params) > 0 && string(r.Params) != "null" && string(r.Params) != "{}" {
 			return nil, &acp.Error{Code: acp.InvalidParams, Message: "refresh takes no parameters"}

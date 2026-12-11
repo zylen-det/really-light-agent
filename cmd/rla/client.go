@@ -436,3 +436,15 @@ func (x *rpcClient) Ecosystem(ctx context.Context, id, kind, action, name, sourc
 	err := x.call(ctx, "_rla/ecosystem/manage", map[string]any{"sessionId": id, "kind": kind, "action": action, "name": name, "source": source, "transport": transport, "enabled": enabled, "confirmed": confirmed}, &out)
 	return out.Items, err
 }
+
+func (x *rpcClient) GetSystemContext(ctx context.Context) (string, error) {
+	var out struct {
+		Content string `json:"content"`
+	}
+	err := x.call(ctx, "_rla/system-context/get", nil, &out)
+	return out.Content, err
+}
+
+func (x *rpcClient) SetSystemContext(ctx context.Context, content string) error {
+	return x.call(ctx, "_rla/system-context/set", map[string]string{"content": content}, nil)
+}

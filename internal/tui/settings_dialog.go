@@ -1,8 +1,10 @@
 package tui
 
 import (
-	tea "charm.land/bubbletea/v2"
+	"context"
 	"strings"
+
+	tea "charm.land/bubbletea/v2"
 )
 
 func (m *Model) openSettingsDialog() tea.Cmd {
@@ -25,6 +27,7 @@ func (m *Model) openSettingsDialog() tea.Cmd {
 		{id: "model", role: "Model", text: value(m.model)},
 		{id: "reasoning", role: "Reasoning", text: value(m.reasoning)},
 		{id: "permission", role: "Permission", text: value(m.permissionMode)},
+		{id: "system-context", role: "System context", text: "global (editable)"},
 	}
 	return nil
 }
@@ -45,8 +48,23 @@ func (m *Model) editSetting(id string) tea.Cmd {
 		m.jumptoDialog.close()
 		m.openPermissionDialog()
 		return nil
+	case "system-context":
+		m.jumptoDialog.close()
+		return m.openSystemContextEditor()
 	}
 	return nil
+}
+
+func (m *Model) openSystemContextEditor() tea.Cmd {
+	client, _, epoch := m.current()
+	sc, ok := client.(SystemContextControls)
+	if !ok || client == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		content, err := sc.GetSystemContext(context.Background())
+		return systemContextLoadedMsg{content: content, err: err, epoch: epoch}
+	}
 }
 
 func (m *Model) returnToSettings() tea.Cmd {
