@@ -6,7 +6,9 @@ import (
 	"strings"
 )
 
-const agentFilename = "AGENT.md"
+// agentFilenames are the project context files checked in each directory,
+// in priority order: AGENTS.md first, AGENT.md as fallback.
+var agentFilenames = []string{"AGENTS.md", "AGENT.md"}
 
 // GlobalSystemContextPath returns the path to the user-editable global system
 // prompt file stored in the state root.
@@ -38,8 +40,9 @@ func WriteGlobalSystemContext(root string, content string) error {
 	return os.WriteFile(p, []byte(content+"\n"), 0600)
 }
 
-// DiscoverAgentMD walks upward from cwd looking for AGENT.md. It returns the
-// first file found and its content. If none is found, it returns "".
+// DiscoverAgentMD walks upward from cwd looking for AGENTS.md, falling back
+// to AGENT.md in each directory. It returns the first file found and its
+// content. If none is found, it returns "".
 func DiscoverAgentMD(cwd string) string {
 	if cwd == "" {
 		return ""
@@ -49,9 +52,10 @@ func DiscoverAgentMD(cwd string) string {
 		return ""
 	}
 	for {
-		p := filepath.Join(dir, agentFilename)
-		if content := readFileTrimmed(p); content != "" {
-			return content
+		for _, name := range agentFilenames {
+			if content := readFileTrimmed(filepath.Join(dir, name)); content != "" {
+				return content
+			}
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {

@@ -52,7 +52,7 @@ func TestDiscoverAgentMD(t *testing.T) {
 	}
 
 	// Place AGENT.md in the sub directory.
-	agentPath := filepath.Join(sub, agentFilename)
+	agentPath := filepath.Join(sub, "AGENT.md")
 	if err := os.WriteFile(agentPath, []byte("  project rules  "), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -64,11 +64,42 @@ func TestDiscoverAgentMD(t *testing.T) {
 	if err := os.Remove(agentPath); err != nil {
 		t.Fatal(err)
 	}
-	parentAgent := filepath.Join(root, agentFilename)
+	parentAgent := filepath.Join(root, "AGENT.md")
 	if err := os.WriteFile(parentAgent, []byte("parent agent"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	if got := DiscoverAgentMD(sub); got != "parent agent" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestDiscoverAgentMDPrefersAgentsMD(t *testing.T) {
+	dir := t.TempDir()
+
+	// AGENTS.md wins when both exist in the same directory.
+	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("plural rules"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "AGENT.md"), []byte("singular rules"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := DiscoverAgentMD(dir); got != "plural rules" {
+		t.Fatalf("got %q", got)
+	}
+
+	// Without AGENTS.md, AGENT.md is the fallback.
+	if err := os.Remove(filepath.Join(dir, "AGENTS.md")); err != nil {
+		t.Fatal(err)
+	}
+	if got := DiscoverAgentMD(dir); got != "singular rules" {
+		t.Fatalf("got %q", got)
+	}
+
+	// Empty AGENTS.md falls through to AGENT.md in the same directory.
+	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("   "), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := DiscoverAgentMD(dir); got != "singular rules" {
 		t.Fatalf("got %q", got)
 	}
 }
@@ -98,7 +129,7 @@ func TestSystemContextCombines(t *testing.T) {
 	if err := WriteGlobalSystemContext(root, ""); err != nil {
 		t.Fatal(err)
 	}
-	agentPath := filepath.Join(proj, agentFilename)
+	agentPath := filepath.Join(proj, "AGENTS.md")
 	if err := os.WriteFile(agentPath, []byte("project rules"), 0644); err != nil {
 		t.Fatal(err)
 	}
