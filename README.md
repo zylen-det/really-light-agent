@@ -1,13 +1,10 @@
 # rla
 
-A **Really Light Agent.** with general built-in capabilities (`browser`, `web_search`, `web_fetch`, `mcp`, etc)
+A **Really Light Agent** with built-in browser control, web search, and MCP support.
 
-Runtime light as codex
-> See the [Linux](.benchmark/codex-vs-rla-linux.md) and [Windows](.benchmark/codex-vs-rla-windows.md) benchmarks.
+Runtime as light as Codex. See the [Linux](.benchmark/codex-vs-rla-linux.md) and [Windows](.benchmark/codex-vs-rla-windows.md) benchmarks.
 
-Context lean as pi
-> Cost ~500 tokens for a hello
-
+Context as lean as Pi. A simple "hello" costs about 500 tokens.
 
 ![rla command palette](artifacts/tui/current-commands.png)
 
@@ -18,45 +15,53 @@ On Linux x86-64, install the latest release with:
 ```sh
 curl -fsSL https://github.com/zylen-det/really-light-agent/releases/latest/download/install.sh | sh
 ```
-## Web UI
 
-A browser-based interface is available in [`webui/`](webui/). Install [Bun](https://bun.sh/) and `rla`, then run:
-
-```sh
-cd webui
-bun install
-bun run dev
-```
-
-Open <http://127.0.0.1:5173>. See the [Web UI README](webui/README.md) for configuration and production build instructions.
+Run `rla` to start the TUI and a local daemon automatically. Use `/connect` to set up a model provider.
 
 ## Why another agent?
 
-Most coding agents force a trade-off between raw capability and overhead. `rla` cuts the bloat without cutting the tools:
+- **Built-in tools** — Browse the web, search code, and edit files without plugins.
+- **Persistent sessions** — Close the TUI while the agent works. Reconnect from another client at any time.
+- **Automatic output compression** — `rla` uses `rtk` to compress command output when available.
 
-- **Codex performance, Pi hygiene:** Full native toolset—including headless `browser` control, `web_search`, and `web_fetch`—running on a minimal, transparent context footprint.
-- **Persistent daemon, multi-client sessions:** Frontend and backend are decoupled. Close the TUI and the agent keeps working. Attach multiple frontends to the same session with zero configuration—every client sees the live stream and can send messages concurrently.
-- **Zero-scroll history navigation:** Jump directly to any point in the session tree with `/jumpto`, or hit `Esc` to browse and search the transcript with full Vim keybindings (`j`/`k`, `gg`/`G`, `/`, `n`/`N`).
-- **Flexible model routing:** Connects to any provider supported by [Fantasy](https://github.com/charmbracelet/fantasy) (Charmbracelet), a native custom `codex` backend, or any custom OpenAI-compatible endpoint—including local runtimes like `llama.cpp`.
-- **Automatic `rtk` integration:** Detects `rtk` on your system and uses it automatically to compress command output; silently falls back if not installed.
+## Other features
+
+- **History navigation** — Jump with `/jumpto`, or press `Esc` to browse and search with Vim keybindings.
+- **Providers** — [Fantasy](https://github.com/charmbracelet/fantasy) providers, native Codex, and OpenAI-compatible endpoints including `llama.cpp`.
+- **Integrations** — [Web UI](webui/README.md) and automatic status reporting in Herdr panes.
 
 ## Architecture
 
-`rla` separates the TUI client from the background session daemon:
+One daemon, multiple frontends. Clients attached to the same session share its state and live stream.
 
-- **Detached execution:** Closing a terminal window disconnects the frontend without interrupting active turns or killing background tasks. Reconnect anytime to pick up where it left off.
-- **Multi-frontend sync:** Multiple TUI instances can attach to a single session out of the box—no extra flags or setup required. State, streaming tokens, and user inputs stay synchronized across all connected views.
-
-Running `rla` with no flags starts the TUI and spawns a local daemon
-automatically. To run the daemon yourself, use `--serve`:
-
-```sh
-rla --serve                # bind a free port; the startup log reports it
-rla --serve 127.0.0.1:8788 # bind a specific address
+```text
+  Herdr
+    │
+   TUI ────── Web UI ────── ACP Clients
+    │            │               │
+    └────────────┼───────────────┘
+                 │ ACP
+           ┌─────┴─────┐
+           │ rla daemon│
+           ├───────────┤
+           │ Sessions  │
+           │ Engine    │
+           │ Tools     │
+           │ Providers │
+           └───────────┘
 ```
 
-For non-loopback addresses, protect the daemon with `--token`/`--token-file`
-and/or `--tls-cert`/`--tls-key`—any client that can reach it is trusted.
+To run the daemon separately, choose a listen address.
+
+```sh
+rla --serve                # Use a free port and print the address
+rla --serve 127.0.0.1:8788 # Listen locally
+rla --serve 0.0.0.0:8788   # Listen on all IPv4 interfaces
+```
+
+For remote access, use `--token` or `--token-file` for authentication and
+`--tls-cert` with `--tls-key` for encryption.
+
 Use `--idle-timeout DURATION` to shut down after a period of inactivity, and
 `--url-file PATH` to write the effective daemon URL for other clients
 (`rla --connect ws://...`).
@@ -75,15 +80,7 @@ Use `--idle-timeout DURATION` to shut down after a period of inactivity, and
 | `web_search` | Search the web |
 | `browser` | Browse and interact with web pages |
 
-`rla` also supports MCP servers through explicit trusted configuration.
-
-## Providers
-
-Configure models via `/connect` or your config file:
-
-- **Fantasy providers:** Out-of-the-box support for all model providers integrated with Charmbracelet's Fantasy library.
-- **Native Codex:** Built-in custom `codex` provider implementation.
-- **Custom & Local:** Bring any custom endpoint or local inference server (e.g., `llama.cpp`).
+Use `/mcp connect` to add tools from an MCP server.
 
 ## Commands
 
@@ -112,33 +109,27 @@ Configure models via `/connect` or your config file:
 | `/help` | Show keyboard shortcuts and commands |
 | `/exit` | Quit the TUI |
 
-
-### Command palette and ecosystem management
+### Command palette and skills
 
 Type `/` or press `Ctrl+K` to open the command palette. Select `skill` or
-`mcp` and press Space to see its subcommands; Esc returns to the parent menu.
-The install and connect forms accept Enter to review the requested change and
-Esc to cancel. Direct command arguments remain available as shown above.
+`mcp` and press `Space` for subcommands. Press `Enter` to review a change or `Esc` to go back.
 
-Skills and MCP servers are enabled or disabled globally. Use their `list`
-menus and press Enter on an item to toggle it. Installing a skill copies a local
-directory containing `SKILL.md`; registering an MCP server requires an explicit
-confirmation. MCP registration does not test or start the server: connections
-are made lazily when a turn needs them. HTTP endpoints are accepted, including
-plain http for local and LAN servers.
+Type `@` to select a skill. Only explicitly referenced skills are added to the model's context.
 
 ### State files
 
-Session metadata is stored at `<state-root>/sessions/<session-id>/session.json`,
-and history is stored beside it as `history.jsonl`. Global skill and MCP
-settings are stored at `<state-root>/ecosystem.json`. The default state root is
-`$RLA_STATE`, then `$XDG_STATE_HOME/rla`, then `~/.local/state/rla`; use
-`--state` to override it. Session branch and fork operations do not roll back
-or isolate files in the working directory.
+| File | Purpose |
+| --- | --- |
+| `sessions/<id>/session.json` | Session metadata |
+| `sessions/<id>/history.jsonl` | Conversation history |
+| `ecosystem.json` | Global skill and MCP settings |
+| `system.md` | Global system instructions |
+
+**State root precedence** — `--state` → `$RLA_STATE` → `$XDG_STATE_HOME/rla` → `~/.local/state/rla`
+
+Branches and forks share the working directory. Switching branches does not restore files.
 
 ## Shortcuts
-
-Press `Esc` to enter Vim browse mode for friction-free transcript navigation; press `i`, `a`, or `Enter` to drop back into input mode.
 
 | Key | Action |
 | --- | --- |
@@ -153,12 +144,3 @@ Press `Esc` to enter Vim browse mode for friction-free transcript navigation; pr
 | `gg` / `G` | Scroll to top / bottom |
 | `/` | Search transcript |
 | `n` / `N` | Next / previous search result |
-
-## Manual release
-
-Run **Actions → Manual release → Run workflow**, select the source branch,
-enter a new tag such as `v1.0.0`, and optionally mark it as a prerelease. The
-workflow runs the Linux test suite, builds Linux and Windows amd64 executables,
-and publishes them with SHA-256 checksums to a GitHub Release. The repository
-must allow the workflow to write contents. Windows binaries are cross-compiled;
-this workflow does not yet run the application or tests on Windows.
