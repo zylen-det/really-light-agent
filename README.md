@@ -42,7 +42,7 @@ Run `rla` to start the TUI and a local daemon automatically. Use `/connect` to s
 
 - **History navigation** — Jump with `/jumpto`, or press `Esc` to browse and search with Vim keybindings.
 - **Providers** — [Fantasy](https://github.com/charmbracelet/fantasy) providers, native Codex, and OpenAI-compatible endpoints including `llama.cpp`.
-- **Integrations** — [Web UI](webui/README.md) and automatic status reporting in Herdr panes.
+- **Integrations** — [Web UI](webui/README.md) and [Herdr](https://github.com/herdrdev/herdr) support.
 
 ## Architecture
 
@@ -73,7 +73,7 @@ rla --serve 127.0.0.1:8788 # Listen locally
 rla --serve 0.0.0.0:8788   # Listen on all IPv4 interfaces
 ```
 
-For remote access, use `--token` or `--token-file` for authentication and
+You can also use `--token` or `--token-file` for authentication and
 `--tls-cert` with `--tls-key` for encryption.
 
 Use `--idle-timeout DURATION` to shut down after a period of inactivity, and
