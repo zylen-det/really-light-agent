@@ -82,3 +82,47 @@ func TestRecentWindowReadsLongEntryAcrossChunks(t *testing.T) {
 		t.Fatalf("events=%d err=%v", len(got), err)
 	}
 }
+
+func TestSubscribeReplaysOnlyActiveBranchAfterSwitch(t *testing.T) {
+	m, err := New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	snap, err := m.Create(t.TempDir(), "model", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _ := m.state(snap.ID)
+	s.mu.Lock()
+	s.appendLocked(Entry{ID: "root", Type: "message", Role: "user", Text: "root"})
+	s.appendLocked(Entry{ID: "branchA", Type: "message", Role: "assistant", Text: "branchA"})
+	s.leaf = "root"
+	s.appendLocked(Entry{ID: "branchB", Type: "message", Role: "assistant", Text: "branchB"})
+	s.mu.Unlock()
+
+	if err := m.Switch(snap.ID, "branchA"); err != nil {
+		t.Fatal(err)
+	}
+	_, winEvents, _, closeWin, err := m.SubscribeWindow(snap.ID, 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeWin()
+	if len(winEvents) != 2 || winEvents[0].Text != "root" || winEvents[1].Text != "branchA" {
+		t.Fatalf("SubscribeWindow leaked inactive branch: %+v", winEvents)
+	}
+
+	_, recentCh, closeRecent, err := m.SubscribeRecent(snap.ID, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeRecent()
+	var recent []string
+	for len(recentCh) > 0 {
+		recent = append(recent, (<-recentCh).Text)
+	}
+	if len(recent) != 2 || recent[0] != "root" || recent[1] != "branchA" {
+		t.Fatalf("SubscribeRecent leaked inactive branch: %+v", recent)
+	}
+}

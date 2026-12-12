@@ -204,3 +204,26 @@ func TestMarkdownTableContentNotLostWhenClipped(t *testing.T) {
 		t.Fatalf("content lost: %q", joined)
 	}
 }
+
+func TestMarkdownTableCellsWrapWithoutTearingGrid(t *testing.T) {
+	source := "| Feature | Description | Status |\n|---|---|---|\n| Table | This cell has English words and 很長的中文測試內容 that wraps across lines | Ready |\n"
+	rows := renderMarkdownLines(source, 50)
+	if len(rows) <= 3 {
+		t.Fatalf("expected wrapped table to span more than 3 lines, got %d: %q", len(rows), rows)
+	}
+	for _, row := range rows {
+		if w := ansi.StringWidth(row); w > 50 {
+			t.Fatalf("row exceeded width 50 (%d): %q", w, stripANSI(row))
+		}
+		plain := stripANSI(row)
+		if !strings.HasPrefix(plain, "│") && !strings.HasPrefix(plain, "├") {
+			t.Fatalf("broken table border: %q", plain)
+		}
+	}
+	joined := stripANSI(strings.Join(rows, "\n"))
+	for _, want := range []string{"English", "很長的中文測試", "內容", "across", "Ready"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("wrapped table lost %q in:\n%s", want, joined)
+		}
+	}
+}

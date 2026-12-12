@@ -21,11 +21,14 @@ type jumptoMessage struct {
 	id, parent string
 	role       string
 	text       string
+	treePrefix string
+	active     bool
 }
 
 type jumptoDialog struct {
 	open, loading        bool
 	tree                 bool
+	treeHasMore          bool
 	settings             bool
 	skillpick            bool
 	ecosystem            string
@@ -220,7 +223,15 @@ func (d *jumptoDialog) lines(width, height int) []string {
 				label = fmt.Sprintf("%s%-18s %s", marker, item.role, item.text)
 			}
 			if d.tree {
-				label = fmt.Sprintf("%s%s ← %s  %s", marker, item.id, item.parent, strings.Join(strings.Fields(sanitize(item.text)), " "))
+				activeMark := ""
+				if item.active {
+					activeMark = "● "
+				}
+				role := item.role
+				if role == "" {
+					role = "node"
+				}
+				label = fmt.Sprintf("%s%s%s%s: %s", marker, item.treePrefix, activeMark, role, strings.Join(strings.Fields(sanitize(item.text)), " "))
 			}
 			if i == d.selected {
 				label = paletteSelectedStyle.Render(label)

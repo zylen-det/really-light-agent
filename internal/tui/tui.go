@@ -123,6 +123,7 @@ type Model struct {
 	sessionID             string
 	sessionTitle          string
 	sessionCWD            string
+	sessionLeaf           string
 	events                []session.Event
 	input                 string
 	longEditor            *longTextEditor
@@ -470,6 +471,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.applySnapshotContext(v.snapshot)
 			}
 			m.sessionCWD = v.snapshot.CWD
+			m.sessionLeaf = v.snapshot.Leaf
 			m.model = v.snapshot.Model
 			m.reasoning = v.snapshot.Reasoning
 			m.permissionMode = normalizePermissionMode(v.snapshot.PermissionMode)
@@ -962,10 +964,8 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.jumptoDialog.loading = false
 		if m.jumptoDialog.tree {
-			m.jumptoDialog.items = nil
-			for _, e := range v.entries {
-				m.jumptoDialog.items = append(m.jumptoDialog.items, jumptoMessage{id: e.ID, parent: e.ParentID, seq: e.Seq, text: e.Type + " " + e.Text, role: e.Role})
-			}
+			m.jumptoDialog.treeHasMore = len(v.entries) == 200
+			m.jumptoDialog.items = treeMessages(v.entries, m.sessionLeaf)
 		} else {
 			m.jumptoDialog.items = jumptoMessages(v.entries)
 		}
@@ -993,6 +993,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.networkErrorRecorded = false
 		m.sessionTitle = clipText(v.snapshot.Title, 30)
 		m.sessionCWD = v.snapshot.CWD
+		m.sessionLeaf = v.snapshot.Leaf
 		m.model = v.snapshot.Model
 		m.reasoning = v.snapshot.Reasoning
 		m.permissionMode = normalizePermissionMode(v.snapshot.PermissionMode)
@@ -1466,7 +1467,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, m.loadTreePage(d.offset - 200)
 				}
 			case tea.KeyPgDown:
-				if d.tree && len(d.items) == 200 {
+				if d.tree && d.treeHasMore {
 					return m, m.loadTreePage(d.offset + 200)
 				}
 			case tea.KeyEnter:

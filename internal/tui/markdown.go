@@ -39,8 +39,8 @@ type markdownTerminal struct {
 	lines  []string
 }
 
-func (r *markdownTerminal) add(s, prefix string) {
-	available := max(1, r.width-lipgloss.Width(prefix))
+func wrapMarkdownLine(s string, available int) []string {
+	available = max(1, available)
 	// CJK text normally wraps between characters, even without spaces. Tell
 	// the ANSI-aware wrapper about those breakpoints so it does not move an
 	// entire Chinese phrase to the next line after an English word or link.
@@ -61,7 +61,12 @@ func (r *markdownTerminal) add(s, prefix string) {
 		}
 		parts = append(parts, strings.Split(line, "\n")...)
 	}
-	for _, part := range parts {
+	return parts
+}
+
+func (r *markdownTerminal) add(s, prefix string) {
+	available := max(1, r.width-lipgloss.Width(prefix))
+	for _, part := range wrapMarkdownLine(s, available) {
 		r.lines = append(r.lines, prefix+part)
 	}
 }
@@ -102,9 +107,9 @@ func (r *markdownTerminal) blocks(parent ast.Node, prefix string) {
 		case *ast.ThematicBreak:
 			r.add(strings.Repeat("─", max(1, r.width-lipgloss.Width(prefix))), prefix)
 		case *extast.Table:
-			// Table rows are drawn as fixed-column lines, not flowed text.
-			// Columns wider than the terminal are clipped instead of wrapped,
-			// so a long cell can never tear the │/├─┼─┤ grid apart.
+			// Table rows are drawn as fixed-column lines; cells wider than
+			// their column wrap onto additional lines padded to the same
+			// column width so the │/├─┼─┤ grid stays aligned.
 			const tableFrame = 3
 			available := max(8, r.width-lipgloss.Width(prefix)-tableFrame)
 			var rows [][]string
@@ -147,22 +152,47 @@ func (r *markdownTerminal) blocks(parent ast.Node, prefix string) {
 				}
 				widths[widest] = max(1, widths[widest]-1)
 			}
+			for j := range widths {
+				widths[j] = max(1, widths[j])
+			}
 			addTableLine := func(line string) {
 				r.lines = append(r.lines, prefix+ansi.Truncate(line, max(1, r.width-lipgloss.Width(prefix)), ""))
 			}
 			for i, cells := range rows {
-				var pieces []string
-				for j, cell := range cells {
-					if i == 0 {
-						cell = headingStyle.Render(cell)
+				wrapped := make([][]string, len(widths))
+				maxLines := 1
+				for j := range widths {
+					cell := ""
+					if j < len(cells) {
+						cell = cells[j]
 					}
-					// ansi.Truncate is escape-aware so styled cells (bold,
-					// inline code, links) survive clipping with intact SGR
-					// sequences.
-					piece := ansi.Truncate(cell, widths[j], "")
-					pieces = append(pieces, piece+strings.Repeat(" ", max(0, widths[j]-ansi.StringWidth(piece))))
+					lines := wrapMarkdownLine(cell, widths[j])
+					if len(lines) == 0 {
+						lines = []string{""}
+					}
+					wrapped[j] = lines
+					if len(lines) > maxLines {
+						maxLines = len(lines)
+					}
 				}
-				addTableLine(accentStyle.Render("│ ") + strings.Join(pieces, accentStyle.Render(" │ ")) + accentStyle.Render(" │"))
+				for lineIdx := 0; lineIdx < maxLines; lineIdx++ {
+					var pieces []string
+					for j := range widths {
+						sub := ""
+						if lineIdx < len(wrapped[j]) {
+							sub = wrapped[j][lineIdx]
+						}
+						if i == 0 && sub != "" {
+							sub = headingStyle.Render(sub)
+						}
+						// ansi.Truncate is escape-aware so styled cells (bold,
+						// inline code, links) survive width clamping with intact SGR
+						// sequences.
+						piece := ansi.Truncate(sub, widths[j], "")
+						pieces = append(pieces, piece+strings.Repeat(" ", max(0, widths[j]-ansi.StringWidth(piece))))
+					}
+					addTableLine(accentStyle.Render("│ ") + strings.Join(pieces, accentStyle.Render(" │ ")) + accentStyle.Render(" │"))
+				}
 				if i == 0 && len(widths) > 0 {
 					var bars []string
 					for _, w := range widths {

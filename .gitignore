@@ -18,3 +18,7 @@ node_modules/
 # OS / editor files
 .DS_Store
 *.swp
+
+# Local scratch / notes
+tmp-e2e-driver/
+todo.txt

@@ -465,7 +465,7 @@ func (m *Manager) SubscribeWindow(id string, width, height int) (Snapshot, []Eve
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	events, err := recentWindow(s.historyPath, width, height)
+	events, err := recentWindowForLeaf(s.historyPath, s.leaf, s.seq > 0, width, height)
 	if err != nil {
 		return Snapshot{}, nil, nil, nil, err
 	}
@@ -495,28 +495,29 @@ func (m *Manager) subscribe(id string, after uint64, recent int) (Snapshot, <-ch
 	if e := s.loadLocked(); e != nil {
 		return Snapshot{}, nil, nil, e
 	}
-	if recent > 0 && len(s.entries) > recent {
-		start := len(s.entries) - recent
+	entries := s.activeEntries()
+	if recent > 0 && len(entries) > recent {
+		start := len(entries) - recent
 		// Keep a turn together when the tail boundary falls in the middle of
 		// its tools or a pending permission. The active turn can legitimately
 		// be larger than the normal tail limit.
-		turn := s.entries[start].Event().TurnID
+		turn := entries[start].Event().TurnID
 		if turn != "" {
-			for start > 0 && s.entries[start-1].Event().TurnID == turn {
+			for start > 0 && entries[start-1].Event().TurnID == turn {
 				start--
 			}
 		}
 		if s.busy && s.turnID != "" {
-			for start > 0 && s.entries[start-1].Event().TurnID == s.turnID {
+			for start > 0 && entries[start-1].Event().TurnID == s.turnID {
 				start--
 			}
 		}
-		seq := entryEventSeq(s.entries[start])
+		seq := entryEventSeq(entries[start])
 		if seq > 0 {
 			after = seq - 1
 		}
 	}
-	replay := s.eventsAfter(after)
+	replay := eventsAfterEntries(entries, after)
 	c := make(chan Event, len(replay)+64)
 	for _, x := range replay {
 		select {
@@ -540,8 +541,12 @@ func (m *Manager) subscribe(id string, after uint64, recent int) (Snapshot, <-ch
 	}, nil
 }
 func (s *sessionState) eventsAfter(after uint64) []Event {
+	return eventsAfterEntries(s.entries, after)
+}
+
+func eventsAfterEntries(entries []Entry, after uint64) []Event {
 	out := make([]Event, 0)
-	for _, e := range s.entries {
+	for _, e := range entries {
 		if seq := entryEventSeq(e); seq > after {
 			ev := e.Event()
 			if ev.Seq == 0 {
@@ -854,6 +859,14 @@ func (s *sessionState) activeChain() []Entry {
 		e := s.entries[before]
 		chain = append(chain, e)
 		id = e.ParentID
+	}
+	return chain
+}
+
+func (s *sessionState) activeEntries() []Entry {
+	chain := s.activeChain()
+	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
+		chain[i], chain[j] = chain[j], chain[i]
 	}
 	return chain
 }

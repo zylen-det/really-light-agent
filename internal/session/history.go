@@ -139,6 +139,13 @@ func latestContextUsage(path, leaf, model string) (json.RawMessage, error) {
 // recentWindow reads backward in fixed-sized chunks and stops once the
 // estimated viewport is filled, without loading the entire history.
 func recentWindow(path string, width, height int) ([]Event, error) {
+	return recentWindowForLeaf(path, "", false, width, height)
+}
+
+func recentWindowForLeaf(path, leaf string, hasHistory bool, width, height int) ([]Event, error) {
+	if hasHistory && leaf == "" {
+		return nil, nil
+	}
 	f, err := os.Open(path)
 	if os.IsNotExist(err) {
 		return nil, nil
@@ -158,6 +165,7 @@ func recentWindow(path string, width, height int) ([]Event, error) {
 	budget := max(12, min(height, 200)+5)
 	columns := max(16, width-12)
 	const maxEntries = 500
+	wantID := leaf
 	consume := func(line []byte) bool {
 		if len(bytes.TrimSpace(line)) == 0 {
 			return false
@@ -165,6 +173,20 @@ func recentWindow(path string, width, height int) ([]Event, error) {
 		var entry Entry
 		if json.Unmarshal(line, &entry) != nil {
 			return false
+		}
+		reachedRoot := false
+		if wantID != "" {
+			if entry.ID != wantID {
+				return false
+			}
+			if entry.ParentID != "" {
+				wantID = entry.ParentID
+			} else if entry.Seq <= 1 {
+				wantID = ""
+				reachedRoot = true
+			} else {
+				wantID = ""
+			}
 		}
 		ev := entry.Event()
 		newest = append(newest, ev)
@@ -176,7 +198,7 @@ func recentWindow(path string, width, height int) ([]Event, error) {
 		case "tool_start", "reasoning_end":
 			rows += 2
 		}
-		return len(newest) >= maxEntries || (rows >= budget && ev.Type == "message" && ev.Role == "user")
+		return reachedRoot || len(newest) >= maxEntries || (rows >= budget && ev.Type == "message" && ev.Role == "user")
 	}
 	for remaining > 0 {
 		size := min(int64(64*1024), remaining)

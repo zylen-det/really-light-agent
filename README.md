@@ -6,14 +6,30 @@ Runtime as light as Codex. See the [Linux](.benchmark/codex-vs-rla-linux.md) and
 
 Context as lean as Pi. A simple "hello" costs about 500 tokens.
 
+("Light" refers to runtime memory/CPU and prompt context; the single static binary bundles built-in browser control and model provider SDKs.)
+
 ![rla command palette](artifacts/tui/current-commands.png)
 
 ## Install
 
-On Linux x86-64, install the latest release with:
+### Linux (x86-64)
 
 ```sh
 curl -fsSL https://github.com/zylen-det/really-light-agent/releases/latest/download/install.sh | sh
+```
+
+### Windows (x86-64)
+
+Download `rla-windows-amd64.exe` from the [latest release](https://github.com/zylen-det/really-light-agent/releases/latest).
+
+### Build from source
+
+Requires Go (matching [go.mod](go.mod)):
+
+```sh
+git clone https://github.com/zylen-det/really-light-agent.git
+cd really-light-agent
+go build ./cmd/rla
 ```
 
 Run `rla` to start the TUI and a local daemon automatically. Use `/connect` to set up a model provider.

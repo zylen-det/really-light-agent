@@ -1,9 +1,92 @@
 package tui
 
 import (
-	tea "charm.land/bubbletea/v2"
 	"context"
+	"strings"
+
+	tea "charm.land/bubbletea/v2"
+
+	"really-light-agent/internal/session"
 )
+
+func treeMessages(entries []session.Entry, activeLeaf string) []jumptoMessage {
+	parentByID := make(map[string]string, len(entries))
+	visible := make([]session.Entry, 0, len(entries))
+	visibleSet := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		if e.ID != "" {
+			parentByID[e.ID] = e.ParentID
+		}
+		if (e.Type == "message" || e.Type == "summary") && strings.TrimSpace(e.Text) != "" {
+			visible = append(visible, e)
+			if e.ID != "" {
+				visibleSet[e.ID] = true
+			}
+		}
+	}
+	resolveVisible := func(id string) string {
+		seen := make(map[string]bool)
+		for id != "" && !visibleSet[id] && !seen[id] {
+			seen[id] = true
+			id = parentByID[id]
+		}
+		if visibleSet[id] {
+			return id
+		}
+		return ""
+	}
+	activeVisible := resolveVisible(activeLeaf)
+	children := make(map[string][]session.Entry, len(visible))
+	var roots []session.Entry
+	for _, e := range visible {
+		p := resolveVisible(e.ParentID)
+		if p == "" || p == e.ID {
+			roots = append(roots, e)
+			continue
+		}
+		children[p] = append(children[p], e)
+	}
+	out := make([]jumptoMessage, 0, len(visible))
+	var walk func(node session.Entry, prefix string, isRoot, isLast bool)
+	walk = func(node session.Entry, prefix string, isRoot, isLast bool) {
+		nodePrefix := ""
+		childPrefix := prefix
+		if !isRoot {
+			if isLast {
+				nodePrefix = prefix + "└─ "
+				childPrefix = prefix + "   "
+			} else {
+				nodePrefix = prefix + "├─ "
+				childPrefix = prefix + "│  "
+			}
+		}
+		role := strings.ToLower(strings.TrimSpace(node.Role))
+		if role == "" {
+			if node.Type == "summary" {
+				role = "summary"
+			} else {
+				role = "assistant"
+			}
+		}
+		out = append(out, jumptoMessage{
+			seq:        node.Seq,
+			id:         node.ID,
+			parent:     node.ParentID,
+			role:       role,
+			text:       node.Text,
+			treePrefix: nodePrefix,
+			active:     activeVisible != "" && node.ID == activeVisible,
+		})
+		kids := children[node.ID]
+		for i, k := range kids {
+			walk(k, childPrefix, false, i == len(kids)-1)
+		}
+	}
+	for i, r := range roots {
+		walk(r, "", true, i == len(roots)-1)
+	}
+	return out
+}
 
 func (m *Model) loadTreePage(offset int) tea.Cmd {
 	d := &m.jumptoDialog

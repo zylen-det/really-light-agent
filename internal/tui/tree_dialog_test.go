@@ -60,3 +60,25 @@ func TestTreePagesHistory(t *testing.T) {
 		t.Fatalf("second page: %+v", m.jumptoDialog.items)
 	}
 }
+
+func TestTreeFormatsBranchesAndMarksActiveLeaf(t *testing.T) {
+	entries := []session.Entry{
+		{ID: "u1", Type: "message", Role: "user", Text: "root"},
+		{ID: "a1", ParentID: "u1", Type: "message", Role: "assistant", Text: "reply"},
+		{ID: "t1", ParentID: "a1", Type: "turn_end", Text: "completed"},
+		{ID: "u2a", ParentID: "t1", Type: "message", Role: "user", Text: "branchA"},
+		{ID: "a2a", ParentID: "u2a", Type: "message", Role: "assistant", Text: "replyA"},
+		{ID: "t2a", ParentID: "a2a", Type: "turn_end", Text: "completed"},
+		{ID: "u2b", ParentID: "t1", Type: "message", Role: "user", Text: "branchB"},
+	}
+	items := treeMessages(entries, "t2a")
+	if len(items) != 5 {
+		t.Fatalf("expected 5 message nodes, got %d: %+v", len(items), items)
+	}
+	if !items[3].active || items[3].id != "a2a" {
+		t.Fatalf("expected a2a to be marked active, got %+v", items[3])
+	}
+	if items[2].treePrefix == "" || items[4].treePrefix == "" {
+		t.Fatalf("expected branch prefixes on forked nodes: %+v %+v", items[2], items[4])
+	}
+}
