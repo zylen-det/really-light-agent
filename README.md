@@ -6,8 +6,6 @@ Runtime as light as Codex. See the [Linux](.benchmark/codex-vs-rla-linux.md) and
 
 Context as lean as Pi. A simple "hello" costs about 500 tokens.
 
-("Light" refers to runtime memory/CPU and prompt context; the single static binary bundles built-in browser control and model provider SDKs.)
-
 ![rla command palette](artifacts/tui/current-commands.png)
 
 ## Install
