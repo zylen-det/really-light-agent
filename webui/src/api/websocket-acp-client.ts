@@ -180,8 +180,17 @@ export class WebSocketAcpClient implements AcpClient {
     return { ...result, sessions } as ListSessionsResponse;
   }
 
-  createSession(request: NewSessionRequest): Promise<NewSessionResponse> {
-    return this.#request("session/new", stripAgent(request));
+  async createSession(request: NewSessionRequest): Promise<NewSessionResponse> {
+    const response = await this.#request<NewSessionResponse>("session/new", stripAgent(request));
+    if (response?.sessionId) {
+      this.#resumed.set(response.sessionId, {
+        sessionId: response.sessionId,
+        agentId: request.agentId,
+        cwd: request.cwd,
+        additionalDirectories: request.additionalDirectories,
+      });
+    }
+    return response;
   }
 
   async resumeSession(request: ResumeSessionRequest): Promise<ResumeSessionResponse> {
@@ -239,10 +248,12 @@ export class WebSocketAcpClient implements AcpClient {
     if (!pending) throw new Error(`Unknown permission request ${String(requestId)}`);
     await this.#respond(requestId, response);
     this.#permissionRequests.delete(key(requestId));
+    this.#emit({ type: "permission.resolved", requestId, response });
   }
 
   async submitElicitation(requestId: RequestId, response: CreateElicitationResponse): Promise<void> {
     await this.#respond(requestId, response);
+    this.#emit({ type: "elicitation.resolved", requestId, response });
   }
 
   setConfigOption(request: SetSessionConfigOptionRequest): Promise<SetSessionConfigOptionResponse> {

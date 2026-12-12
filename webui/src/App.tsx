@@ -238,6 +238,9 @@ export const App: FC<AppProps> = ({ client }) => {
 
   const upsertMessage = useCallback(
     (role: ChatMessage["role"], update: MessageUpdate | MessageChunk, append: boolean) => {
+      // React may run the updater after the history page has finished applying.
+      const historical = prependTimelineRef.current !== null;
+      const streaming = append && !historical && !replayingRef.current;
       const messageId = activeMessageSegments().message(role, update.messageId);
       addTimelineItem("message", messageId);
       setMessages((current) => {
@@ -277,10 +280,10 @@ export const App: FC<AppProps> = ({ client }) => {
           ...existing,
           role,
           content,
-          streaming: append && !prependTimelineRef.current && !replayingRef.current,
+          streaming,
         };
         if (index < 0) {
-          const settled = current.some((message) => message.streaming)
+          const settled = !historical && current.some((message) => message.streaming)
             ? current.map((message) => (message.streaming ? { ...message, streaming: false } : message))
             : current;
           return [...settled, next];
@@ -295,7 +298,7 @@ export const App: FC<AppProps> = ({ client }) => {
     (patch: ToolCallUpdate) => {
       activeMessageSegments().tool(patch.toolCallId);
       addTimelineItem("tool", patch.toolCallId);
-      finishMessageStreaming();
+      if (!prependTimelineRef.current) finishMessageStreaming();
       setToolCalls((current) => {
         const existing = current.find((toolCall) => toolCall.toolCallId === patch.toolCallId) ?? {
           toolCallId: patch.toolCallId,
@@ -339,6 +342,15 @@ export const App: FC<AppProps> = ({ client }) => {
 
   const applySessionUpdate = useCallback(
     (sessionId: string, update: SessionUpdate) => {
+      if (prependTimelineRef.current) {
+        switch (update.sessionUpdate) {
+          case "session_info_update":
+          case "state_update":
+          case "config_option_update":
+          case "replay_complete":
+            return;
+        }
+      }
       if (update.sessionUpdate === "session_info_update") {
         const patch = update as { title?: string | null; updatedAt?: string | null };
         setSessions((current) =>
@@ -646,15 +658,17 @@ export const App: FC<AppProps> = ({ client }) => {
       ) {
         return;
       }
-      if (replayingRef.current && replayQueueRef.current.length > 0) {
+      if (replayingRef.current) {
         replayingRef.current = false;
         const queued = replayQueueRef.current;
         replayQueueRef.current = [];
         for (const item of queued) applySessionUpdate(first.sessionId, item);
         historyReadyRef.current = true;
         finishMessageStreaming();
-        setVisibleTailCount(initialVisibleItems);
-        setSnapToken((token) => token + 1);
+        if (queued.length > 0) {
+          setVisibleTailCount(initialVisibleItems);
+          setSnapToken((token) => token + 1);
+        }
       }
       setConfigOptions(resumed.configOptions ?? []);
       setSessionReady(true);
@@ -840,18 +854,31 @@ export const App: FC<AppProps> = ({ client }) => {
           ) {
             return;
           }
-          if (replayingRef.current && replayQueueRef.current.length > 0) {
+          if (replayingRef.current) {
             replayingRef.current = false;
             const queued = replayQueueRef.current;
             replayQueueRef.current = [];
             for (const item of queued) applySessionUpdate(session.sessionId, item);
             historyReadyRef.current = true;
             finishMessageStreaming();
-            setVisibleTailCount(initialVisibleItems);
-            setSnapToken((token) => token + 1);
+            if (queued.length > 0) {
+              setVisibleTailCount(initialVisibleItems);
+              setSnapToken((token) => token + 1);
+            }
           }
           setConfigOptions(response.configOptions ?? []);
           setSessionReady(true);
+        })
+        .catch((error: unknown) => {
+          if (
+            operationGeneration !== sessionOperationGenerationRef.current ||
+            currentSessionIdRef.current !== session.sessionId
+          ) {
+            return;
+          }
+          replayingRef.current = false;
+          replayQueueRef.current = [];
+          showToast(error instanceof Error ? error.message : "Unable to resume session");
         });
     },
     [
@@ -988,16 +1015,24 @@ export const App: FC<AppProps> = ({ client }) => {
 
   const resolvePermission = useCallback(
     (requestId: PendingPermission["requestId"], optionId: string) => {
-      void client.resolvePermission(requestId, { outcome: { outcome: "selected", optionId } });
+      void client
+        .resolvePermission(requestId, { outcome: { outcome: "selected", optionId } })
+        .catch((error: unknown) =>
+          showToast(error instanceof Error ? error.message : "Unable to resolve permission"),
+        );
     },
-    [client],
+    [client, showToast],
   );
 
   const respondElicitation = useCallback(
     (requestId: PendingElicitation["requestId"], response: CreateElicitationResponse) => {
-      void client.submitElicitation(requestId, response);
+      void client
+        .submitElicitation(requestId, response)
+        .catch((error: unknown) =>
+          showToast(error instanceof Error ? error.message : "Unable to submit elicitation"),
+        );
     },
-    [client],
+    [client, showToast],
   );
 
   const closeActiveSession = () => {
@@ -1006,10 +1041,14 @@ export const App: FC<AppProps> = ({ client }) => {
     setSheet(null);
     setSessionReady(false);
     setAgentState("idle");
-    void client.closeSession({
-      sessionId: activeSession.sessionId,
-      agentId: activeSession.agentId,
-    });
+    void client
+      .closeSession({
+        sessionId: activeSession.sessionId,
+        agentId: activeSession.agentId,
+      })
+      .catch((error: unknown) =>
+        showToast(error instanceof Error ? error.message : "Unable to close session"),
+      );
   };
 
   const deleteActiveSession = () => {
@@ -1022,10 +1061,10 @@ export const App: FC<AppProps> = ({ client }) => {
     sessionOperationGenerationRef.current += 1;
     setSheet(null);
     setSessionReady(false);
-    resetSessionView();
     void client
       .deleteSession({ sessionId: activeSession.sessionId, agentId: activeSession.agentId })
       .then((response) => {
+        resetSessionView();
         setSessions(response.sessions);
         const next = response.sessions[0];
         if (next) selectSession(next);
@@ -1034,9 +1073,10 @@ export const App: FC<AppProps> = ({ client }) => {
           setActiveSessionId("");
         }
       })
-      .catch((error: unknown) =>
-        showToast(error instanceof Error ? error.message : "Unable to delete session"),
-      );
+      .catch((error: unknown) => {
+        setSessionReady(true);
+        showToast(error instanceof Error ? error.message : "Unable to delete session");
+      });
   };
 
   const updateConfig = (configId: string, type: "id" | "boolean", value: string | boolean) => {
@@ -1046,7 +1086,11 @@ export const App: FC<AppProps> = ({ client }) => {
         : type === "boolean" && typeof value === "boolean"
           ? client.setConfigOption({ sessionId: activeSessionId, configId, type, value })
           : undefined;
-    void request?.then((response) => setConfigOptions(response.configOptions));
+    void request
+      ?.then((response) => setConfigOptions(response.configOptions))
+      .catch((error: unknown) =>
+        showToast(error instanceof Error ? error.message : "Unable to update configuration"),
+      );
   };
 
   const visibleTimeline = useMemo(() => {
@@ -1210,7 +1254,7 @@ export const App: FC<AppProps> = ({ client }) => {
             permissions={permissions}
             elicitations={elicitations}
             onScrollerReady={handleScrollerReady}
-            onLoadOlder={loadOlderMessages}
+            onLoadOlder={hasEarlier ? loadOlderMessages : undefined}
             onOpenMobileTool={(toolCallId) => {
               setSheetToolId(toolCallId);
               setSheet("tool");

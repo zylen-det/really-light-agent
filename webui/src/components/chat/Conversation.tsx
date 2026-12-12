@@ -274,25 +274,13 @@ export const Conversation: FC<ConversationProps> = ({
   const chatRef = useRef<HTMLDivElement>(null);
   const expansionScrollTweenRef = useRef<gsap.core.Tween | undefined>(undefined);
   const expandedToolCallsRef = useRef(new Set<string>());
-  const scrollAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
+
 
   useLayoutEffect(() => {
     const el = chatRef.current;
     if (!el || snapToken === 0) return;
-    scrollAnchorRef.current = null;
     el.scrollTop = el.scrollHeight;
   }, [snapToken]);
-
-  useLayoutEffect(() => {
-    const el = chatRef.current;
-    const anchor = scrollAnchorRef.current;
-    if (!el || !anchor) return;
-    const delta = el.scrollHeight - anchor.scrollHeight;
-    if (delta > 0) {
-      el.scrollTop = anchor.scrollTop + delta;
-      scrollAnchorRef.current = null;
-    }
-  });
 
   const finishExpansionScroll = () => {
     chatRef.current?.classList.remove("syncing-expansion");
@@ -407,7 +395,7 @@ export const Conversation: FC<ConversationProps> = ({
           onScroll={() => {
             const el = chatRef.current;
             if (el && el.scrollTop <= 8 && el.scrollHeight > el.clientHeight) {
-              scrollAnchorRef.current = { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop };
+              // The viewport preserves the previous first message when rows are prepended.
               onLoadOlder?.();
             }
           }}

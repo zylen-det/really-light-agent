@@ -113,15 +113,86 @@ const sessionSnapshot = `(() => {
   };
 })()`;
 
+function streamingFixture() {
+  const message = (seq: number, text: string) => ({
+    seq, sessionUpdate: "agent_message_chunk", messageId: String(seq),
+    content: { type: "text", text },
+  });
+  let sendChunk: () => void;
+  let releasePage: (() => void) | undefined;
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch(req, server) {
+      if (!server.upgrade(req)) return new Response(null, { status: 400 });
+    },
+    websocket: {
+      message(ws, raw) {
+        const { method, id } = JSON.parse(String(raw));
+        const reply = (result: unknown) => ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
+        const update = (update: unknown) => ws.send(JSON.stringify({
+          jsonrpc: "2.0", method: "session/update", params: { sessionId: "test", update },
+        }));
+        switch (method) {
+          case "initialize": reply({ protocolVersion: 2 }); break;
+          case "session/list": reply({ sessions: [{ sessionId: "test", cwd: "/tmp" }] }); break;
+          case "session/load":
+            for (let i = 21; i <= 33; i++) update(message(i, "Row " + i + " content".repeat(70)));
+            update({ sessionUpdate: "replay_complete" });
+            reply({});
+            update({ sessionUpdate: "state_update", state: "running" });
+            update(message(34, "Live"));
+            sendChunk = () => update(message(34, " growth".repeat(100)));
+            break;
+          case "_rla/session/replay-before":
+            releasePage = () => reply({ oldest: 1, newest: 20, updates: [
+              message(1, "History" + " earlier".repeat(100)),
+              { sessionUpdate: "tool_call_update", toolCallId: "old", title: "Old tool", status: "completed" },
+            ] });
+            break;
+        }
+      },
+    },
+  });
+  return {
+    url: `ws://127.0.0.1:${server.port}`,
+    close: () => server.stop(true),
+    async check(cdp: CdpClient) {
+      const top = "document.querySelector('.chat').scrollTop = 0";
+      const position = `[...document.querySelectorAll('.md')].find(el => el.textContent.startsWith('Row 21')).getBoundingClientRect().top`;
+      await waitFor("live output", () => cdp.evaluate("!!document.querySelector('.stream-cursor')"));
+      await cdp.evaluate(top);
+      await waitFor("local history", () => cdp.evaluate("document.body.innerText.includes('Row 21')"));
+      await cdp.evaluate(top);
+      await waitFor("history request", async () => !!releasePage);
+      const before = await cdp.evaluate<number>(position);
+      const verify = async () => {
+        await cdp.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))");
+        const after = await cdp.evaluate<number>(position);
+        if (Math.abs(after - before) > 1) throw new Error(`Row moved from ${before} to ${after}`);
+        if (!await cdp.evaluate("document.querySelector('.stream-cursor')?.textContent.startsWith('Live') && document.querySelectorAll('.stream-cursor').length === 1")) throw new Error("Lost live cursor");
+      };
+      sendChunk();
+      await waitFor("chunk during history request", () => cdp.evaluate("document.body.innerText.includes('growth')"));
+      await verify();
+      releasePage!();
+      await waitFor("remote history", () => cdp.evaluate("document.body.innerText.includes('History earlier')"));
+      await verify();
+      console.log("Streaming history scroll passed");
+    },
+  };
+}
+
 async function main() {
   await mkdir(artifactsDir, { recursive: true });
-  const env = { ...process.env, NODE_ENV: "development", VITE_ACP_WS_URL: daemonURL };
+  const fixture = Bun.argv.includes("--streaming") ? streamingFixture() : undefined;
+  const env = { ...process.env, NODE_ENV: "development", VITE_ACP_WS_URL: fixture?.url ?? daemonURL };
   const frontend = Bun.spawn(["bunx", "vite", "--host", "127.0.0.1", "--port", String(frontendPort)], { cwd: root, env, stdout: "ignore", stderr: "ignore" });
   let browser: { cdp: CdpClient; chromium: Bun.Subprocess } | undefined;
   try {
     await waitForHttp(appUrl);
     browser = await openBrowser();
     const { cdp } = browser;
+    if (fixture) return await fixture.check(cdp);
 
     await waitFor("ACP connection", async () => (await cdp.evaluate<boolean>("document.body.innerText.includes('rla ACP')")));
     await cdp.evaluate("document.querySelector('button[aria-label=\\\"Sessions\\\"]')?.click()");
@@ -209,6 +280,7 @@ async function main() {
       configurationSettingsScreenshot,
     }));
   } finally {
+    fixture?.close();
     browser?.cdp.close();
     browser?.chromium.kill();
     frontend.kill();
