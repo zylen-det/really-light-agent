@@ -19,3 +19,17 @@ func TestHistoryRestoresOnlyCompletedToolPairs(t *testing.T) {
 		t.Fatalf("messages = %#v", got)
 	}
 }
+
+func TestCheckpointOmitsCoveredLiveToolOnly(t *testing.T) {
+	s := sessionState{leaf: "5", entries: []Entry{
+		{ID: "1", Seq: 1, Type: "message", Role: "user", Text: "inspect"},
+		{ID: "2", Seq: 2, ParentID: "1", Type: "tool_input", Data: json.RawMessage(`{"id":"a","name":"read","input":"{}"}`)},
+		{ID: "3", Seq: 3, ParentID: "2", Type: "tool_end", Data: json.RawMessage(`{"data":{"tool_call_id":"a","result":{"type":"text","data":{"text":"large result"}}}}`)},
+		{ID: "4", Seq: 4, ParentID: "3", Type: "steer", Text: "keep this"},
+		{ID: "5", Seq: 5, ParentID: "4", Type: "summary", Text: "checkpoint", Data: json.RawMessage(`{"covered_seq":1,"covered_tools":{"a":true}}`)},
+	}}
+	got := s.messages()
+	if len(got) != 2 || !got[0].Summary || got[1].Text != "keep this" {
+		t.Fatalf("restored %#v", got)
+	}
+}

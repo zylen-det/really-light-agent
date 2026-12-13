@@ -29,7 +29,7 @@ func TestPruningRequiresMeaningfulSavingsAndKeepsSmallResults(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		msgs = append(msgs, fantasy.Message{Role: fantasy.MessageRoleTool, Content: []fantasy.MessagePart{fantasy.ToolResultPart{ToolCallID: "recent", Output: fantasy.ToolResultOutputContentText{Text: strings.Repeat("x", 80000)}}}})
 	}
-	out := pruneMessages(msgs, 1000, 100)
+	out := pruneCold(msgs, 32768)
 	if got := out[0].Content[0].(fantasy.ToolResultPart).Output.(fantasy.ToolResultOutputContentText).Text; len(got) != 100 {
 		t.Fatal("small output was pruned")
 	}

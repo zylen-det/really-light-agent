@@ -43,7 +43,23 @@ type Event struct {
 	Timestamp *time.Time      `json:"timestamp,omitempty"`
 }
 
+// PromptCache tracks only the model-facing view. A session runs one turn at
+// a time. Neither these hints nor pruned results enter the JSONL history.
+type PromptCache struct {
+	Model       string
+	LastRequest time.Time
+	Pruned      map[uint64]bool
+}
+
+// CheckpointCoverage identifies the summarized history prefix and any tool
+// results generated since that snapshot (the engine has no sequence for them).
+type CheckpointCoverage struct {
+	CoveredSeq uint64          `json:"covered_seq"`
+	Tools      map[string]bool `json:"covered_tools,omitempty"`
+}
+
 type Request struct {
+	PromptCache                              *PromptCache
 	SessionID, CWD, Model, Reasoning, Prompt string
 	PromptSeq                                uint64
 	Images                                   []Image
@@ -99,6 +115,7 @@ type sessionState struct {
 	cancel            context.CancelFunc
 	queue             []queued
 	steers            []string
+	promptCache       PromptCache
 	forceCompact      bool
 	compactCount      int
 	compactCountKnown bool
@@ -712,7 +729,7 @@ func (s *sessionState) run(ctx context.Context, tid, prompt string, images []Ima
 		promptSeq = hist[len(hist)-1].Seq
 		hist = hist[:len(hist)-1]
 	}
-	req := Request{SessionID: s.id, CWD: cwd, Model: model, Reasoning: reasoning, Prompt: prompt, Images: images, PromptSeq: promptSeq, History: hist, ForceCompact: forceCompact, DrainSteer: func() []string {
+	req := Request{PromptCache: &s.promptCache, SessionID: s.id, CWD: cwd, Model: model, Reasoning: reasoning, Prompt: prompt, Images: images, PromptSeq: promptSeq, History: hist, ForceCompact: forceCompact, DrainSteer: func() []string {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		x := append([]string(nil), s.steers...)
@@ -921,13 +938,11 @@ func (s *sessionState) messages() []Message {
 			out = append(out, Message{Role: e.Role, Text: e.Text, Seq: e.Seq, Images: attachments.Images})
 		case "summary":
 			if e.Text != "" {
-				var data struct {
-					CoveredSeq uint64 `json:"covered_seq"`
-				}
+				var data CheckpointCoverage
 				_ = json.Unmarshal(e.Event().Data, &data)
 				filtered := make([]Message, 0, len(out)+1)
 				for _, msg := range out {
-					if msg.Summary || (data.CoveredSeq > 0 && msg.Seq > 0 && msg.Seq <= data.CoveredSeq) {
+					if msg.Summary || (msg.Role == "tool" && data.Tools[msg.ToolID]) || (data.CoveredSeq > 0 && msg.Seq > 0 && msg.Seq <= data.CoveredSeq) {
 						continue
 					}
 					filtered = append(filtered, msg)

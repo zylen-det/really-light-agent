@@ -207,7 +207,8 @@ func TestPruneMessagesPreservesRecentAndStructure(t *testing.T) {
 	for i := 0; i < 9; i++ {
 		msgs = append(msgs, fantasy.Message{Role: fantasy.MessageRoleTool, Content: []fantasy.MessagePart{fantasy.ToolResultPart{ToolCallID: fmt.Sprintf("call-%d", i), Output: fantasy.ToolResultOutputContentText{Text: strings.Repeat("x", 40000)}}}})
 	}
-	out := pruneMessages(msgs, 1000, 100)
+	msgs = withRecentTurns(msgs)
+	out := pruneCold(msgs, 32768)
 	if len(out) != len(msgs) {
 		t.Fatalf("message count changed: %d", len(out))
 	}
@@ -258,7 +259,7 @@ func TestRevisionStateTracksPrunedToolResult(t *testing.T) {
 	if st.Read(path, rev, 1, 1) {
 		t.Fatal("byte-range read was accepted as a complete line read")
 	}
-	st.Set(pruneMessages(msgs, 300, 100))
+	st.Set(pruneCold(withRecentTurns(msgs), 32768))
 	if st.Read(path, rev, 1, 1) {
 		t.Fatal("pruned revision was accepted")
 	}
@@ -269,15 +270,16 @@ func TestContextSnapshotStablePrefixAndBudgetAccounting(t *testing.T) {
 	for i := 0; i < 9; i++ {
 		msgs = append(msgs, fantasy.Message{Role: fantasy.MessageRoleTool, Content: []fantasy.MessagePart{fantasy.ToolResultPart{ToolCallID: fmt.Sprintf("t%d", i), Output: fantasy.ToolResultOutputContentText{Text: strings.Repeat("z", 40000)}}}})
 	}
+	msgs = withRecentTurns(msgs)
 	before := messageChars(msgs)
-	under := pruneMessages(msgs, 1000000, 100)
+	under := pruneCold(msgs, 1000000)
 	if messageChars(under) != before {
 		t.Fatalf("under-budget size changed: %d -> %d", before, messageChars(under))
 	}
 	if got := under[0].Content[0].(fantasy.TextPart).Text; got != "stable system" {
 		t.Fatal("stable prefix changed")
 	}
-	over := pruneMessages(msgs, 500, 100)
+	over := pruneCold(msgs, 32768)
 	after := messageChars(over)
 	if after >= before {
 		t.Fatalf("pruning did not reduce estimated input: %d -> %d", before, after)
@@ -427,5 +429,29 @@ func TestCodexContextWindowUsesLocalModelCache(t *testing.T) {
 	}
 	if got := codexCachedContextWindow("unknown"); got != 0 {
 		t.Fatalf("unknown window = %d", got)
+	}
+}
+
+func TestGeminiVersionedEndpoint(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1beta/models/gemma-4-31b-it:generateContent" {
+			t.Errorf("unexpected Gemini path %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2},"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`)
+	}))
+	defer srv.Close()
+	creds, err := OpenCredentials(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RLA_API_KEY_GEMINI", "test")
+	ctx := context.Background()
+	lm, err := DefaultFactory(creds, nil)(ctx, ModelConfig{Provider: "gemini", Model: "gemma-4-31b-it", BaseURL: srv.URL + "/v1beta"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = lm.Generate(ctx, fantasy.Call{Prompt: fantasy.Prompt{fantasy.NewUserMessage("ping")}}); err != nil {
+		t.Fatal(err)
 	}
 }

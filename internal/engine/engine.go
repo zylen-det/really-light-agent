@@ -146,6 +146,9 @@ type ModelInfo struct {
 	MaxOutput        int64    `json:"max_output,omitempty"`
 	Reasoning        bool     `json:"reasoning,omitempty"`
 	ReasoningOptions []string `json:"reasoning_options,omitempty"`
+	CacheTTLSeconds  int64    `json:"cache_ttl_seconds,omitempty"`
+	CacheLookback    int      `json:"cache_lookback,omitempty"`
+	PrefixBinding    bool     `json:"prefix_binding,omitempty"`
 }
 
 // OpenAICompatible returns metadata for a custom OpenAI-compatible endpoint
@@ -583,7 +586,8 @@ func DefaultFactory(creds *CredentialStore, catalog *Catalog) ModelFactory {
 		case "google", "gemini":
 			opts := []google.Option{google.WithGeminiAPIKey(key), google.WithHTTPClient(client)}
 			if base != "" {
-				opts = append(opts, google.WithBaseURL(base))
+				// The Google SDK adds /v1beta when constructing the request path.
+				opts = append(opts, google.WithBaseURL(strings.TrimSuffix(strings.TrimRight(base, "/"), "/v1beta")))
 			}
 			provider, err = google.New(opts...)
 		default:
@@ -646,9 +650,9 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 	if err != nil {
 		return fmt.Errorf("engine: create model: %w", err)
 	}
-	maxChars := r.maxHistory
 	contextMax := int64(0)
 	maxOutput := int64(0)
+	var modelInfo ModelInfo
 	protocol := ""
 	var providerConfig ProviderConfig
 	if r.catalog != nil {
@@ -659,6 +663,7 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 				if mi.ID == modelName {
 					contextMax = mi.ContextWindow
 					maxOutput = mi.MaxOutput
+					modelInfo = mi
 					break
 				}
 			}
@@ -696,15 +701,7 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 			providerOptions = nil
 		}
 	}
-	if contextMax > 0 {
-		budget := contextInputBudget(contextMax, maxOutput) * 4
-		if budget > 0 && (maxChars <= 0 || budget < int64(maxChars)) {
-			maxChars = int(budget)
-		}
-	}
-	if maxChars <= 0 {
-		maxChars = 120000
-	}
+	policy := newPrunePolicy(provider, protocol, modelInfo, req)
 	// Expand @skill references (inserted by the TUI composer's "@" picker)
 	// into the model-facing prompt. The persisted transcript keeps the short
 	// @name token; only the model view carries the full skill body.
@@ -712,7 +709,7 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 	if r.skills != nil && strings.Contains(prompt, "@") {
 		prompt = expandSkillRefs(prompt, r.skills)
 	}
-	msgs, msgSeqs, compacted, summary, preparation, start := contextMessagesDetailed(req.History, prompt, req.PromptSeq, maxChars, req.ForceCompact)
+	msgs, msgSeqs, compacted, summary, preparation, start := contextMessagesDetailed(req.History, prompt, req.PromptSeq, 0, req.ForceCompact)
 	if len(req.Images) > 0 {
 		if req.Prompt == "" {
 			msgs = append(msgs, fantasy.Message{Role: fantasy.MessageRoleUser})
@@ -729,13 +726,14 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 		req.ReadRevision = revisions.Read
 	}
 	if compacted {
+		policy.cache.Pruned = nil
 		newSummary := false
 		if persisted := persistedSummary(req.History, digest); persisted != "" {
 			summary = persisted
 		} else {
 			newSummary = true
 			emit(session.Event{Type: "status", Text: "Compacting context…"})
-			generated, e := generateCompactionSummary(ctx, lm, preparation)
+			generated, e := generateCompactionSummary(ctx, lm, preparation, contextMax, maxOutput)
 			if e != nil {
 				return fmt.Errorf("engine: compact context: %w", e)
 			}
@@ -769,9 +767,9 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 			return e
 		}
 		agent := fantasy.NewAgent(lm, fantasy.WithTools(ts...))
-		return r.stream(ctx, agent, req, msgs, msgSeqs, contextMax, maxOutput, providerOptions, revisions, discoverContext, emit)
+		return r.stream(ctx, agent, req, msgs, msgSeqs, contextMax, maxOutput, policy, providerOptions, revisions, discoverContext, emit)
 	}
-	return r.stream(ctx, fantasy.NewAgent(lm), req, msgs, msgSeqs, contextMax, maxOutput, providerOptions, revisions, discoverContext, emit)
+	return r.stream(ctx, fantasy.NewAgent(lm), req, msgs, msgSeqs, contextMax, maxOutput, policy, providerOptions, revisions, discoverContext, emit)
 }
 
 // skillRefRe matches @skill references: "@" followed by a name that is safe
@@ -827,14 +825,14 @@ func reasoningProviderOptions(provider, reasoning string) fantasy.ProviderOption
 	}
 }
 
-func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, req session.Request, msgs []fantasy.Message, msgSeqs []uint64, contextMax, maxOutput int64, providerOptions fantasy.ProviderOptions, revisions *revisionState, discoverContext func() int64, emit func(session.Event)) error {
+func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, req session.Request, msgs []fantasy.Message, msgSeqs []uint64, contextMax, maxOutput int64, policy prunePolicy, providerOptions fantasy.ProviderOptions, revisions *revisionState, discoverContext func() int64, emit func(session.Event)) error {
 	var mu sync.Mutex
 	var metricMu sync.Mutex
 	started := time.Now()
 	var first time.Time
 	var steerHistory []fantasy.Message
 	providerUsage := false
-	compaction := &stepCompaction{initialSeqs: msgSeqs}
+	compaction := &stepCompaction{initialSeqs: msgSeqs, maxChars: r.maxHistory, maxOutput: maxOutput}
 	type reasoningPart struct {
 		id, text string
 		started  time.Time
@@ -951,6 +949,7 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, req session.Re
 			known := providerUsage
 			metricMu.Unlock()
 			mu.Lock()
+			policy.cache.LastRequest = time.Now()
 			compaction.lastUsed = u.InputTokens + u.CacheReadTokens + u.CacheCreationTokens
 			mu.Unlock()
 			emit(session.Event{Type: "usage", Data: mustJSON(Usage{Input: u.InputTokens, Output: u.OutputTokens, Total: u.TotalTokens, Reasoning: u.ReasoningTokens, CacheRead: u.CacheReadTokens, CacheWrite: u.CacheCreationTokens, TTFTMS: f.Sub(s).Milliseconds(), TPS: tps, ContextUsed: u.InputTokens + u.CacheReadTokens + u.CacheCreationTokens, ContextMax: contextMax, InputKnown: known && (u.InputTokens > 0 || u.CacheReadTokens > 0 || u.CacheCreationTokens > 0), OutputKnown: known && u.OutputTokens > 0, ReasoningKnown: known && u.ReasoningTokens > 0, CacheKnown: known && (u.CacheReadTokens > 0 || u.CacheCreationTokens > 0)})})
@@ -971,22 +970,11 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, req session.Re
 			mu.Lock()
 			defer mu.Unlock()
 			steerMessages := steers()
-			view := compaction.view(in.Messages)
-			view = pruneMessages(view, contextMax, maxOutput)
-			view = append(view, steerMessages...)
-			if compaction.needsCompaction(view, contextMax, maxOutput) {
-				compacted, err := compaction.compact(stepCtx, in.Model, in.Messages, emit)
-				if err != nil {
-					return stepCtx, fantasy.PrepareStepResult{}, err
-				}
-				if !compacted {
-					return stepCtx, fantasy.PrepareStepResult{}, errors.New("context is nearly full and no earlier messages can be compacted")
-				}
-				view = compaction.view(in.Messages)
-				view = pruneMessages(view, contextMax, maxOutput)
-				view = append(view, steerMessages...)
+			compaction.window = contextMax
+			view, err := compaction.prepare(stepCtx, in.Model, in.Messages, steerMessages, policy, emit)
+			if err != nil {
+				return stepCtx, fantasy.PrepareStepResult{}, err
 			}
-			compaction.lastSize = estimateMessagesTokens(view)
 			in.Messages = view
 			revisions.Set(in.Messages)
 			return stepCtx, fantasy.PrepareStepResult{Model: in.Model, Messages: in.Messages}, nil
@@ -1002,83 +990,6 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, req session.Re
 	return nil
 }
 
-// pruneMessages preserves message and tool-result structure while replacing
-// only verbose, old text. It stays inactive well below the context budget to
-// protect stable cache prefixes.
-func pruneMessages(msgs []fantasy.Message, contextWindow, maxOutput int64) []fantasy.Message {
-	if contextWindow <= 0 {
-		return msgs
-	}
-	limit := contextWindow * 4
-	reserve := maxOutput * 4
-	if reserve <= 0 {
-		reserve = 16000
-	}
-	threshold := limit - reserve
-	if threshold <= 0 {
-		return msgs
-	}
-	total := messageChars(msgs)
-	if int64(total) < threshold*80/100 {
-		return msgs
-	}
-	// Approximate OMP's 40k-token protected tail, 50-token minimum result,
-	// and 20k-token minimum savings using bytes as a conservative heuristic.
-	type candidate struct{ message, part, size int }
-	var candidates []candidate
-	protected, savings := 0, 0
-	protectedCalls := map[string]bool{}
-	for _, message := range msgs {
-		for _, part := range message.Content {
-			if call, ok := part.(fantasy.ToolCallPart); ok {
-				var input struct {
-					Path string `json:"path"`
-				}
-				_ = json.Unmarshal([]byte(call.Input), &input)
-				if call.ToolName == "skill" || (call.ToolName == "read" && (strings.HasPrefix(input.Path, "skill://") || strings.HasPrefix(input.Path, "xd://skills/"))) {
-					protectedCalls[call.ToolCallID] = true
-				}
-			}
-		}
-	}
-	for i := len(msgs) - 1; i >= 0; i-- {
-		for j := len(msgs[i].Content) - 1; j >= 0; j-- {
-			t, ok := msgs[i].Content[j].(fantasy.ToolResultPart)
-			if !ok {
-				continue
-			}
-			value, ok := t.Output.(fantasy.ToolResultOutputContentText)
-			if !ok || strings.HasPrefix(value.Text, "[Output truncated - ~") {
-				continue
-			}
-			size := len(value.Text)
-			if protected < 160000 {
-				protected += size
-				continue
-			}
-			if size < 200 || protectedCalls[t.ToolCallID] {
-				continue
-			}
-			candidates = append(candidates, candidate{i, j, size})
-			savings += size - 40
-		}
-	}
-	if savings < 80000 {
-		return msgs
-	}
-	out := append([]fantasy.Message(nil), msgs...)
-	cloned := make(map[int]bool)
-	for _, c := range candidates {
-		if !cloned[c.message] {
-			out[c.message].Content = append([]fantasy.MessagePart(nil), out[c.message].Content...)
-			cloned[c.message] = true
-		}
-		t := out[c.message].Content[c.part].(fantasy.ToolResultPart)
-		t.Output = fantasy.ToolResultOutputContentText{Text: fmt.Sprintf("[Output truncated - ~%d tokens]", (c.size+3)/4)}
-		out[c.message].Content[c.part] = t
-	}
-	return out
-}
 func messageChars(msgs []fantasy.Message) int {
 	n := 0
 	for _, m := range msgs {
@@ -1119,11 +1030,14 @@ func contextMessages(history []session.Message, prompt string, limit int, force 
 
 func contextMessagesDetailed(history []session.Message, prompt string, promptSeq uint64, limit int, force bool) ([]fantasy.Message, []uint64, bool, string, *compactionPreparation, int) {
 	msgs, seqs, historyIndex := buildContextMessages(history, prompt, promptSeq)
+	if limit <= 0 && !force {
+		return msgs, seqs, false, "", nil, 0
+	}
 	tokens := estimateMessagesTokens(msgs)
 	// A forced compaction should do useful work whenever there is a prior
 	// message that can be dropped. The old >2 guard made /compact a no-op after
 	// the first completed exchange (history then has exactly two messages).
-	compacted := tokens*4 > int64(limit) || (force && len(history) > 1 && tokens > 0)
+	compacted := (limit > 0 && tokens*4 > int64(limit)) || (force && len(history) > 1 && tokens > 0)
 	if !compacted {
 		return msgs, seqs, false, "", nil, 0
 	}
