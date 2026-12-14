@@ -128,7 +128,7 @@ type Usage struct {
 type ModelFactory func(context.Context, ModelConfig) (fantasy.LanguageModel, error)
 
 // ModelConfig identifies a model and its non-secret connection settings.
-type ModelConfig struct{ Provider, Model, BaseURL, Protocol, Reasoning string }
+type ModelConfig struct{ Provider, Model, BaseURL, Protocol, Reasoning, SessionID string }
 
 // ProviderConfig is non-secret provider metadata. API keys are held by
 // CredentialStore and are never embedded here or returned by ListProviders.
@@ -535,7 +535,7 @@ func DefaultFactory(creds *CredentialStore, catalog *Catalog) ModelFactory {
 	client := sharedHTTPClient()
 	return func(ctx context.Context, cfg ModelConfig) (fantasy.LanguageModel, error) {
 		if strings.EqualFold(cfg.Provider, "codex") {
-			return newCodexModel(ctx, cfg.Model)
+			return newCodexModel(ctx, cfg.Model, cfg.SessionID)
 		}
 		key := ""
 		if creds != nil {
@@ -646,7 +646,7 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 		return errors.New("engine: no model selected; connect a provider and select a model")
 	}
 	provider, modelName := splitModel(modelID)
-	lm, err := r.factory(ctx, ModelConfig{Provider: provider, Model: modelName, Reasoning: req.Reasoning})
+	lm, err := r.factory(ctx, ModelConfig{Provider: provider, Model: modelName, Reasoning: req.Reasoning, SessionID: req.SessionID})
 	if err != nil {
 		return fmt.Errorf("engine: create model: %w", err)
 	}
@@ -687,7 +687,8 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 		}
 		contextMax = codexCachedContextWindow(name)
 	}
-	providerOptions := reasoningProviderOptions(reasoningProtocol(provider, protocol), req.Reasoning)
+	proto := reasoningProtocol(provider, protocol)
+	providerOptions := reasoningProviderOptions(proto, req.Reasoning)
 	if req.Reasoning != "" && !strings.EqualFold(provider, "codex") {
 		options, _ := ReasoningOptionsFor(ctx, r.catalog, r.credentials, req.Model)
 		valid := false
@@ -701,6 +702,7 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 			providerOptions = nil
 		}
 	}
+	providerOptions = withOpenAIPromptCacheKey(providerOptions, proto, provider, req.SessionID)
 	policy := newPrunePolicy(provider, protocol, modelInfo, req)
 	// Expand @skill references (inserted by the TUI composer's "@" picker)
 	// into the model-facing prompt. The persisted transcript keeps the short
@@ -765,9 +767,9 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 			return e
 		}
 		agent := fantasy.NewAgent(lm, fantasy.WithTools(ts...))
-		return r.stream(ctx, agent, req, msgs, msgSeqs, contextMax, maxOutput, policy, providerOptions, revisions, discoverContext, emit)
+		return r.stream(ctx, agent, proto, req, msgs, msgSeqs, contextMax, maxOutput, policy, providerOptions, revisions, discoverContext, emit)
 	}
-	return r.stream(ctx, fantasy.NewAgent(lm), req, msgs, msgSeqs, contextMax, maxOutput, policy, providerOptions, revisions, discoverContext, emit)
+	return r.stream(ctx, fantasy.NewAgent(lm), proto, req, msgs, msgSeqs, contextMax, maxOutput, policy, providerOptions, revisions, discoverContext, emit)
 }
 
 // skillRefRe matches @skill references: "@" followed by a name that is safe
@@ -823,7 +825,69 @@ func reasoningProviderOptions(provider, reasoning string) fantasy.ProviderOption
 	}
 }
 
-func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, req session.Request, msgs []fantasy.Message, msgSeqs []uint64, contextMax, maxOutput int64, policy prunePolicy, providerOptions fantasy.ProviderOptions, revisions *revisionState, discoverContext func() int64, emit func(session.Event)) error {
+func withOpenAIPromptCacheKey(opts fantasy.ProviderOptions, proto, provider, sessionID string) fantasy.ProviderOptions {
+	if sessionID == "" || (proto != "openai" && !(proto == "" && provider == "")) {
+		return opts
+	}
+	out := make(fantasy.ProviderOptions, len(opts)+1)
+	for k, v := range opts {
+		out[k] = v
+	}
+	key := sessionID
+	if cur, ok := out[openai.Name].(*openai.ProviderOptions); ok && cur != nil {
+		cp := *cur
+		cp.PromptCacheKey = &key
+		out[openai.Name] = &cp
+	} else {
+		out[openai.Name] = &openai.ProviderOptions{PromptCacheKey: &key}
+	}
+	return out
+}
+
+func markAnthropicPromptCache(msgs []fantasy.Message) []fantasy.Message {
+	if len(msgs) == 0 {
+		return msgs
+	}
+	out := append([]fantasy.Message(nil), msgs...)
+	lastNonSys := -1
+	for i := len(out) - 1; i >= 0; i-- {
+		if out[i].Role != fantasy.MessageRoleSystem {
+			lastNonSys = i
+			break
+		}
+	}
+	cc := &anthropic.ProviderCacheControlOptions{CacheControl: anthropic.CacheControl{Type: "ephemeral"}}
+	for i, m := range out {
+		want := (i == 0 && m.Role == fantasy.MessageRoleSystem) || i == lastNonSys
+		_, has := m.ProviderOptions[anthropic.Name]
+		if want == has {
+			continue
+		}
+		if want {
+			po := make(fantasy.ProviderOptions, len(m.ProviderOptions)+1)
+			for k, v := range m.ProviderOptions {
+				po[k] = v
+			}
+			po[anthropic.Name] = cc
+			m.ProviderOptions = po
+		} else {
+			po := make(fantasy.ProviderOptions, len(m.ProviderOptions))
+			for k, v := range m.ProviderOptions {
+				if k != anthropic.Name {
+					po[k] = v
+				}
+			}
+			if len(po) == 0 {
+				po = nil
+			}
+			m.ProviderOptions = po
+		}
+		out[i] = m
+	}
+	return out
+}
+
+func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, proto string, req session.Request, msgs []fantasy.Message, msgSeqs []uint64, contextMax, maxOutput int64, policy prunePolicy, providerOptions fantasy.ProviderOptions, revisions *revisionState, discoverContext func() int64, emit func(session.Event)) error {
 	var mu sync.Mutex
 	var metricMu sync.Mutex
 	started := time.Now()
@@ -974,6 +1038,9 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, req session.Re
 				return stepCtx, fantasy.PrepareStepResult{}, err
 			}
 			in.Messages = view
+			if proto == "anthropic" {
+				in.Messages = markAnthropicPromptCache(in.Messages)
+			}
 			revisions.Set(in.Messages)
 			return stepCtx, fantasy.PrepareStepResult{Model: in.Model, Messages: in.Messages}, nil
 		},

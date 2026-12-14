@@ -83,10 +83,13 @@ func TestCodexRefreshUsesCLI(t *testing.T) {
 }
 func TestCodexHTTPRewritesAndRetries(t *testing.T) {
 	var count, refresh int
-	h := &codexHTTP{client: &http.Client{Transport: codexRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+	h := &codexHTTP{sessionID: "sess-retry", client: &http.Client{Transport: codexRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		count++
 		if r.Header.Get("Authorization") != "Bearer fake-token" || r.Header.Get("ChatGPT-Account-ID") != "fake-account" {
 			t.Fatal("incorrect auth headers")
+		}
+		if got := r.Header.Get("session-id"); got != "sess-retry" {
+			t.Fatalf("attempt %d session-id = %q, want %q", count, got, "sess-retry")
 		}
 		b, err := io.ReadAll(r.Body)
 		if err != nil {
@@ -219,5 +222,59 @@ func TestCodexModelUsesFantasyToolLoop(t *testing.T) {
 	}
 	if !toolCalled || text.String() != "done" || calls != 34 || usage.ContextUsed != 10 {
 		t.Fatalf("tool=%v text=%q calls=%d", toolCalled, text.String(), calls)
+	}
+}
+
+func TestCodexSessionIDHeaderAndIsolation(t *testing.T) {
+	// Verify DefaultFactory accepts codex ModelConfig with SessionID.
+	if lm, err := DefaultFactory(nil, nil)(context.Background(), ModelConfig{Provider: "codex", Model: "gpt-5", SessionID: "sess-factory"}); err != nil || lm == nil {
+		t.Fatalf("DefaultFactory codex: lm=%v err=%v", lm, err)
+	}
+
+	var seen []string
+	var hasHeader []bool
+	factory := func(ctx context.Context, cfg ModelConfig) (fantasy.LanguageModel, error) {
+		mock := &codexHTTP{
+			sessionID: cfg.SessionID,
+			credentials: func(context.Context, bool) (codexauth.Credentials, error) {
+				return codexauth.Credentials{AccessToken: "fake"}, nil
+			},
+			client: &http.Client{Transport: codexRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				_, ok := r.Header["Session-Id"]
+				hasHeader = append(hasHeader, ok)
+				seen = append(seen, r.Header.Get("session-id"))
+				events := []string{
+					`event: response.output_item.added\ndata: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","status":"in_progress","content":[]}}\n\n`,
+					`event: response.output_text.delta\ndata: {"type":"response.output_text.delta","output_index":0,"content_index":0,"item_id":"msg_1","delta":"ok"}\n\n`,
+					`event: response.output_item.done\ndata: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok","annotations":[]}]}}\n\n`,
+					`event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"gpt-5","output":[],"usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}}}\n\n`,
+				}
+				body := strings.ReplaceAll(strings.Join(events, ""), `\n`, "\n")
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+			})},
+		}
+		p, err := openai.New(openai.WithAPIKey("unused"), openai.WithBaseURL(codexResponsesURL), openai.WithHTTPClient(mock), openai.WithUseResponsesAPI(), openai.WithResponsesAPIFunc(func(string) bool { return true }))
+		if err != nil {
+			return nil, err
+		}
+		return p.LanguageModel(ctx, cfg.Model)
+	}
+
+	runner := New(t.TempDir(), Config{Factory: factory})
+	for _, sid := range []string{"sess-a", "sess-a", "sess-b", ""} {
+		if err := runner.Run(context.Background(), session.Request{SessionID: sid, Model: "codex/gpt-5", Prompt: "hi"}, func(session.Event) {}); err != nil {
+			t.Fatalf("Run(%q): %v", sid, err)
+		}
+	}
+
+	wantSeen := []string{"sess-a", "sess-a", "sess-b", ""}
+	wantHas := []bool{true, true, true, false}
+	if len(seen) != len(wantSeen) {
+		t.Fatalf("seen=%v, want %v", seen, wantSeen)
+	}
+	for i := range wantSeen {
+		if seen[i] != wantSeen[i] || hasHeader[i] != wantHas[i] {
+			t.Fatalf("call %d: session-id=%q (present=%v), want %q (present=%v)", i, seen[i], hasHeader[i], wantSeen[i], wantHas[i])
+		}
 	}
 }

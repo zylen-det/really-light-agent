@@ -25,6 +25,7 @@ const codexResponsesURL = "https://chatgpt.com/backend-api/codex/"
 type codexHTTP struct {
 	client      *http.Client
 	credentials func(context.Context, bool) (codexauth.Credentials, error)
+	sessionID   string
 }
 
 var codexRefreshMu sync.Mutex
@@ -211,6 +212,9 @@ func (c *codexHTTP) Do(req *http.Request) (*http.Response, error) {
 		}
 		copyReq.Header.Set("Originator", "rla")
 		copyReq.Header.Set("OpenAI-Beta", "responses=experimental")
+		if c.sessionID != "" {
+			copyReq.Header.Set("session-id", c.sessionID)
+		}
 		copyReq.Body = io.NopCloser(bytes.NewReader(body))
 		copyReq.ContentLength = int64(len(body))
 		copyReq.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
@@ -232,7 +236,7 @@ func (c *codexHTTP) Do(req *http.Request) (*http.Response, error) {
 	}
 	return resp, nil
 }
-func newCodexModel(ctx context.Context, model string) (fantasy.LanguageModel, error) {
+func newCodexModel(ctx context.Context, model, sessionID string) (fantasy.LanguageModel, error) {
 	if model == "default" {
 		var err error
 		model, err = codexDefaultModel(ctx)
@@ -240,7 +244,7 @@ func newCodexModel(ctx context.Context, model string) (fantasy.LanguageModel, er
 			return nil, err
 		}
 	}
-	p, err := openai.New(openai.WithAPIKey("codex-oauth"), openai.WithBaseURL(codexResponsesURL), openai.WithHTTPClient(&codexHTTP{client: sharedHTTPClient(), credentials: codexCredentials}), openai.WithUseResponsesAPI(), openai.WithResponsesAPIFunc(func(string) bool { return true }))
+	p, err := openai.New(openai.WithAPIKey("codex-oauth"), openai.WithBaseURL(codexResponsesURL), openai.WithHTTPClient(&codexHTTP{client: sharedHTTPClient(), credentials: codexCredentials, sessionID: sessionID}), openai.WithUseResponsesAPI(), openai.WithResponsesAPIFunc(func(string) bool { return true }))
 	if err != nil {
 		return nil, err
 	}

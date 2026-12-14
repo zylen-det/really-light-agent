@@ -349,3 +349,166 @@ func TestGeminiVersionedEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestAnthropicPromptCacheBreakpointsEndToEnd(t *testing.T) {
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		bodies = append(bodies, body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if len(bodies) == 1 {
+			fmt.Fprint(w, strings.Join([]string{
+				`event: message_start`,
+				`data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"stop_reason":null,"usage":{"input_tokens":10,"cache_creation_input_tokens":120,"cache_read_input_tokens":0,"output_tokens":1}}}`,
+				``,
+				`event: content_block_start`,
+				`data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"lookup","input":{}}}`,
+				``,
+				`event: content_block_delta`,
+				`data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}`,
+				``,
+				`event: content_block_stop`,
+				`data: {"type":"content_block_stop","index":0}`,
+				``,
+				`event: message_delta`,
+				`data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}`,
+				``,
+				`event: message_stop`,
+				`data: {"type":"message_stop"}`,
+				``,
+				``,
+			}, "\n"))
+			return
+		}
+		fmt.Fprint(w, strings.Join([]string{
+			`event: message_start`,
+			`data: {"type":"message_start","message":{"id":"msg_2","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"stop_reason":null,"usage":{"input_tokens":5,"cache_creation_input_tokens":20,"cache_read_input_tokens":120,"output_tokens":1}}}`,
+			``,
+			`event: content_block_start`,
+			`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+			``,
+			`event: content_block_delta`,
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}`,
+			``,
+			`event: content_block_stop`,
+			`data: {"type":"content_block_stop","index":0}`,
+			``,
+			`event: message_delta`,
+			`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}`,
+			``,
+			`event: message_stop`,
+			`data: {"type":"message_stop"}`,
+			``,
+			``,
+		}, "\n"))
+	}))
+	defer srv.Close()
+
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "AGENTS.md"), []byte("be concise"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	creds, err := OpenCredentials(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RLA_API_KEY_ANTHROPIC", "test-key")
+	baseFactory := DefaultFactory(creds, nil)
+	tool := fantasy.NewAgentTool("lookup", "lookup data", func(_ context.Context, _ struct{}, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+		return fantasy.NewTextResponse("found"), nil
+	})
+	runner := New(root, Config{
+		Factory: func(ctx context.Context, cfg ModelConfig) (fantasy.LanguageModel, error) {
+			cfg.BaseURL = srv.URL
+			return baseFactory(ctx, cfg)
+		},
+		Tools: func(context.Context, session.Request) ([]fantasy.AgentTool, error) {
+			return []fantasy.AgentTool{tool}, nil
+		},
+	})
+
+	var usages []Usage
+	err = runner.Run(context.Background(), session.Request{SessionID: "anth-1", Model: "anthropic/claude-sonnet-4-5", Prompt: "go", CWD: root}, func(e session.Event) {
+		if e.Type == "usage" {
+			var u Usage
+			_ = json.Unmarshal(e.Data, &u)
+			usages = append(usages, u)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("requests = %d, want 2", len(bodies))
+	}
+	hasCacheControl := func(block map[string]any) bool {
+		cc, _ := block["cache_control"].(map[string]any)
+		return cc != nil && cc["type"] == "ephemeral"
+	}
+	lastBlock := func(msg map[string]any) map[string]any {
+		content := msg["content"].([]any)
+		return content[len(content)-1].(map[string]any)
+	}
+	// Step 1: system[0] and user message have ephemeral cache_control.
+	sys1 := bodies[0]["system"].([]any)[0].(map[string]any)
+	msgs1 := bodies[0]["messages"].([]any)
+	if !hasCacheControl(sys1) || !hasCacheControl(lastBlock(msgs1[len(msgs1)-1].(map[string]any))) {
+		t.Fatalf("step 1 missing cache_control: sys=%v msgs=%v", sys1, msgs1)
+	}
+	// Step 2: system[0] keeps cache_control; rolling breakpoint moves from user message to tool_result.
+	sys2 := bodies[1]["system"].([]any)[0].(map[string]any)
+	msgs2 := bodies[1]["messages"].([]any)
+	if !hasCacheControl(sys2) {
+		t.Fatalf("step 2 system missing cache_control: %v", sys2)
+	}
+	if hasCacheControl(lastBlock(msgs2[0].(map[string]any))) {
+		t.Fatalf("step 2 stale breakpoint remained on earlier message: %v", msgs2[0])
+	}
+	if !hasCacheControl(lastBlock(msgs2[len(msgs2)-1].(map[string]any))) {
+		t.Fatalf("step 2 last message missing cache_control: %v", msgs2[len(msgs2)-1])
+	}
+	if len(usages) != 2 || usages[1].CacheRead != 120 || usages[1].CacheWrite != 20 {
+		t.Fatalf("unexpected usages: %+v", usages)
+	}
+}
+
+func TestOpenAIPromptCacheKeyEndToEnd(t *testing.T) {
+	var keys []any
+	var hasKey []bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		v, ok := body["prompt_cache_key"]
+		hasKey = append(hasKey, ok)
+		keys = append(keys, v)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	creds, err := OpenCredentials(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RLA_API_KEY_OPENAI", "test-key")
+	baseFactory := DefaultFactory(creds, nil)
+	runner := New(t.TempDir(), Config{
+		Factory: func(ctx context.Context, cfg ModelConfig) (fantasy.LanguageModel, error) {
+			cfg.BaseURL = srv.URL
+			return baseFactory(ctx, cfg)
+		},
+	})
+	for _, sid := range []string{"sess-openai-1", ""} {
+		if err := runner.Run(context.Background(), session.Request{SessionID: sid, Model: "openai/gpt-4o", Prompt: "hi"}, func(session.Event) {}); err != nil {
+			t.Fatalf("Run(%q): %v", sid, err)
+		}
+	}
+	if len(keys) != 2 || !hasKey[0] || keys[0] != "sess-openai-1" || hasKey[1] {
+		t.Fatalf("hasKey=%v keys=%v", hasKey, keys)
+	}
+}
