@@ -709,7 +709,7 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 	if r.skills != nil && strings.Contains(prompt, "@") {
 		prompt = expandSkillRefs(prompt, r.skills)
 	}
-	msgs, msgSeqs, compacted, summary, preparation, start := contextMessagesDetailed(req.History, prompt, req.PromptSeq, 0, req.ForceCompact)
+	msgs, msgSeqs, preparation, start := contextMessagesDetailed(req.History, prompt, req.PromptSeq, req.ForceCompact)
 	if len(req.Images) > 0 {
 		if req.Prompt == "" {
 			msgs = append(msgs, fantasy.Message{Role: fantasy.MessageRoleUser})
@@ -717,15 +717,13 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 		}
 		msgs[len(msgs)-1].Content = appendImageParts(msgs[len(msgs)-1].Content, req.Images)
 	}
-	digest := ""
-	if preparation != nil {
-		digest = summaryDigest(preparation.material())
-	}
 	revisions := newRevisionState(msgs, req.CWD)
 	if req.ReadRevision == nil {
 		req.ReadRevision = revisions.Read
 	}
-	if compacted {
+	if preparation != nil {
+		var summary string
+		digest := summaryDigest(preparation.material())
 		policy.cache.Pruned = nil
 		newSummary := false
 		if persisted := persistedSummary(req.History, digest); persisted != "" {
@@ -990,26 +988,6 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, req session.Re
 	return nil
 }
 
-func messageChars(msgs []fantasy.Message) int {
-	n := 0
-	for _, m := range msgs {
-		for _, p := range m.Content {
-			if t, ok := p.(fantasy.TextPart); ok {
-				n += len(t.Text)
-			}
-			if c, ok := p.(fantasy.ToolCallPart); ok {
-				n += len(c.ToolName) + len(c.Input)
-			}
-			if t, ok := p.(fantasy.ToolResultPart); ok {
-				if x, ok := t.Output.(fantasy.ToolResultOutputContentText); ok {
-					n += len(x.Text)
-				}
-			}
-		}
-	}
-	return n
-}
-
 func splitModel(id string) (string, string) {
 	if i := strings.IndexByte(id, '/'); i > 0 {
 		return id[:i], id[i+1:]
@@ -1019,27 +997,10 @@ func splitModel(id string) (string, string) {
 func raw(v any) json.RawMessage      { b, _ := json.Marshal(v); return b }
 func mustJSON(v any) json.RawMessage { return raw(v) }
 
-func contextMessages(history []session.Message, prompt string, limit int, force bool) ([]fantasy.Message, bool, string, string) {
-	msgs, _, compacted, summary, preparation, _ := contextMessagesDetailed(history, prompt, 0, limit, force)
-	dropped := ""
-	if preparation != nil {
-		dropped = preparation.material()
-	}
-	return msgs, compacted, summary, dropped
-}
-
-func contextMessagesDetailed(history []session.Message, prompt string, promptSeq uint64, limit int, force bool) ([]fantasy.Message, []uint64, bool, string, *compactionPreparation, int) {
+func contextMessagesDetailed(history []session.Message, prompt string, promptSeq uint64, force bool) ([]fantasy.Message, []uint64, *compactionPreparation, int) {
 	msgs, seqs, historyIndex := buildContextMessages(history, prompt, promptSeq)
-	if limit <= 0 && !force {
-		return msgs, seqs, false, "", nil, 0
-	}
-	tokens := estimateMessagesTokens(msgs)
-	// A forced compaction should do useful work whenever there is a prior
-	// message that can be dropped. The old >2 guard made /compact a no-op after
-	// the first completed exchange (history then has exactly two messages).
-	compacted := (limit > 0 && tokens*4 > int64(limit)) || (force && len(history) > 1 && tokens > 0)
-	if !compacted {
-		return msgs, seqs, false, "", nil, 0
+	if !force || len(history) < 2 || estimateMessagesTokens(msgs) == 0 {
+		return msgs, seqs, nil, 0
 	}
 	start := 0
 	previousSummary := ""
@@ -1049,15 +1010,10 @@ func contextMessagesDetailed(history []session.Message, prompt string, promptSeq
 			start = 1
 		}
 	}
-	keepRecent := defaultCompactionKeepRecentTokens
-	if force {
-		// /compact should make progress even on a short session. Pi's manual
-		// compaction refuses when keepRecentTokens covers the whole session.
-		keepRecent = 0
-	}
-	preparation, ok := prepareCompaction(msgs, start, keepRecent, previousSummary)
+	// Manual compaction retains the current prompt even on short sessions.
+	preparation, ok := prepareCompaction(msgs, start, 0, previousSummary)
 	if !ok {
-		return msgs, seqs, false, "", nil, 0
+		return msgs, seqs, nil, 0
 	}
 	firstKept := preparation.firstKept
 	historyStart := len(history)
@@ -1067,8 +1023,7 @@ func contextMessagesDetailed(history []session.Message, prompt string, promptSeq
 	if historyStart > len(history) {
 		historyStart = len(history)
 	}
-	summary := fmt.Sprintf("Earlier conversation context omitted; %d recent messages retained (summary unavailable).", len(history)-historyStart)
-	return msgs[firstKept:], seqs[firstKept:], true, summary, preparation, historyStart
+	return msgs[firstKept:], seqs[firstKept:], preparation, historyStart
 }
 
 // buildContextMessages expands session history into Fantasy's message

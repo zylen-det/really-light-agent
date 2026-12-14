@@ -8,7 +8,7 @@ import (
 
 func TestHistoryImagesBecomeModelFileParts(t *testing.T) {
 	image := session.Image{Name: "x.png", MediaType: "image/png", Data: []byte("image")}
-	messages, _, _, _, _, _ := contextMessagesDetailed([]session.Message{{Role: "user", Text: "look", Images: []session.Image{image}}}, "next", 1, 100000, false)
+	messages, _, _ := buildContextMessages([]session.Message{{Role: "user", Text: "look", Images: []session.Image{image}}}, "next", 1)
 	if len(messages) != 2 || len(messages[0].Content) != 2 {
 		t.Fatalf("messages: %#v", messages)
 	}

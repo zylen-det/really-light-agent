@@ -26,6 +26,38 @@ func TestWindowBudgets(t *testing.T) {
 	}
 }
 
+func TestPruningThresholdAndProtection(t *testing.T) {
+	for _, tc := range []struct {
+		used  int64
+		size  int
+		prune bool
+	}{
+		{19660, 12000, false}, // below 60%
+		{19661, 8000, false},  // less than 2048 tokens saved
+		{19661, 12000, true},
+	} {
+		msgs := withRecentTurns([]fantasy.Message{fantasy.NewSystemMessage("rules"), toolResultMessage(strings.Repeat("s", 100)), toolResultMessage(strings.Repeat("a", tc.size)), toolResultMessage(strings.Repeat("b", 12000))})
+		out := (prunePolicy{cache: &session.PromptCache{}}).prune(msgs, nil, 32768, tc.used, time.Now())
+		if len(out) != len(msgs) || messageText(out[0]) != "rules" || messageText(out[4]) != "previous" || messageText(out[5]) != "current" {
+			t.Fatal("changed prompt structure")
+		}
+		for i, want := range []int{100, tc.size, 12000} {
+			result := out[i+1].Content[0].(fantasy.ToolResultPart)
+			text := toolResultText(result)
+			if i == 1 && tc.prune {
+				if !strings.HasPrefix(text, "[Output truncated") {
+					t.Fatal("old result not pruned at 60%")
+				}
+			} else if len(text) != want {
+				t.Fatalf("unexpected pruning at usage %d, result %d", tc.used, i)
+			}
+		}
+		if len(toolResultText(msgs[2].Content[0].(fantasy.ToolResultPart))) != tc.size {
+			t.Fatal("mutated history")
+		}
+	}
+}
+
 func TestPruningGuard(t *testing.T) {
 	now := time.Now()
 	msgs := withRecentTurns([]fantasy.Message{toolResultMessage(strings.Repeat("a", 80000)), toolResultMessage(strings.Repeat("b", 12000))})
@@ -36,24 +68,26 @@ func TestPruningGuard(t *testing.T) {
 	check := func(used int64, at time.Time, want bool) {
 		t.Helper()
 		out := p.prune(msgs, seqs, 32768, used, at)
-		if (messageChars(out) < messageChars(msgs)) != want {
+		if (estimateMessagesTokens(out) < estimateMessagesTokens(msgs)) != want {
 			t.Fatalf("pruning want %v, usage %d", want, used)
 		}
 	}
-	check(19660, now, false)
 	check(19661, now, false)
 	p.lookback = 20
 	p.bound = true
 	check(19661, now, false)
 	check(19661, now.Add(6*time.Minute), true)
 	check(100, now, true)
-	if len(toolResultText(msgs[0].Content[0].(fantasy.ToolResultPart))) != 80000 {
-		t.Fatal("changed history")
-	}
 }
 
 type budgetModel struct {
 	compactStepModel
+	checkpointInput string
+}
+
+func (m *budgetModel) Generate(ctx context.Context, call fantasy.Call) (*fantasy.Response, error) {
+	m.checkpointInput = messageText(call.Prompt[len(call.Prompt)-1])
+	return m.compactStepModel.Generate(ctx, call)
 }
 
 func (m *budgetModel) Stream(_ context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
@@ -110,6 +144,9 @@ func TestPruningBeforeFirstRequest(t *testing.T) {
 			}
 			if !warm && !cache.Pruned[2] {
 				t.Fatal("old result not pruned")
+			}
+			if warm && !strings.Contains(lm.checkpointInput, "original task") {
+				t.Fatal("checkpoint input lost original request")
 			}
 			if warm && !strings.Contains(messageText(prompt[0]), contextSummaryMarker) {
 				t.Fatal("checkpoint missing")

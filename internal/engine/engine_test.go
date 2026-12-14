@@ -201,31 +201,6 @@ func TestOpenCatalogRepairsPersistedPlaceholderEndpoints(t *testing.T) {
 	}
 }
 
-func TestPruneMessagesPreservesRecentAndStructure(t *testing.T) {
-	msgs := make([]fantasy.Message, 0, 10)
-	msgs = append(msgs, fantasy.NewUserMessage(strings.Repeat("u", 1000)))
-	for i := 0; i < 9; i++ {
-		msgs = append(msgs, fantasy.Message{Role: fantasy.MessageRoleTool, Content: []fantasy.MessagePart{fantasy.ToolResultPart{ToolCallID: fmt.Sprintf("call-%d", i), Output: fantasy.ToolResultOutputContentText{Text: strings.Repeat("x", 40000)}}}})
-	}
-	msgs = withRecentTurns(msgs)
-	out := pruneCold(msgs, 32768)
-	if len(out) != len(msgs) {
-		t.Fatalf("message count changed: %d", len(out))
-	}
-	if len(out[9].Content[0].(fantasy.ToolResultPart).Output.(fantasy.ToolResultOutputContentText).Text) != 40000 {
-		t.Fatal("recent content was pruned")
-	}
-	if got := out[1].Content[0].(fantasy.ToolResultPart).Output.(fantasy.ToolResultOutputContentText).Text; !strings.Contains(got, "Output truncated") {
-		t.Fatalf("old text was not pruned: %q", got)
-	}
-	if got := out[0].Content[0].(fantasy.TextPart).Text; len(got) != 1000 {
-		t.Fatal("ordinary user message was changed")
-	}
-	if got := msgs[1].Content[0].(fantasy.ToolResultPart).Output.(fantasy.ToolResultOutputContentText).Text; len(got) != 40000 {
-		t.Fatal("original message was mutated")
-	}
-}
-
 func TestRevisionStateTracksPrunedToolResult(t *testing.T) {
 	d := t.TempDir()
 	path := "a.txt"
@@ -265,33 +240,6 @@ func TestRevisionStateTracksPrunedToolResult(t *testing.T) {
 	}
 }
 
-func TestContextSnapshotStablePrefixAndBudgetAccounting(t *testing.T) {
-	msgs := []fantasy.Message{fantasy.NewSystemMessage("stable system"), fantasy.NewUserMessage("prefix")}
-	for i := 0; i < 9; i++ {
-		msgs = append(msgs, fantasy.Message{Role: fantasy.MessageRoleTool, Content: []fantasy.MessagePart{fantasy.ToolResultPart{ToolCallID: fmt.Sprintf("t%d", i), Output: fantasy.ToolResultOutputContentText{Text: strings.Repeat("z", 40000)}}}})
-	}
-	msgs = withRecentTurns(msgs)
-	before := messageChars(msgs)
-	under := pruneCold(msgs, 1000000)
-	if messageChars(under) != before {
-		t.Fatalf("under-budget size changed: %d -> %d", before, messageChars(under))
-	}
-	if got := under[0].Content[0].(fantasy.TextPart).Text; got != "stable system" {
-		t.Fatal("stable prefix changed")
-	}
-	over := pruneCold(msgs, 32768)
-	after := messageChars(over)
-	if after >= before {
-		t.Fatalf("pruning did not reduce estimated input: %d -> %d", before, after)
-	}
-	if got := over[0].Content[0].(fantasy.TextPart).Text; got != "stable system" {
-		t.Fatal("system prefix changed during pruning")
-	}
-	if got := over[1].Content[0].(fantasy.TextPart).Text; got != "prefix" {
-		t.Fatal("user prefix changed during pruning")
-	}
-}
-
 func TestPersistedSummaryAvoidsRepeatCompactionRequest(t *testing.T) {
 	d := summaryDigest("old prefix")
 	h := []session.Message{{Role: "assistant", Text: "[context-summary digest=" + d + "] retained decisions"}, {Role: "user", Text: "new work"}}
@@ -303,32 +251,11 @@ func TestPersistedSummaryAvoidsRepeatCompactionRequest(t *testing.T) {
 	}
 }
 
-func TestForcedContextCompactionRetainsRecentMessages(t *testing.T) {
-	history := []session.Message{
-		{Role: "user", Text: "old decision"},
-		{Role: "assistant", Text: "old result"},
-		{Role: "user", Text: "current task"},
-	}
-	msgs, compacted, _, dropped := contextMessages(history, "follow up", 100000, true)
-	if !compacted || dropped == "" {
-		t.Fatalf("forced compaction did not drop a prefix: compacted=%v dropped=%q", compacted, dropped)
-	}
-	if len(msgs) == 0 || msgs[len(msgs)-1].Content[0].(fantasy.TextPart).Text != "follow up" {
-		t.Fatal("current prompt was not retained")
-	}
-}
-
-func TestForcedContextCompactionAfterOneExchange(t *testing.T) {
-	history := []session.Message{
-		{Role: "user", Text: "old request"},
-		{Role: "assistant", Text: "old result"},
-	}
-	msgs, compacted, _, dropped := contextMessages(history, "follow up", 100000, true)
-	if !compacted || dropped == "" {
-		t.Fatalf("forced compaction skipped one exchange: compacted=%v dropped=%q", compacted, dropped)
-	}
-	if len(msgs) == 0 || msgs[len(msgs)-1].Content[0].(fantasy.TextPart).Text != "follow up" {
-		t.Fatal("current prompt was not retained")
+func TestManualCompactAfterOneExchange(t *testing.T) {
+	history := []session.Message{{Role: "user", Text: "old request"}, {Role: "assistant", Text: "old result"}}
+	msgs, _, prep, start := contextMessagesDetailed(history, "follow up", 3, true)
+	if prep == nil || start != 2 || len(msgs) != 1 || messageText(msgs[0]) != "follow up" || !strings.Contains(prep.material(), "old request") {
+		t.Fatal("expected prior exchange in checkpoint and current prompt verbatim")
 	}
 }
 
@@ -381,39 +308,6 @@ func TestReasoningUsesConfiguredCompatibleProtocol(t *testing.T) {
 		got, _ := requests[i]["reasoning_effort"].(string)
 		if got != tc.sent {
 			t.Fatalf("case %d (%s/%s): effort=%q want %q", i, tc.id, tc.reasoning, got, tc.sent)
-		}
-	}
-}
-
-type captureSummaryModel struct {
-	fantasy.LanguageModel
-	prompt string
-}
-
-func (m *captureSummaryModel) Generate(_ context.Context, call fantasy.Call) (*fantasy.Response, error) {
-	for _, msg := range call.Prompt {
-		for _, part := range msg.Content {
-			if text, ok := part.(fantasy.TextPart); ok {
-				m.prompt += text.Text
-			}
-		}
-	}
-	return &fantasy.Response{Content: fantasy.ResponseContent{fantasy.TextContent{Text: "summary"}}, FinishReason: fantasy.FinishReasonStop}, nil
-}
-
-func TestCompactionKeepsOriginalAndActiveRequests(t *testing.T) {
-	history := []session.Message{{Role: "user", Text: "original task"}, {Role: "assistant", Text: strings.Repeat("large tool output ", 4000)}, {Role: "user", Text: "active selector request"}, {Role: "assistant", Text: strings.Repeat("recent activity ", 6000)}}
-	_, compacted, _, dropped := contextMessages(history, "follow up", 100, false)
-	if !compacted {
-		t.Fatal("expected compaction")
-	}
-	model := &captureSummaryModel{}
-	if _, err := summarize(context.Background(), model, dropped); err != nil {
-		t.Fatal(err)
-	}
-	for _, text := range []string{"original task", "active selector request"} {
-		if !strings.Contains(model.prompt, text) {
-			t.Fatalf("summary prompt lost %q", text)
 		}
 	}
 }

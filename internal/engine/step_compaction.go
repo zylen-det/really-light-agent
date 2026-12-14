@@ -3,7 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
-	"strings"
+
 	"time"
 
 	"charm.land/fantasy"
@@ -155,15 +155,4 @@ func (c *stepCompaction) compact(ctx context.Context, lm fantasy.LanguageModel, 
 	}
 	emit(session.Event{Type: "summary", Text: text, Data: mustJSON(coverage)})
 	return true, nil
-}
-
-// summarize keeps the old helper shape for tests and callers that already have
-// serialized conversation material.
-func summarize(ctx context.Context, model fantasy.LanguageModel, material string) (string, error) {
-	var prompt strings.Builder
-	prompt.WriteString("<conversation>\n")
-	prompt.WriteString(material)
-	prompt.WriteString("\n</conversation>\n\n")
-	prompt.WriteString(summarizationPrompt)
-	return completeSummary(ctx, model, prompt.String(), nil)
 }
