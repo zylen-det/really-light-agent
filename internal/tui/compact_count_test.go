@@ -23,3 +23,13 @@ func TestCompactCountStatusAndSnapshot(t *testing.T) {
 		t.Fatal("live count not updated")
 	}
 }
+
+func TestRepeatedCompactFeedbackStaysInOrder(t *testing.T) {
+	m := New(Options{SessionID: "s"})
+	for _, text := range []string{"scheduled", "canceled", "scheduled"} {
+		m.applyEvent(session.Event{Type: "command", Text: text})
+		if got := m.blocks[len(m.blocks)-1].text; got != text {
+			t.Fatalf("latest feedback %q, want %q", got, text)
+		}
+	}
+}

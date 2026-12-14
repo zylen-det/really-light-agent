@@ -162,6 +162,7 @@ type Model struct {
 	blocks                []messageBlock
 	blockIndex            map[string]int
 	seenEventSeq          map[uint64]struct{}
+	localCommandID        uint64
 	transcriptCache       []string
 	transcriptWidth       int
 	transcriptRevision    uint64

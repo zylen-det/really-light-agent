@@ -187,6 +187,12 @@ func (m *Model) applyEvent(e session.Event) {
 	case "help":
 		m.appendSystemBlock(blockHelp, e.Type+":"+eventIdentity(e), e.Text, e.TurnID)
 	case "command", "context", "settings":
+		// Local commands can return identical text on separate invocations.
+		if e.Type == "command" && e.Seq == 0 {
+			m.localCommandID++
+			m.appendSystemBlock(blockSystem, "local-command:"+strconv.FormatUint(m.localCommandID, 10), e.Text, e.TurnID)
+			return
+		}
 		m.appendSystemBlock(blockSystem, e.Type+":"+eventIdentity(e), e.Text, e.TurnID)
 	}
 }

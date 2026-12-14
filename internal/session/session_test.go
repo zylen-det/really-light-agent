@@ -24,7 +24,6 @@ type queueRunner struct {
 	calls          int
 	mu             sync.Mutex
 }
-type compactRunner struct{ force chan bool }
 
 type requestRunner struct{ requests chan Request }
 
@@ -34,12 +33,6 @@ func (deltaRunner) Run(_ context.Context, _ Request, emit func(Event)) error {
 	for _, text := range []string{"one", "two", "three"} {
 		emit(Event{Type: "delta", Text: text})
 	}
-	return nil
-}
-
-func (r *compactRunner) Run(_ context.Context, req Request, emit func(Event)) error {
-	r.force <- req.ForceCompact
-	emit(Event{Type: "text", Text: "ok"})
 	return nil
 }
 
@@ -403,41 +396,17 @@ func TestQueueAndSteerBoundaries(t *testing.T) {
 	m.Close()
 }
 
-func TestManualCompactIsDurableAndPassedToNextTurn(t *testing.T) {
-	d := t.TempDir()
-	r := &compactRunner{force: make(chan bool, 1)}
-	m, _ := New(d, r)
-	s, _ := m.Create(d, "", "")
-	if _, e := m.Compact(s.ID); e != nil {
-		t.Fatal(e)
-	}
-	if _, e := m.Submit(s.ID, "compact-turn", "continue", ""); e != nil {
-		t.Fatal(e)
-	}
-	select {
-	case got := <-r.force:
-		if !got {
-			t.Fatal("manual compact flag was not passed to runner")
-		}
-	case <-time.After(time.Second):
-		t.Fatal("runner did not start")
-	}
-	waitBusy(t, m, false)
-	m.Close()
-
-	m, _ = New(d, nil)
-	loaded, _ := m.Get(s.ID)
-	if loaded.ID == "" {
-		t.Fatal("session was not persisted")
-	}
-	m.Close()
-}
-
 func TestManualCompactSurvivesRestartWithHistory(t *testing.T) {
 	d := t.TempDir()
 	r := &requestRunner{requests: make(chan Request, 2)}
 	m, _ := New(d, r)
 	s, _ := m.Create(d, "", "")
+	if _, err := m.Compact(s.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Compact(s.ID); err != nil {
+		t.Fatal(err)
+	}
 	if _, e := m.Submit(s.ID, "first", "remember this", ""); e != nil {
 		t.Fatal(e)
 	}

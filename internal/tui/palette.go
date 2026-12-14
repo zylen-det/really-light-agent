@@ -32,7 +32,7 @@ var paletteItems = []paletteItem{
 	{name: "model", description: "change the active model"},
 	{name: "reasoning", description: "change reasoning effort"},
 	{name: "permission", description: "choose ask or yolo"},
-	{name: "compact", description: "compact context before the next turn"},
+	{name: "compact", description: "toggle compaction for the next turn"},
 	{name: "mcp", description: "manage MCP servers"},
 	{name: "skill", description: "manage skills"},
 	{name: "skills", description: "manage skills"},

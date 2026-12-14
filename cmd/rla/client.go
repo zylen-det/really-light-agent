@@ -367,17 +367,25 @@ func (x *rpcClient) SearchHistory(ctx context.Context, id, query string, from ui
 	return result.Seq, result.Wrapped, err
 }
 
+func compactMessage(queued bool) string {
+	if queued {
+		return "context compaction scheduled for the next turn"
+	}
+	return "scheduled context compaction canceled"
+}
+
 func (x *rpcClient) Slash(ctx context.Context, id, method, arg string) (string, error) {
 	switch method {
 	case "compact":
 		var out struct {
+			Queued  bool   `json:"queued"`
 			Message string `json:"message"`
 		}
 		if e := x.call(ctx, "_rla/session/compact", map[string]string{"sessionId": id}, &out); e != nil {
 			return "", e
 		}
 		if out.Message == "" {
-			out.Message = "context compaction scheduled for the next turn"
+			out.Message = compactMessage(out.Queued)
 		}
 		return out.Message, nil
 	case "mcp", "skills":

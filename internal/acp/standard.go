@@ -52,7 +52,7 @@ func advertisedCommands() []map[string]any {
 		{"jumpto", "Jump to a history position"},
 		{"model", "Change the active model"},
 		{"reasoning", "Change reasoning effort"},
-		{"compact", "Compact context before the next turn"},
+		{"compact", "Toggle compaction for the next turn"},
 		{"context", "Show context usage"},
 		{"mcp", "List configured MCP servers"},
 		{"skills", "List configured skills"},

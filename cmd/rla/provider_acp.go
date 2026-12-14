@@ -220,11 +220,11 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 		if e := json.Unmarshal(r.Params, &x); e != nil || x.SessionID == "" {
 			return nil, &acp.Error{Code: acp.InvalidParams, Message: "sessionId is required"}
 		}
-		s, e := p.manager.Compact(x.SessionID)
+		queued, e := p.manager.Compact(x.SessionID)
 		if e != nil {
 			return nil, providerSessionError(e, x.SessionID)
 		}
-		return map[string]any{"sessionId": s.ID, "queued": true, "message": "context compaction scheduled for the next turn"}, nil
+		return map[string]any{"sessionId": x.SessionID, "queued": queued, "message": compactMessage(queued)}, nil
 	case "_rla/ecosystem/manage":
 		if p.toolset == nil || p.manager == nil {
 			return nil, &acp.Error{Code: acp.InternalError, Message: "ecosystem unavailable"}

@@ -185,15 +185,21 @@ func TestSlashBackendCommands(t *testing.T) {
 		t.Fatal(e)
 	}
 	p := &providerExtension{manager: m, toolset: tools.New(root)}
-	v, e := p.Handle(context.Background(), acp.Request{Method: "_rla/session/compact", Params: json.RawMessage(`{"sessionId":"` + s.ID + `"}`)})
-	if e != nil {
-		t.Fatal(e)
+	for _, want := range []bool{true, false} {
+		message := "scheduled context compaction canceled"
+		if want {
+			message = "context compaction scheduled for the next turn"
+		}
+		v, e := p.Handle(context.Background(), acp.Request{Method: "_rla/session/compact", Params: json.RawMessage(`{"sessionId":"` + s.ID + `"}`)})
+		if e != nil {
+			t.Fatal(e)
+		}
+		result, ok := v.(map[string]any)
+		if !ok || result["queued"] != want || result["message"] != message {
+			t.Fatalf("compact result=%#v, want queued=%v", v, want)
+		}
 	}
-	result, ok := v.(map[string]any)
-	if !ok || result["queued"] != true {
-		t.Fatalf("compact result=%#v", v)
-	}
-	v, e = p.Handle(context.Background(), acp.Request{Method: "_rla/ecosystem/list", Params: json.RawMessage(`{"sessionId":"` + s.ID + `","kind":"skill"}`)})
+	v, e := p.Handle(context.Background(), acp.Request{Method: "_rla/ecosystem/list", Params: json.RawMessage(`{"sessionId":"` + s.ID + `","kind":"skill"}`)})
 	if e != nil {
 		t.Fatal(e)
 	}

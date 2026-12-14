@@ -648,23 +648,23 @@ func (m *Manager) SubmitImages(id, requestID, prompt, mode string, images []Imag
 	return tid, nil
 }
 
-// Compact requests a context compaction before the next turn. The durable
-// transcript is preserved; only the next model view is compacted.
-func (m *Manager) Compact(id string) (Snapshot, error) {
-	s, e := m.state(id)
-	if e != nil {
-		return Snapshot{}, e
+// Compact toggles manual compaction for the next turn and returns the new state.
+func (m *Manager) Compact(id string) (bool, error) {
+	s, err := m.state(id)
+	if err != nil {
+		return false, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if e := s.ensureWritableLocked(); e != nil {
-		return Snapshot{}, e
+	if err := s.ensureWritableLocked(); err != nil {
+		return false, err
 	}
-	s.forceCompact = true
-	if e := s.saveMeta(); e != nil {
-		return Snapshot{}, e
+	s.forceCompact = !s.forceCompact
+	if err := s.saveMeta(); err != nil {
+		s.forceCompact = !s.forceCompact
+		return false, err
 	}
-	return s.snapshot(), nil
+	return s.forceCompact, nil
 }
 
 func (s *sessionState) ensureWritableLocked() error {

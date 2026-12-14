@@ -108,7 +108,7 @@ Use `/mcp connect` to add tools from an MCP server.
 | `/model` | Change the active model |
 | `/reasoning` | Change reasoning effort |
 | `/permission` | Choose `ask` or `yolo` |
-| `/compact` | Compact context before the next turn |
+| `/compact` | Toggle compaction for the next turn |
 | `/mcp connect` | Open the MCP connection form |
 | `/mcp list` | List and toggle global MCP servers |
 | `/mcp connect NAME stdio COMMAND` | Register a local MCP command (confirmation required) |
