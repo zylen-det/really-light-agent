@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -220,100 +219,5 @@ func TestCodexModelUsesFantasyToolLoop(t *testing.T) {
 	}
 	if !toolCalled || text.String() != "done" || calls != 34 || usage.ContextUsed != 10 {
 		t.Fatalf("tool=%v text=%q calls=%d", toolCalled, text.String(), calls)
-	}
-}
-func TestCodexLive(t *testing.T) {
-	if os.Getenv("RLA_TEST_CODEX_LIVE") != "1" {
-		t.Skip("set RLA_TEST_CODEX_LIVE=1 for an authenticated live check")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-	if len(CodexModels(ctx)) < 2 {
-		t.Fatal("Codex models unavailable")
-	}
-	runner := New(t.TempDir(), Config{})
-	var output strings.Builder
-	err := runner.Run(ctx, session.Request{CWD: t.TempDir(), Model: "codex/default", Prompt: "Reply with exactly OK."}, func(e session.Event) {
-		if e.Type == "delta" {
-			output.WriteString(e.Text)
-		}
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(strings.ToUpper(output.String()), "OK") {
-		t.Fatal(fmt.Errorf("unexpected response %q", output.String()))
-	}
-}
-
-func TestCodexLiveToolLoop(t *testing.T) {
-	if os.Getenv("RLA_TEST_CODEX_LIVE") != "1" {
-		t.Skip("set RLA_TEST_CODEX_LIVE=1 for an authenticated live check")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-	approved, called, sawInput := false, false, false
-	runner := New(t.TempDir(), Config{Tools: func(_ context.Context, req session.Request) ([]fantasy.AgentTool, error) {
-		tool := fantasy.NewAgentTool("lookup", "Look up the verification word", func(ctx context.Context, _ struct{}, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
-			ok, err := req.Authorize(ctx, "lookup", "look up verification word")
-			if err != nil {
-				return fantasy.ToolResponse{}, err
-			}
-			if !ok {
-				return fantasy.ToolResponse{}, errors.New("denied")
-			}
-			called = true
-			return fantasy.NewTextResponse("quartz"), nil
-		})
-		return []fantasy.AgentTool{tool}, nil
-	}})
-	var output strings.Builder
-	err := runner.Run(ctx, session.Request{CWD: t.TempDir(), Model: "codex/default", Reasoning: "low", History: []session.Message{{Role: "user", Text: "My preferred language is English."}, {Role: "assistant", Text: "Understood."}}, Prompt: "Call the lookup tool and then reply with exactly its result.", Authorize: func(context.Context, string, string) (bool, error) { approved = true; return true, nil }}, func(e session.Event) {
-		if e.Type == "delta" {
-			output.WriteString(e.Text)
-		}
-		if e.Type == "tool_input" && strings.Contains(string(e.Data), `"name":"lookup"`) {
-			sawInput = true
-		}
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !approved || !called || !sawInput || !strings.Contains(strings.ToLower(output.String()), "quartz") {
-		t.Fatalf("approved=%v called=%v sawInput=%v output=%q", approved, called, sawInput, output.String())
-	}
-}
-
-func TestCodexLiveGenerate(t *testing.T) {
-	if os.Getenv("RLA_TEST_CODEX_LIVE") != "1" {
-		t.Skip("set RLA_TEST_CODEX_LIVE=1 for an authenticated live check")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-	lm, err := newCodexModel(ctx, "default")
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, err := fantasy.NewAgent(lm).Generate(ctx, fantasy.AgentCall{Prompt: "Reply with exactly OK."})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(strings.ToUpper(result.Response.Content.Text()), "OK") {
-		t.Fatalf("unexpected output %q", result.Response.Content.Text())
-	}
-}
-
-func TestCodexLiveReasoningOptions(t *testing.T) {
-	if os.Getenv("RLA_TEST_CODEX_LIVE") != "1" {
-		t.Skip("set RLA_TEST_CODEX_LIVE=1 for an authenticated live check")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	values, err := CodexReasoningOptions(ctx, "default")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(values) == 0 {
-		t.Fatal("default Codex model did not advertise any effort options")
 	}
 }

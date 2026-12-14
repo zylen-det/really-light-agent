@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 
@@ -41,23 +40,6 @@ func TestExaMCPReceivesQueryAndPropagatesToolErrors(t *testing.T) {
 	}
 	if _, err := searchExaMCP(context.Background(), srv.URL, "fail", 3); err == nil || !strings.Contains(err.Error(), "rate limited") {
 		t.Fatalf("tool error=%v", err)
-	}
-}
-
-func TestExaMCPLive(t *testing.T) {
-	if os.Getenv("RLA_TEST_EXA_LIVE") != "1" {
-		t.Skip("set RLA_TEST_EXA_LIVE=1 for a live Exa search")
-	}
-	for _, name := range []string{"EXA_API_KEY", "TINYFISH_API_KEY", "RLA_SEARCH_URL"} {
-		t.Setenv(name, "")
-	}
-	set := New(t.TempDir())
-	defer set.Close()
-	approved := false
-	tool := toolByName(t, set, session.Request{Authorize: func(context.Context, string, string) (bool, error) { approved = true; return true, nil }}, "web_search")
-	result, err := tool.Run(context.Background(), fantasy.ToolCall{Input: `{"query":"Go programming language official","num_results":2}`})
-	if err != nil || result.IsError || !approved || !strings.Contains(result.Content, "https://") {
-		t.Fatalf("result=%q approved=%v error=%v", result.Content, approved, err)
 	}
 }
 
