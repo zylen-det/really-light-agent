@@ -656,7 +656,14 @@ func (h *StandardHandler) forwardFrom(ctx context.Context, id, turn string, ch <
 		h.replayComplete(ctx, id, "")
 		if c := ConnFromContext(ctx); c != nil && c.ProtocolVersion() >= 2 {
 			state := "idle"
-			if snap, e := h.Manager.Get(id); e == nil && snap.Active {
+			// A non-empty turn means the session was already running when the
+			// subscription snapshot was taken, so live forwarding continues
+			// below until that turn ends; report running even if the turn
+			// finished while the replay was being sent, because its remaining
+			// events (including turn_end) are still queued on ch in order.
+			if turn != "" {
+				state = "running"
+			} else if snap, e := h.Manager.Get(id); e == nil && snap.Active {
 				state = "running"
 			}
 			_ = c.Notify("session/update", map[string]any{"sessionId": id, "update": map[string]any{
@@ -664,36 +671,83 @@ func (h *StandardHandler) forwardFrom(ctx context.Context, id, turn string, ch <
 			}})
 		}
 	}
-	if replay && first == nil {
+	// endReplay reports whether forwarding should stop at the replay
+	// boundary.  When the client attached to a turn that was already
+	// running (turn != ""), the same subscription stays open and switches
+	// to live forwarding until that turn's turn_end; returning here was
+	// what froze a reattaching Web UI client on its snapshot, because no
+	// session/prompt subscription exists on its connection to carry the
+	// rest of a turn another frontend started.  The decision uses the
+	// snapshot turn, not the session's current state, so a turn that ends
+	// during replay still delivers its queued final events.  A client that
+	// attached while idle keeps the old behavior and stops here, so its
+	// own later session/prompt remains the only live forwarder and events
+	// are not duplicated.
+	endReplay := func() bool {
 		finishReplay()
-		return
+		if turn == "" {
+			return true
+		}
+		replay = false
+		return false
 	}
-	if first != nil {
+	if replay && first == nil {
+		if endReplay() {
+			return
+		}
+	} else if first != nil {
 		h.sendRunning(ctx, id, &activeSent)
 		if replay {
 			h.notifyWith(ctx, id, *first, false, true)
 		} else {
 			h.forwardEvent(ctx, id, turn, *first)
 		}
-		if replay && replayUntil > 0 && first.Seq >= replayUntil {
-			finishReplay()
+		if replay && (replayUntil == 0 || first.Seq >= replayUntil) && endReplay() {
 			return
 		}
 	}
+	// Replay events were preloaded into ch atomically with the snapshot,
+	// so once the channel drains, the replay boundary is reached even if
+	// no queued event carries Seq == replayUntil (an unflushed delta can
+	// advance eventSeq without a persisted replay entry).  Waiting for a
+	// boundary event would delay replay_complete until the next live
+	// event arrives.
 	for {
-		select {
-		case ev, ok := <-ch:
+		var ev session.Event
+		var ok bool
+		if replay {
+			select {
+			case ev, ok = <-ch:
+			case <-ctx.Done():
+				return
+			default:
+				if endReplay() {
+					return
+				}
+				continue
+			}
+		} else {
+			select {
+			case ev, ok = <-ch:
+			case <-ctx.Done():
+				return
+			}
+		}
+		{
 			if !ok {
 				return
 			}
-			if replay && replayUntil > 0 && ev.Seq > replayUntil {
-				finishReplay()
-				return
-			}
-			if replay && ev.Type == "permission" {
-				if replayUntil > 0 && ev.Seq >= replayUntil {
-					finishReplay()
+			if replay && ev.Seq > replayUntil {
+				// First event past the snapshot: it is live, not replay.
+				// Fall through and forward it instead of dropping it.
+				if endReplay() {
 					return
+				}
+			} else if replay && ev.Type == "permission" {
+				if replayUntil > 0 && ev.Seq >= replayUntil {
+					if endReplay() {
+						return
+					}
 				}
 				continue
 			}
@@ -713,15 +767,12 @@ func (h *StandardHandler) forwardFrom(ctx context.Context, id, turn string, ch <
 			} else {
 				h.forwardEvent(ctx, id, turn, ev)
 			}
-			if replay && replayUntil > 0 && ev.Seq >= replayUntil {
-				finishReplay()
+			if replay && replayUntil > 0 && ev.Seq >= replayUntil && endReplay() {
 				return
 			}
 			if !replay && ev.Type == "turn_end" {
 				return
 			}
-		case <-ctx.Done():
-			return
 		}
 	}
 }

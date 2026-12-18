@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"really-light-agent/internal/session"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -504,4 +505,113 @@ func TestBuildSessionUpdateSuppressesLiveFlushedAssistantMessage(t *testing.T) {
 	if _, update, ok := buildSessionUpdate(userMsg, 2, false); !ok || update["sessionUpdate"] != "user_message_chunk" {
 		t.Fatalf("expected live user message as user_message_chunk, got ok=%t update=%v", ok, update)
 	}
+}
+
+// gatedRunner blocks mid-turn so a second client can attach while the
+// turn another frontend started is still running.
+type gatedRunner struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (r *gatedRunner) Run(_ context.Context, _ session.Request, emit func(session.Event)) error {
+	emit(session.Event{Type: "delta", Text: "before attach"})
+	r.once.Do(func() { close(r.started) })
+	<-r.release
+	emit(session.Event{Type: "delta", Text: "after attach"})
+	return nil
+}
+
+func TestV2SessionLoadDuringRunningTurnStreamsLiveUntilTurnEnd(t *testing.T) {
+	runner := &gatedRunner{started: make(chan struct{}), release: make(chan struct{})}
+	m, err := session.New(t.TempDir(), runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	connect := func() (*Conn, chan map[string]any) {
+		a, b := make(chan []byte, 64), make(chan []byte, 64)
+		serverWire := &memWire{in: a, out: b}
+		clientWire := &memWire{in: b, out: a}
+		server := NewConn(serverWire, serverWire, nil)
+		server.SetHandler(NewStandardHandler(m))
+		updates := make(chan map[string]any, 64)
+		client := NewConn(clientWire, clientWire, nil)
+		client.SetHandler(HandlerFunc(func(_ context.Context, r Request) (any, error) {
+			if r.Method == "session/update" {
+				var params struct {
+					Update map[string]any `json:"update"`
+				}
+				if json.Unmarshal(r.Params, &params) == nil {
+					updates <- params.Update
+				}
+			}
+			return nil, nil
+		}))
+		go server.Serve(context.Background())
+		go client.Serve(context.Background())
+		return client, updates
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	first, _ := connect()
+	if _, err = first.Call(ctx, "initialize", map[string]any{"protocolVersion": 2}); err != nil {
+		t.Fatal(err)
+	}
+	created, err := first.Call(ctx, "session/new", map[string]any{"cwd": t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result sessionCreateResult
+	createdJSON, _ := json.Marshal(created)
+	_ = json.Unmarshal(createdJSON, &result)
+	if _, err = first.Call(ctx, "session/prompt", map[string]any{"sessionId": result.SessionID, "prompt": "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	<-runner.started
+
+	// A second frontend attaches mid-turn, like the Web UI reattaching to
+	// a session the TUI started. It must keep receiving live updates
+	// after the replay snapshot, without sending a prompt of its own.
+	second, updates := connect()
+	if _, err = second.Call(ctx, "initialize", map[string]any{"protocolVersion": 2}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = second.Call(ctx, "session/load", map[string]any{
+		"sessionId":  result.SessionID,
+		"replayFrom": map[string]any{"type": "recent", "limit": 80},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitForUpdate := func(what string, match func(map[string]any) bool) {
+		t.Helper()
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case update := <-updates:
+				if match(update) {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for %s", what)
+			}
+		}
+	}
+	waitForUpdate("replay_complete", func(update map[string]any) bool {
+		return update["sessionUpdate"] == "replay_complete"
+	})
+	close(runner.release)
+	waitForUpdate("live delta after attach", func(update map[string]any) bool {
+		if update["sessionUpdate"] != "agent_message_chunk" {
+			return false
+		}
+		content, _ := update["content"].(map[string]any)
+		return content["text"] == "after attach"
+	})
+	waitForUpdate("idle state at turn end", func(update map[string]any) bool {
+		return update["sessionUpdate"] == "state_update" && update["state"] == "idle"
+	})
 }
