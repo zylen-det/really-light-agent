@@ -42,9 +42,9 @@ func TestHerdrStatusTransitions(t *testing.T) {
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
 		mu.Lock()
-		n := len(calls)
+		done := len(calls) > 0 && slices.Contains(calls[len(calls)-1], "idle")
 		mu.Unlock()
-		if n >= 2 {
+		if done {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)

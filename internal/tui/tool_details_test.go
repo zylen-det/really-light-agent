@@ -16,7 +16,7 @@ func TestToolInputOutputAndClickBody(t *testing.T) {
 	m.applyEvent(session.Event{Type: "tool_start", TurnID: "t", Data: []byte(`{"id":"one","name":"command"}`)})
 	m.applyEvent(session.Event{Type: "tool_input", TurnID: "t", Data: []byte(`{"id":"one","name":"command","input":"{\"command\":\"echo a very long command and more details\",\"extra\":\"complete value\"}"}`)})
 	m.applyEvent(session.Event{Type: "tool_start", TurnID: "t", Data: []byte(`{"id":"two","name":"read"}`)})
-	m.applyEvent(session.Event{Type: "tool_end", TurnID: "t", Data: []byte(`{"type":"tool-result","data":{"tool_call_id":"one","tool_name":"command","result":{"type":"text","data":{"text":"full output"}}}}`)})
+	m.applyEvent(session.Event{Type: "tool_end", TurnID: "t", Data: []byte(`{"id":"one","output":{"nested":{"value":42}}}`)})
 	if m.blocks[0].toolState != "done" || m.blocks[1].toolState != "running" {
 		t.Fatalf("wrong tool completed: %+v", m.blocks)
 	}
@@ -37,7 +37,7 @@ func TestToolInputOutputAndClickBody(t *testing.T) {
 	}
 	m.Update(tea.MouseClickMsg{X: 1, Y: row, Button: tea.MouseLeft})
 	text := stripANSI(strings.Join(m.transcriptRows(m.contentWidth()), "\n"))
-	if !strings.Contains(text, "complete value") || !strings.Contains(text, "full output") {
+	if !strings.Contains(text, "complete value") || !strings.Contains(text, "\n      \"nested\": {") {
 		t.Fatalf("expanded = %q", text)
 	}
 	m.View()

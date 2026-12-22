@@ -230,12 +230,18 @@ func (c *Catalog) repairPlaceholdersLocked() error {
 	changed := false
 	for id, p := range c.providers {
 		resolved := resolveProviderEndpoint(id, p.BaseURL)
-		if resolved == p.BaseURL {
-			continue
+		if resolved != p.BaseURL {
+			p.BaseURL = resolved
+			changed = true
 		}
-		p.BaseURL = resolved
-		c.providers[id] = p
-		changed = true
+		if strings.EqualFold(id, "gemini") && strings.EqualFold(p.Protocol, "completions") &&
+			(p.BaseURL == "" || strings.EqualFold(strings.TrimRight(p.BaseURL, "/"), defaultProviderEndpoints["gemini"])) {
+			p.Protocol = "google"
+			changed = true
+		}
+		if changed {
+			c.providers[id] = p
+		}
 	}
 	if !changed {
 		return nil
@@ -276,7 +282,11 @@ func EmbeddedProviders() []ProviderConfig {
 	all := embedded.GetAll()
 	out := make([]ProviderConfig, 0, len(all))
 	for _, p := range all {
-		pc := ProviderConfig{ID: string(p.ID), Name: p.Name, Protocol: string(p.Type), BaseURL: resolveProviderEndpoint(string(p.ID), p.APIEndpoint)}
+		proto := string(p.Type)
+		if strings.EqualFold(string(p.ID), "gemini") && strings.EqualFold(proto, "completions") {
+			proto = "google"
+		}
+		pc := ProviderConfig{ID: string(p.ID), Name: p.Name, Protocol: proto, BaseURL: resolveProviderEndpoint(string(p.ID), p.APIEndpoint)}
 		for _, m := range p.Models {
 			pc.Models = append(pc.Models, ModelInfo{ID: m.ID, ContextWindow: m.ContextWindow, MaxOutput: m.DefaultMaxTokens, Reasoning: m.CanReason(), ReasoningOptions: m.ReasoningEffortLevels()})
 		}
@@ -415,18 +425,56 @@ func ReasoningOptionsFor(ctx context.Context, catalog *Catalog, credentials *Cre
 	return nil, nil
 }
 
-func reasoningProtocol(provider, protocol string) string {
-	switch strings.ToLower(protocol) {
-	case "openai-compatible", "completions":
-		return "openai-compatible"
+// resolveProtocol maps a provider ID, catalog protocol, and optional base URL
+// to the canonical runtime protocol ("anthropic", "openai", "google", "codex",
+// "llamacpp", or "openai-compatible").
+func resolveProtocol(provider, protocol, baseURL string) string {
+	prov := strings.ToLower(strings.TrimSpace(provider))
+	proto := strings.ToLower(strings.TrimSpace(protocol))
+	if prov == "codex" {
+		return "codex"
+	}
+	if proto == "google" || proto == "gemini" {
+		return "google"
+	}
+	if prov == "gemini" || prov == "google" {
+		trimmedBase := strings.TrimRight(strings.ToLower(strings.TrimSpace(baseURL)), "/")
+		if proto == "" || (proto == "completions" && !strings.HasSuffix(trimmedBase, "/openai")) {
+			return "google"
+		}
+	}
+	switch proto {
+	case "messages", "anthropic":
+		return "anthropic"
+	case "responses", "openai":
+		return "openai"
 	case "llamacpp", "llama.cpp":
 		return "llamacpp"
+	case "openai-compatible", "completions":
+		return "openai-compatible"
 	}
-	switch strings.ToLower(provider) {
-	case "codex", "openai", "anthropic", "openai-compatible", "llamacpp", "llama.cpp":
-		return strings.ToLower(provider)
+	switch prov {
+	case "anthropic":
+		return "anthropic"
+	case "openai", "":
+		return "openai"
+	case "google", "gemini":
+		return "google"
+	case "llamacpp", "llama.cpp":
+		return "llamacpp"
+	case "openai-compatible":
+		return "openai-compatible"
 	}
-	return ""
+	return prov
+}
+
+func reasoningProtocol(provider, protocol string) string {
+	switch p := resolveProtocol(provider, protocol, ""); p {
+	case "codex", "openai", "anthropic", "google", "openai-compatible", "llamacpp":
+		return p
+	default:
+		return ""
+	}
 }
 
 func validateProviderMetadata(p ProviderConfig) error {
@@ -558,20 +606,17 @@ func DefaultFactory(creds *CredentialStore, catalog *Catalog) ModelFactory {
 				return nil, err
 			}
 		}
-		p := strings.ToLower(cfg.Provider)
-		if protocol == "openai-compatible" || protocol == "completions" {
-			p = "openai-compatible"
-		}
+		p := resolveProtocol(cfg.Provider, protocol, base)
 		var provider fantasy.Provider
 		var err error
 		switch p {
-		case "openai-compatible", "llamacpp", "llama.cpp":
+		case "openai-compatible", "llamacpp":
 			opts := []openaicompat.Option{openaicompat.WithAPIKey(key), openaicompat.WithHTTPClient(client)}
 			if base != "" {
 				opts = append(opts, openaicompat.WithBaseURL(base))
 			}
 			provider, err = openaicompat.New(opts...)
-		case "openai", "":
+		case "openai":
 			opts := []openai.Option{openai.WithAPIKey(key), openai.WithHTTPClient(client)}
 			if base != "" {
 				opts = append(opts, openai.WithBaseURL(base))
@@ -583,7 +628,7 @@ func DefaultFactory(creds *CredentialStore, catalog *Catalog) ModelFactory {
 				opts = append(opts, anthropic.WithBaseURL(base))
 			}
 			provider, err = anthropic.New(opts...)
-		case "google", "gemini":
+		case "google":
 			opts := []google.Option{google.WithGeminiAPIKey(key), google.WithHTTPClient(client)}
 			if base != "" {
 				// The Google SDK adds /v1beta when constructing the request path.
@@ -603,8 +648,62 @@ func DefaultFactory(creds *CredentialStore, catalog *Catalog) ModelFactory {
 		if err != nil {
 			return nil, fmt.Errorf("engine: initialize %s model: %w", cfg.Provider, err)
 		}
-		return lm, nil
+		return wrapToolCallFinishModel(lm), nil
 	}
+}
+
+// toolCallFinishModel normalizes providers (such as Gemini's OpenAI-compatible
+// endpoint) that emit complete tool calls followed by finish_reason "stop"
+// instead of "tool_calls". Without this, fantasy fires OnToolCall and then
+// skips execution because stepFinishReason != FinishReasonToolCalls.
+type toolCallFinishModel struct {
+	inner fantasy.LanguageModel
+}
+
+func wrapToolCallFinishModel(lm fantasy.LanguageModel) fantasy.LanguageModel {
+	if lm == nil {
+		return nil
+	}
+	return &toolCallFinishModel{inner: lm}
+}
+
+func (m *toolCallFinishModel) Provider() string { return m.inner.Provider() }
+func (m *toolCallFinishModel) Model() string    { return m.inner.Model() }
+
+func (m *toolCallFinishModel) Generate(ctx context.Context, call fantasy.Call) (*fantasy.Response, error) {
+	resp, err := m.inner.Generate(ctx, call)
+	if err == nil && resp != nil && resp.FinishReason == fantasy.FinishReasonStop && len(resp.Content.ToolCalls()) > 0 {
+		resp.FinishReason = fantasy.FinishReasonToolCalls
+	}
+	return resp, err
+}
+
+func (m *toolCallFinishModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
+	stream, err := m.inner.Stream(ctx, call)
+	if err != nil {
+		return nil, err
+	}
+	return func(yield func(fantasy.StreamPart) bool) {
+		sawToolCall := false
+		for part := range stream {
+			if part.Type == fantasy.StreamPartTypeToolCall {
+				sawToolCall = true
+			} else if part.Type == fantasy.StreamPartTypeFinish && part.FinishReason == fantasy.FinishReasonStop && sawToolCall {
+				part.FinishReason = fantasy.FinishReasonToolCalls
+			}
+			if !yield(part) {
+				return
+			}
+		}
+	}, nil
+}
+
+func (m *toolCallFinishModel) GenerateObject(ctx context.Context, call fantasy.ObjectCall) (*fantasy.ObjectResponse, error) {
+	return m.inner.GenerateObject(ctx, call)
+}
+
+func (m *toolCallFinishModel) StreamObject(ctx context.Context, call fantasy.ObjectCall) (fantasy.ObjectStreamResponse, error) {
+	return m.inner.StreamObject(ctx, call)
 }
 
 func validateEndpoint(raw string) error {

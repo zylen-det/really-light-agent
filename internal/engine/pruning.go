@@ -28,16 +28,16 @@ func newPrunePolicy(provider, protocol string, m ModelInfo, req session.Request)
 		*c = session.PromptCache{Model: req.Model}
 	}
 	p := prunePolicy{cache: c, bound: m.PrefixBinding, lookback: m.CacheLookback}
-	switch {
-	case provider == "anthropic" || protocol == "anthropic":
+	switch resolveProtocol(provider, protocol, "") {
+	case "anthropic":
 		p.ttl = 5 * time.Minute
 		if p.lookback == 0 {
 			p.lookback = 20
 		}
 		p.bound = p.bound || (req.Reasoning != "" && req.Reasoning != "off")
-	case provider == "openai" || provider == "codex" || protocol == "openai":
+	case "openai", "codex":
 		p.ttl = time.Hour
-	case provider == "gemini" || protocol == "gemini":
+	case "google":
 		p.ttl = 5 * time.Minute
 	}
 	if m.CacheTTLSeconds != 0 {

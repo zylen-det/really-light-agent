@@ -120,41 +120,6 @@ func TestMessagePaddingLeavesSystemBlocksUnchanged(t *testing.T) {
 	}
 }
 
-func TestToolClickExpandsSelectedCallWithIndentedJSON(t *testing.T) {
-	m := New(Options{})
-	m.applyEvent(session.Event{Seq: 1, Type: "tool_start", TurnID: "a", Text: "read", Data: []byte(`{"id":"one","name":"read"}`)})
-	m.applyEvent(session.Event{Seq: 2, Type: "tool_end", TurnID: "a", Data: []byte(`{"id":"one","output":{"nested":{"value":42}}}`)})
-	m.applyEvent(session.Event{Seq: 3, Type: "tool_start", TurnID: "b", Text: "grep", Data: []byte(`{"id":"two","name":"grep"}`)})
-	m.View()
-	row := -1
-	for y, key := range m.toolClickRows {
-		if key == m.blocks[0].key {
-			row = y
-		}
-	}
-	if row < 0 {
-		t.Fatal("first tool not visible")
-	}
-	m.Update(tea.MouseClickMsg{X: 1, Y: row, Button: tea.MouseLeft})
-	if !m.blocks[0].expanded || m.blocks[1].expanded {
-		t.Fatal("clicked wrong tool")
-	}
-	rendered := stripANSI(strings.Join(m.transcriptRows(m.contentWidth()), "\n"))
-	if !strings.Contains(rendered, "\n      \"nested\": {") {
-		t.Fatalf("JSON indentation missing: %q", rendered)
-	}
-	m.View()
-	for y, key := range m.toolClickRows {
-		if key == m.blocks[0].key {
-			row = y
-		}
-	}
-	m.Update(tea.MouseClickMsg{X: 1, Y: row, Button: tea.MouseLeft})
-	if m.blocks[0].expanded {
-		t.Fatal("second click did not collapse")
-	}
-}
-
 func TestErrorsRemainInTranscriptInOrder(t *testing.T) {
 	m := New(Options{})
 	m.Update(eventsMsg{events: []session.Event{{Seq: 1, Type: "message", Role: "user", Text: "first"}}})
@@ -173,4 +138,75 @@ func TestRepeatedReconnectErrorsDoNotFloodTranscript(t *testing.T) {
 	if len(m.blocks) != 1 || m.blocks[0].text != "disconnected" {
 		t.Fatalf("blocks: %+v", m.blocks)
 	}
+}
+
+func TestUnfinishedToolOnTurnEndIsNotMarkedDone(t *testing.T) {
+	for _, tc := range []struct {
+		status, want string
+	}{
+		{"completed", "incomplete"},
+		{"cancelled", "cancelled"},
+		{"error", "error"},
+	} {
+		m := New(Options{})
+		m.applyEvent(session.Event{Seq: 1, Type: "tool_start", TurnID: "t", Text: "write", Data: []byte(`{"id":"c1","name":"write"}`)})
+		m.applyEvent(session.Event{Seq: 2, Type: "tool_input", TurnID: "t", Data: []byte(`{"id":"c1","name":"write","input":"{\"path\":\"hello.txt\"}"}`)})
+		m.applyEvent(session.Event{Seq: 3, Type: "turn_end", TurnID: "t", Text: tc.status, Data: []byte(fmt.Sprintf(`{"status":%q}`, tc.status))})
+		if m.blocks[0].toolState != tc.want {
+			t.Fatalf("status=%q: got toolState=%q, want %q", tc.status, m.blocks[0].toolState, tc.want)
+		}
+	}
+}
+
+func TestCompactCountAndResumeUsage(t *testing.T) {
+	m := New(Options{SessionID: "s"})
+	m.width, m.height = 80, 24
+	m.applyEvent(session.Event{Type: "summary", Seq: 1, Text: "summary", Data: []byte(`{"compactCount":1}`)})
+	if !strings.Contains(stripANSI(m.View().Content), "Context —/— (compact 1x)") {
+		t.Fatal("missing compact count")
+	}
+	m.Update(eventsMsg{replace: true, snapshot: &session.Snapshot{ID: "s", Model: "local/a", CompactCount: 4, ContextUsageKnown: true, ContextUsage: []byte(`{"context_used":12345,"context_max":65536,"cache_read":8000,"cache_write":1000,"input":1000,"cache_known":true}`)}})
+	view := stripANSI(m.View().Content)
+	if !strings.Contains(view, "(compact 4x)") || !strings.Contains(view, "Context 12.3k/65.5k") || !strings.Contains(view, "Cache 80%") {
+		t.Fatalf("restored view: %s", view)
+	}
+	m.Update(eventsMsg{replace: true, snapshot: &session.Snapshot{ID: "s", Model: "local/b", ContextUsageKnown: true}})
+	if m.metrics.usedKnown || m.metrics.cacheKnown || m.metrics.cacheRead != 0 || strings.Contains(stripANSI(m.View().Content), "Cache") {
+		t.Fatal("stale usage/cache after model switch")
+	}
+	m.applyEvent(session.Event{Type: "usage", Data: []byte(`{"context_used":500,"usage_model":"local/a"}`)})
+	if m.metrics.usedKnown {
+		t.Fatal("previous model usage changed current status")
+	}
+	for _, text := range []string{"scheduled", "canceled", "scheduled"} {
+		m.applyEvent(session.Event{Type: "command", Text: text})
+		if got := m.blocks[len(m.blocks)-1].text; got != text {
+			t.Fatalf("latest feedback %q, want %q", got, text)
+		}
+	}
+}
+
+func TestAssistantSegmentsStayAroundToolsLiveAndReplay(t *testing.T) {
+	data := []byte(`{"segment":true}`)
+	message1 := session.Event{Seq: 2, Type: "message", Role: "assistant", TurnID: "t", Text: "before", Data: data}
+	tool := session.Event{Seq: 3, Type: "tool_start", TurnID: "t", Text: "command", Data: []byte(`{"id":"one","name":"command"}`)}
+	message2 := session.Event{Seq: 5, Type: "message", Role: "assistant", TurnID: "t", Text: "after", Data: data}
+	check := func(m *Model) {
+		t.Helper()
+		if len(m.blocks) != 3 || m.blocks[0].text != "before" || m.blocks[1].kind != blockTool || m.blocks[2].text != "after" {
+			t.Fatalf("block order: %+v", m.blocks)
+		}
+	}
+	live := New(Options{})
+	live.applyEvent(session.Event{Type: "delta", TurnID: "t", Text: "before"})
+	live.applyEvent(message1)
+	live.applyEvent(tool)
+	live.applyEvent(session.Event{Type: "delta", TurnID: "t", Text: "after"})
+	live.applyEvent(message2)
+	check(live)
+	replay := New(Options{})
+	replay.applyEvent(message1)
+	replay.applyEvent(tool)
+	replay.applyEvent(message2)
+	check(replay)
 }

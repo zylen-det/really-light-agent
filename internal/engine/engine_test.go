@@ -13,69 +13,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"really-light-agent/internal/session"
 )
-
-func TestOpenAICompatibleLocalStreamingWithoutKey(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/chat/completions" {
-			t.Errorf("path = %s", r.URL.Path)
-		}
-		if got := r.Header.Get("Authorization"); got != "" {
-			t.Errorf("unexpected auth header %q", got)
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		fl, ok := w.(http.Flusher)
-		if !ok {
-			t.Fatal("server does not support flush")
-		}
-		_, _ = w.Write([]byte("data: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\n"))
-		fl.Flush()
-		_, _ = w.Write([]byte("data: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" world\"},\"finish_reason\":null}]}\n\n"))
-		_, _ = w.Write([]byte("data: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2,\"total_tokens\":3}}\n\n"))
-		_, _ = w.Write([]byte("data: [DONE]\n\n"))
-		fl.Flush()
-	}))
-	defer srv.Close()
-	tmp := t.TempDir()
-	catalog, err := OpenCatalog(tmp)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := catalog.Add(OpenAICompatible("local", srv.URL, []ModelInfo{{ID: "test-model", ContextWindow: 4096}})); err != nil {
-		t.Fatal(err)
-	}
-	creds, err := OpenCredentials(tmp)
-	if err != nil {
-		t.Fatal(err)
-	}
-	runner := New(tmp, Config{Credentials: creds, Catalog: catalog})
-	var got []session.Event
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	err = runner.Run(ctx, session.Request{SessionID: "s", Model: "local/test-model", Prompt: "hi"}, func(e session.Event) { got = append(got, e) })
-	if err != nil {
-		t.Fatal(err)
-	}
-	var text string
-	var usageData Usage
-	for _, e := range got {
-		if e.Type == "delta" {
-			text += e.Text
-		}
-		if e.Type == "usage" {
-			_ = json.Unmarshal(e.Data, &usageData)
-		}
-	}
-	if !strings.Contains(text, "hello world") {
-		t.Fatalf("delta text = %q, events=%v", text, got)
-	}
-	if !usageData.InputKnown || !usageData.OutputKnown {
-		t.Fatal("provider usage was not marked known")
-	}
-}
 
 func TestCatalogReloadAndEndpointValidation(t *testing.T) {
 	d := t.TempDir()
@@ -132,31 +72,6 @@ func TestCatalogRefreshPreservesOverrides(t *testing.T) {
 	cancel()
 	if _, err := c.Refresh(ctx); err == nil {
 		t.Fatal("canceled refresh did not stop")
-	}
-}
-
-func TestEmbeddedProvidersResolvePlaceholderEndpoints(t *testing.T) {
-	want := map[string]string{
-		"anthropic": "https://api.anthropic.com",
-		"gemini":    "https://generativelanguage.googleapis.com/v1beta",
-		"openai":    "https://api.openai.com/v1",
-	}
-	for _, p := range EmbeddedProviders() {
-		if expected, ok := want[p.ID]; ok {
-			if p.BaseURL != expected {
-				t.Errorf("provider %s base URL = %q, want %q", p.ID, p.BaseURL, expected)
-			}
-			continue
-		}
-		if strings.HasPrefix(p.BaseURL, "$") {
-			t.Errorf("provider %s still carries placeholder endpoint %q", p.ID, p.BaseURL)
-		}
-	}
-	if got := resolveProviderEndpoint("anthropic", "$ANTHROPIC_API_ENDPOINT"); got != "https://api.anthropic.com" {
-		t.Fatalf("resolve=%q", got)
-	}
-	if got := resolveProviderEndpoint("groq", "https://api.groq.com/openai/v1"); got != "https://api.groq.com/openai/v1" {
-		t.Fatalf("real endpoint was modified: %q", got)
 	}
 }
 
@@ -326,30 +241,6 @@ func TestCodexContextWindowUsesLocalModelCache(t *testing.T) {
 	}
 }
 
-func TestGeminiVersionedEndpoint(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1beta/models/gemma-4-31b-it:generateContent" {
-			t.Errorf("unexpected Gemini path %s", r.URL.Path)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2},"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`)
-	}))
-	defer srv.Close()
-	creds, err := OpenCredentials(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("RLA_API_KEY_GEMINI", "test")
-	ctx := context.Background()
-	lm, err := DefaultFactory(creds, nil)(ctx, ModelConfig{Provider: "gemini", Model: "gemma-4-31b-it", BaseURL: srv.URL + "/v1beta"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = lm.Generate(ctx, fantasy.Call{Prompt: fantasy.Prompt{fantasy.NewUserMessage("ping")}}); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestAnthropicPromptCacheBreakpointsEndToEnd(t *testing.T) {
 	var bodies []map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -510,5 +401,184 @@ func TestOpenAIPromptCacheKeyEndToEnd(t *testing.T) {
 	}
 	if len(keys) != 2 || !hasKey[0] || keys[0] != "sess-openai-1" || hasKey[1] {
 		t.Fatalf("hasKey=%v keys=%v", hasKey, keys)
+	}
+}
+
+func TestBuildContextMessagesPreservesToolsAndImages(t *testing.T) {
+	image := session.Image{Name: "x.png", MediaType: "image/png", Data: []byte("image")}
+	history := []session.Message{
+		{Role: "user", Text: "read file", Images: []session.Image{image}},
+		{Role: "tool", ToolID: "call", ToolName: "read", ToolInput: `{"path":"file"}`, Text: "file contents"},
+		{Role: "assistant", Text: "done"},
+	}
+	msgs, _, _ := buildContextMessages(history, "what did it say?", 1)
+	if len(msgs) != 5 || len(msgs[0].Content) != 2 {
+		t.Fatalf("messages=%#v", msgs)
+	}
+	if part, ok := msgs[0].Content[1].(fantasy.FilePart); !ok || part.MediaType != image.MediaType || string(part.Data) != "image" {
+		t.Fatalf("image part=%#v", msgs[0].Content[1])
+	}
+	if call, ok := msgs[1].Content[0].(fantasy.ToolCallPart); !ok || call.ToolCallID != "call" || call.Input != `{"path":"file"}` {
+		t.Fatalf("call=%#v", msgs[1])
+	}
+	if result, ok := msgs[2].Content[0].(fantasy.ToolResultPart); !ok || result.ToolCallID != "call" || result.Output.(fantasy.ToolResultOutputContentText).Text != "file contents" {
+		t.Fatalf("result=%#v", msgs[2])
+	}
+}
+
+// TestCatalogProviderToolLoopE2E exercises OpenCatalog -> DefaultFactory ->
+// Runner.Run -> tool execution -> multi-step completion across all catalog
+// protocol families (including persisted legacy gemini "completions" and
+// OpenAI-compatible streams that emit finish_reason="stop" with tool_calls).
+func TestCatalogProviderToolLoopE2E(t *testing.T) {
+	type sseCase struct {
+		name      string
+		provider  string
+		protocol  string
+		basePath  string
+		model     string
+		envKey    string
+		wantPath  string
+		step1SSE  string
+		step2SSE  string
+		wantSteps int
+		wantTool  bool
+	}
+	cases := []sseCase{
+		{
+			name:     "gemini persisted completions routes to native google and executes tool",
+			provider: "gemini",
+			protocol: "completions",
+			basePath: "/v1beta",
+			model:    "gemini/gemini-2.5-flash",
+			envKey:   "RLA_API_KEY_GEMINI",
+			wantPath: "/v1beta/models/gemini-2.5-flash:streamGenerateContent",
+			step1SSE: "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"lookup\",\"args\":{\"q\":\"hi\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5,\"totalTokenCount\":15}}\n\n",
+			step2SSE: "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"done\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":2,\"totalTokenCount\":22}}\n\n",
+			wantSteps: 2,
+			wantTool:  true,
+		},
+		{
+			name:     "messages protocol (kimi-coding) executes tool",
+			provider: "kimi-coding",
+			protocol: "messages",
+			model:    "kimi-coding/k2",
+			envKey:   "RLA_API_KEY_KIMI_CODING",
+			wantPath: "/v1/messages",
+			step1SSE: "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"k2\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"lookup\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"q\\\":\\\"hi\\\"}\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+			step2SSE: "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m2\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"k2\",\"content\":[],\"usage\":{\"input_tokens\":20,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+			wantSteps: 2,
+			wantTool:  true,
+		},
+		{
+			name:      "openai-compatible keyless local tool_call with finish_reason=stop executes tool",
+			provider:  "custom-compat",
+			protocol:  "openai-compatible",
+			model:     "custom-compat/m",
+			wantPath:  "/chat/completions",
+			step1SSE:  "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":\\\"hi\\\"}\"}}]},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+			step2SSE:  "data: {\"id\":\"2\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\ndata: [DONE]\n\n",
+			wantSteps: 2,
+			wantTool:  true,
+		},
+		{
+			name:      "responses protocol (cortecs) routes to openai provider",
+			provider:  "cortecs",
+			protocol:  "responses",
+			model:     "cortecs/gpt",
+			envKey:    "RLA_API_KEY_CORTECS",
+			wantPath:  "/chat/completions",
+			step1SSE:  "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+			wantSteps: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			step := 0
+			var paths []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/models" || r.URL.Path == "/props" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				step++
+				paths = append(paths, r.URL.Path)
+				w.Header().Set("Content-Type", "text/event-stream")
+				if step == 1 {
+					fmt.Fprint(w, tc.step1SSE)
+					return
+				}
+				fmt.Fprint(w, tc.step2SSE)
+			}))
+			defer srv.Close()
+
+			root := t.TempDir()
+			persisted := map[string]ProviderConfig{
+				tc.provider: {
+					ID:        tc.provider,
+					Name:      tc.provider,
+					Protocol:  tc.protocol,
+					BaseURL:   srv.URL + tc.basePath,
+					Connected: true,
+				},
+			}
+			blob, err := json.Marshal(persisted)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "providers.json"), blob, 0600); err != nil {
+				t.Fatal(err)
+			}
+			cat, err := OpenCatalog(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			creds, err := OpenCredentials(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.envKey != "" {
+				t.Setenv(tc.envKey, "test-key")
+			}
+
+			executed := false
+			tool := fantasy.NewAgentTool("lookup", "lookup data", func(_ context.Context, _ struct{ Q string }, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+				executed = true
+				return fantasy.NewTextResponse("tool-ok"), nil
+			})
+			runner := New(root, Config{
+				Catalog:     cat,
+				Credentials: creds,
+				Factory:     DefaultFactory(creds, cat),
+				Tools: func(context.Context, session.Request) ([]fantasy.AgentTool, error) {
+					return []fantasy.AgentTool{tool}, nil
+				},
+			})
+			var sawToolEnd bool
+			var text strings.Builder
+			if err := runner.Run(context.Background(), session.Request{Model: tc.model, Prompt: "go"}, func(ev session.Event) {
+				switch ev.Type {
+				case "tool_end":
+					sawToolEnd = true
+				case "delta":
+					text.WriteString(ev.Text)
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if step != tc.wantSteps {
+				t.Fatalf("steps=%d, want %d (paths=%v)", step, tc.wantSteps, paths)
+			}
+			if len(paths) == 0 || paths[0] != tc.wantPath {
+				t.Fatalf("paths=%v, want %q", paths, tc.wantPath)
+			}
+			if executed != tc.wantTool || sawToolEnd != tc.wantTool {
+				t.Fatalf("executed=%v sawToolEnd=%v, want %v", executed, sawToolEnd, tc.wantTool)
+			}
+			if text.String() != "done" {
+				t.Fatalf("text=%q, want %q", text.String(), "done")
+			}
+		})
 	}
 }

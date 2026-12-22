@@ -149,10 +149,15 @@ func (m *Model) applyEvent(e session.Event) {
 		m.markTranscriptDirty()
 	case "turn_end":
 		var turnData struct {
-			DurationMS int64 `json:"duration_ms"`
-			ToolsMS    int64 `json:"tools_ms"`
+			Status     string `json:"status"`
+			DurationMS int64  `json:"duration_ms"`
+			ToolsMS    int64  `json:"tools_ms"`
 		}
 		_ = json.Unmarshal(e.Data, &turnData)
+		status := turnData.Status
+		if status == "" {
+			status = strings.TrimSpace(e.Text)
+		}
 		indices := m.assistantBlocks(e.TurnID)
 		if len(indices) > 0 {
 			b := &m.blocks[indices[len(indices)-1]]
@@ -183,7 +188,7 @@ func (m *Model) applyEvent(e session.Event) {
 		}
 		m.attachTurnUsage(e.TurnID)
 		delete(m.turnUsage, e.TurnID)
-		m.finishTurn(e.TurnID)
+		m.finishTurn(e.TurnID, status)
 	case "help":
 		m.appendSystemBlock(blockHelp, e.Type+":"+eventIdentity(e), e.Text, e.TurnID)
 	case "command", "context", "settings":
@@ -515,14 +520,27 @@ func (m *Model) recordError(err error) {
 	m.appendSystemBlock(blockError, fmt.Sprintf("local-error:%d", m.errorSequence), err.Error(), "")
 }
 
-func (m *Model) finishTurn(turnID string) {
+func (m *Model) finishTurn(turnID, status string) {
 	for i := range m.blocks {
 		if turnID == "" || m.blocks[i].turnID == turnID {
 			m.blocks[i].streaming = false
-			if (m.blocks[i].kind == blockTool || m.blocks[i].kind == blockReasoning) && m.blocks[i].toolState == "running" {
-				m.blocks[i].toolState = "done"
-				if m.blocks[i].kind == blockReasoning && !m.blocks[i].startedAt.IsZero() && m.blocks[i].endedAt.IsZero() {
-					m.blocks[i].endedAt = time.Now()
+			if m.blocks[i].toolState == "running" {
+				switch m.blocks[i].kind {
+				case blockTool:
+					// A tool still running when turn_end arrives never received tool_end.
+					switch status {
+					case "cancelled", "canceled":
+						m.blocks[i].toolState = "cancelled"
+					case "error":
+						m.blocks[i].toolState = "error"
+					default:
+						m.blocks[i].toolState = "incomplete"
+					}
+				case blockReasoning:
+					m.blocks[i].toolState = "done"
+					if !m.blocks[i].startedAt.IsZero() && m.blocks[i].endedAt.IsZero() {
+						m.blocks[i].endedAt = time.Now()
+					}
 				}
 			}
 		}
