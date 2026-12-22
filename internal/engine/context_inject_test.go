@@ -157,3 +157,23 @@ func TestSystemContextCombines(t *testing.T) {
 		t.Fatalf("expected empty, got %q", got)
 	}
 }
+
+func TestExpandSkillRefs(t *testing.T) {
+	lookup := func(name string) (string, bool) {
+		if name == "demo" {
+			return "---\nname: demo\n---\nDo the thing.", true
+		}
+		return "", false
+	}
+	for _, c := range []struct{ in, want string }{
+		{"use @demo now", "use <skill name=\"demo\">\n---\nname: demo\n---\nDo the thing.\n</skill> now"},
+		{"@demo @missing stay", "<skill name=\"demo\">\n---\nname: demo\n---\nDo the thing.\n</skill> @missing stay"},
+		{"email me@example.com stays", "email me@example.com stays"},
+		{"skill @demo.", "skill <skill name=\"demo\">\n---\nname: demo\n---\nDo the thing.\n</skill>."},
+		{"@my.skill-x.", "@my.skill-x."},
+	} {
+		if got := expandSkillRefs(c.in, lookup); got != c.want {
+			t.Errorf("expandSkillRefs(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}

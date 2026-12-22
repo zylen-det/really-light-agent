@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/mattn/go-runewidth"
 	"really-light-agent/internal/session"
 	"strings"
 	"testing"
@@ -335,5 +336,84 @@ func TestComposerCtrlArrowWordNavigation(t *testing.T) {
 	m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyRight, Mod: tea.ModCtrl}))
 	if m.cursorPos() != len([]rune(m.input)) {
 		t.Fatalf("ctrl-right: %d", m.cursorPos())
+	}
+}
+
+func TestLongEditorAndPasteLifecycle(t *testing.T) {
+	client := &fakeClient{}
+	m := New(Options{Client: client, SessionID: "s"})
+	m.input = "前文\nend"
+	m.inputCursor = 2
+	m.Update(tea.KeyPressMsg(tea.Key{Code: 'e', Mod: tea.ModCtrl}))
+	if m.longEditor == nil || m.longEditor.cursorPos() != 2 {
+		t.Fatal("editor did not preserve cursor")
+	}
+	text := strings.Repeat("多行文字\n", 1000)
+	m.Update(tea.PasteMsg{Content: text})
+	m.Update(tea.KeyPressMsg(tea.Key{Code: 's', Mod: tea.ModCtrl}))
+	if m.longEditor != nil || m.input != "前文"+text+"\nend" || m.inputCursor != 2+len([]rune(text)) {
+		t.Fatal("editor did not preserve pasted text or cursor")
+	}
+	m.Update(tea.KeyPressMsg(tea.Key{Code: 'e', Mod: tea.ModCtrl}))
+	m.Update(tea.PasteMsg{Content: "discard"})
+	m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEscape}))
+	if m.longEditor != nil || m.input != "前文"+text+"\nend" {
+		t.Fatal("cancel changed draft")
+	}
+	m.input, m.inputCursor = "", 0
+	pasted := strings.Repeat("字\n", 600)
+	m.Update(tea.PasteMsg{Content: pasted})
+	if !strings.Contains(m.input, "[Pasted 1200 chars #1]") {
+		t.Fatalf("missing marker: %q", m.input)
+	}
+	_, cmd := m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
+	cmd()
+	if len(client.prompts) != 1 || client.prompts[0] != strings.TrimSpace(pasted) {
+		t.Fatal("prompt did not contain original text")
+	}
+	m.input = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight"
+	m.inputCursor = 0
+	if v := m.View(); !strings.Contains(v.Content, "one") || strings.Contains(v.Content, "eight") {
+		t.Fatal("top of draft not visible")
+	}
+	m.inputCursor = len([]rune(m.input))
+	if v := m.View(); !strings.Contains(v.Content, "eight") || strings.Contains(v.Content, "one") {
+		t.Fatal("bottom of draft not visible")
+	}
+}
+
+func TestTurbineAndDialogWidths(t *testing.T) {
+	for _, frame := range turbineFrames {
+		if runewidth.StringWidth(frame) != 3 {
+			t.Fatalf("frame %q is not three cells wide", frame)
+		}
+	}
+	m := New(Options{})
+	m.Update(eventsMsg{events: []session.Event{{Type: "message", Role: "user", Text: "hello"}}, epoch: m.epoch})
+	if !m.active || !m.toolTimer || !strings.Contains(m.View().Content, turbineFrames[0]) {
+		t.Fatal("active turn did not start animation")
+	}
+	rev := m.transcriptRevision
+	_, cmd := m.Update(toolTickMsg{epoch: m.epoch})
+	if cmd == nil || m.animationFrame != 1 || m.transcriptRevision != rev {
+		t.Fatal("animation tick failed or invalidated transcript cache")
+	}
+	m.Update(eventsMsg{events: []session.Event{{Type: "turn_end"}}, epoch: m.epoch})
+	if _, cmd = m.Update(toolTickMsg{epoch: m.epoch}); cmd != nil || m.toolTimer {
+		t.Fatal("animation did not stop after turn end")
+	}
+	for _, width := range []int{20, 80, 150} {
+		model, resume, reasoning, provider, connect := newModelDialog(), newResumeDialog(), reasoningDialog{open: true}, newProviderDialog(), newConnectDialog()
+		model.open, resume.open, provider.open, connect.open = true, true, true, true
+		for name, lines := range map[string][]string{
+			"model": model.lines(width), "session": resume.lines(width, 24),
+			"reasoning": reasoning.lines(width), "provider": provider.lines(width, 24), "backend": connect.lines(width),
+		} {
+			for _, line := range lines {
+				if got := runewidth.StringWidth(stripANSI(line)); got != width {
+					t.Errorf("%s width %d: got %d in %q", name, width, got, stripANSI(line))
+				}
+			}
+		}
 	}
 }

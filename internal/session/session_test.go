@@ -972,3 +972,142 @@ func TestTurnEndReportsDurationAndToolTime(t *testing.T) {
 		t.Fatalf("tools_ms=%d, want >= 25 (tool ran ~30ms)", data.ToolsMS)
 	}
 }
+
+func TestSessionCWDAndImageReload(t *testing.T) {
+	root := t.TempDir()
+	r := &requestRunner{requests: make(chan Request, 2)}
+	m, err := New(root, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := m.Create(".", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCWD, err := os.Getwd()
+	if err != nil || s.CWD != wantCWD {
+		t.Fatalf("created cwd %q, want %q (%v)", s.CWD, wantCWD, err)
+	}
+	image := Image{Name: "clipboard.png", MediaType: "image/png", Data: []byte("\x89PNG\r\n\x1a\nexample")}
+	if _, err := m.SubmitImages(s.ID, "", "describe [Image #1]", "", []Image{image}); err != nil {
+		t.Fatal(err)
+	}
+	if req := <-r.requests; len(req.Images) != 1 || string(req.Images[0].Data) != string(image.Data) {
+		t.Fatalf("initial request: %#v", req.Images)
+	}
+	waitBusy(t, m, false)
+	if err = m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m, err = New(root, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if _, err := m.Submit(s.ID, "", "follow up", ""); err != nil {
+		t.Fatal(err)
+	}
+	if req := <-r.requests; len(req.History) == 0 || len(req.History[0].Images) != 1 || string(req.History[0].Images[0].Data) != string(image.Data) {
+		t.Fatalf("history: %#v", req.History)
+	}
+}
+
+func TestHistorySearchAndToolPairs(t *testing.T) {
+	m, err := New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	snap, err := m.Create(t.TempDir(), "model", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _ := m.state(snap.ID)
+	s.mu.Lock()
+	s.appendLocked(Entry{Type: "message", Role: "user", Text: "First Alpha"})
+	s.appendLocked(Entry{Type: "usage", Role: "assistant", Text: "alpha hidden"})
+	s.appendLocked(Entry{Type: "message", Role: "assistant", Text: "Second ALPHA"})
+	s.mu.Unlock()
+	for _, tc := range []struct {
+		from     uint64
+		backward bool
+		want     uint64
+		wrapped  bool
+	}{
+		{0, false, 1, false}, {1, false, 3, false}, {3, false, 1, true},
+		{3, true, 1, false}, {1, true, 3, true},
+	} {
+		got, wrapped, err := m.SearchHistory(snap.ID, "alpha", tc.from, tc.backward)
+		if err != nil || got != tc.want || wrapped != tc.wrapped {
+			t.Fatalf("search %+v = %d %v %v", tc, got, wrapped, err)
+		}
+	}
+	if got, _, err := m.SearchHistory(snap.ID, "not found", 0, false); err != nil || got != 0 {
+		t.Fatalf("missing search = %d, %v", got, err)
+	}
+	st := sessionState{leaf: "6", entries: []Entry{
+		{ID: "1", Type: "message", Role: "user", Text: "inspect"},
+		{ID: "2", ParentID: "1", Type: "tool_input", Data: json.RawMessage(`{"id":"a","name":"read","input":"{\"path\":\"a.txt\"}"}`)},
+		{ID: "3", ParentID: "2", Type: "usage", Role: "assistant"},
+		{ID: "4", ParentID: "3", Type: "tool_end", Data: json.RawMessage(`{"type":"tool-result","data":{"tool_call_id":"a","result":{"type":"text","data":{"text":"file content"}}}}`)},
+		{ID: "5", ParentID: "4", Type: "tool_input", Data: json.RawMessage(`{"id":"unfinished","name":"command","input":"{}"}`)},
+		{ID: "6", ParentID: "5", Type: "message", Role: "assistant", Text: "done"},
+	}}
+	if got := st.messages(); len(got) != 3 || got[1].Role != "tool" || got[1].Text != "file content" || got[2].Text != "done" {
+		t.Fatalf("messages = %#v", got)
+	}
+}
+
+type segmentedRunner struct{ events []Event }
+
+func (r segmentedRunner) Run(_ context.Context, _ Request, emit func(Event)) error {
+	for _, ev := range r.events {
+		emit(ev)
+	}
+	return nil
+}
+
+func TestAssistantSegmentsPersistAtTheirActualPositions(t *testing.T) {
+	root := t.TempDir()
+	r := segmentedRunner{events: []Event{
+		{Type: "delta", Text: "I will inspect."},
+		{Type: "reasoning_start", Data: json.RawMessage(`{"id":"1"}`)},
+		{Type: "reasoning_end", Text: "think", Data: json.RawMessage(`{"id":"1"}`)},
+		{Type: "tool_start", Text: "command", Data: json.RawMessage(`{"id":"call","name":"command"}`)},
+		{Type: "tool_end", Data: json.RawMessage(`{"id":"call","output":"ok"}`)},
+		{Type: "delta", Text: "All done."},
+	}}
+	m, err := New(root, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := m.Create(root, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = m.Submit(snap.ID, "turn", "go", ""); err != nil {
+		t.Fatal(err)
+	}
+	waitBusy(t, m, false)
+	entries, err := m.History(snap.ID, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seq []string
+	for _, entry := range entries {
+		if entry.Type == "message" && entry.Role == "assistant" {
+			seq = append(seq, entry.Text)
+		} else if entry.Type == "reasoning_end" || entry.Type == "tool_start" || entry.Type == "tool_end" {
+			seq = append(seq, entry.Type)
+		}
+	}
+	want := []string{"I will inspect.", "reasoning_end", "tool_start", "tool_end", "All done."}
+	if len(seq) != len(want) {
+		t.Fatalf("events=%v", seq)
+	}
+	for i := range want {
+		if seq[i] != want[i] {
+			t.Fatalf("events=%v, want %v", seq, want)
+		}
+	}
+}
