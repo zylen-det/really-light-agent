@@ -29,6 +29,9 @@ type Client interface {
 type ImagePromptClient interface {
 	PromptImages(context.Context, string, string, []session.Image) error
 }
+type PromptModeClient interface {
+	PromptWithMode(context.Context, string, string, string) error
+}
 type Controls interface {
 	Command(context.Context, string, string, string) error
 }
@@ -161,6 +164,9 @@ type Model struct {
 	viewOffset            int
 	blocks                []messageBlock
 	blockIndex            map[string]int
+	toolGroupsExpanded    map[string]bool
+	queuedMessages        []string
+	btw                   btwState
 	seenEventSeq          map[uint64]struct{}
 	localCommandID        uint64
 	transcriptCache       []string
@@ -826,7 +832,13 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if m.toolClickPast[v.Y] && m.past != nil {
 					target = m.past
 				}
-				if idx, ok := target.blockIndex[key]; ok && idx >= 0 && idx < len(target.blocks) && (target.blocks[idx].kind == blockTool || target.blocks[idx].kind == blockReasoning) {
+				if strings.HasPrefix(key, "group:") {
+					if target.toolGroupsExpanded == nil {
+						target.toolGroupsExpanded = make(map[string]bool)
+					}
+					target.toolGroupsExpanded[key] = !target.toolGroupsExpanded[key]
+					target.markTranscriptDirty()
+				} else if idx, ok := target.blockIndex[key]; ok && idx >= 0 && idx < len(target.blocks) && (target.blocks[idx].kind == blockTool || target.blocks[idx].kind == blockReasoning) {
 					target.blocks[idx].expanded = !target.blocks[idx].expanded
 					target.markTranscriptDirty()
 				}
@@ -844,6 +856,41 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.initialSizePending && v.Width > 0 && v.Height > 0 {
 			m.initialSizePending = false
 			return m, m.listen()
+		}
+		return m, nil
+	case btwMsg:
+		if v.seq != m.btw.seq {
+			return m, nil
+		}
+		if v.err != nil {
+			m.btw.err = v.err.Error()
+			m.btw.active = false
+			if m.btw.cancel != nil {
+				m.btw.cancel()
+				m.btw.cancel = nil
+			}
+			return m, nil
+		}
+		for _, ev := range v.events {
+			switch ev.Type {
+			case "delta", "text", "token":
+				m.btw.answer += ev.Text
+			case "message":
+				if ev.Role == "assistant" && ev.Text != "" && m.btw.answer == "" {
+					m.btw.answer = ev.Text
+				}
+			case "error":
+				m.btw.err = ev.Text
+			case "turn_end":
+				m.btw.active = false
+				if m.btw.cancel != nil {
+					m.btw.cancel()
+					m.btw.cancel = nil
+				}
+			}
+		}
+		if m.btw.active && v.ch != nil {
+			return m, listenBTWCmd(v.seq, v.ch)
 		}
 		return m, nil
 	case eventsMsg:
@@ -895,6 +942,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.applyEvent(session.Event{Type: "delta", TurnID: snapshot.TurnID, Text: snapshot.Text})
 			}
 			m.pending, m.pendingName = "", ""
+			m.queuedMessages = append([]string(nil), snapshot.QueuedMessages...)
 			if len(snapshot.Pending) > 0 {
 				p := snapshot.Pending[0]
 				m.pending, m.pendingName = p.ID, p.Description
@@ -1417,11 +1465,23 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, clipboardPasteCmd()
 		}
+		if m.btw.open && k.Code == tea.KeyEscape {
+			m.btw.open = false
+			m.btw.active = false
+			if m.btw.cancel != nil {
+				m.btw.cancel()
+				m.btw.cancel = nil
+			}
+			return m, nil
+		}
 		if m.resumeDialog.open {
 			d := &m.resumeDialog
 			switch k.Code {
 			case tea.KeyEscape:
 				d.close()
+			case tea.KeyTab:
+				d.cwdOnly = !d.cwdOnly
+				d.selected = 0
 			case tea.KeyUp:
 				if d.selected > 0 {
 					d.selected--
@@ -1773,6 +1833,45 @@ func (m *Model) commandInput() tea.Cmd {
 	case "model":
 		arg := strings.TrimSpace(strings.TrimPrefix(p, parts[0]))
 		return m.openModelDialog(arg)
+	case "btw":
+		arg := strings.TrimSpace(strings.TrimPrefix(p, parts[0]))
+		if arg == "" {
+			m.recordError(fmt.Errorf("usage: /btw <question>"))
+			return nil
+		}
+		return m.startBTW(arg)
+	case "steer", "queue":
+		arg := strings.TrimSpace(strings.TrimPrefix(p, parts[0]))
+		if arg == "" {
+			m.recordError(fmt.Errorf("usage: /%s <message>", method))
+			return nil
+		}
+		pm, ok := client.(PromptModeClient)
+		if !ok {
+			m.recordError(fmt.Errorf("/%s requires a connected backend", method))
+			return nil
+		}
+		return func() tea.Msg {
+			if e := pm.PromptWithMode(context.Background(), sessionID, arg, method); e != nil {
+				return eventsMsg{err: e, epoch: epoch}
+			}
+			return nil
+		}
+	case "theme":
+		arg := strings.TrimSpace(strings.TrimPrefix(p, parts[0]))
+		if arg == "" {
+			return func() tea.Msg {
+				return eventsMsg{events: []session.Event{{Type: "command", Text: fmt.Sprintf("Theme: %s (available: %s)", activeThemeName, strings.Join(availableThemes(), ", "))}}, epoch: epoch}
+			}
+		}
+		if err := applyTheme(arg); err != nil {
+			m.recordError(err)
+			return nil
+		}
+		m.markTranscriptDirty()
+		return func() tea.Msg {
+			return eventsMsg{events: []session.Event{{Type: "command", Text: "Theme: " + activeThemeName}}, epoch: epoch}
+		}
 	case "compact", "mcp", "skills":
 		if sc, ok := client.(SlashControls); ok {
 			arg := strings.TrimSpace(strings.TrimPrefix(p, parts[0]))
@@ -2117,20 +2216,31 @@ func (m *Model) View() tea.View {
 		status = "Interrupting…"
 	}
 	statusLine := mutedStyle.Render(clipText(status, m.width))
-	footer := make([]string, 0, len(inputLines)+3)
+	footer := make([]string, 0, len(inputLines)+3+len(m.queuedMessages))
 	activityRows := 0
+	if len(m.queuedMessages) > 0 && m.height >= 6 {
+		qLines := m.queuedLines(m.width)
+		footer = append(footer, qLines...)
+		activityRows += len(qLines)
+	}
 	if m.active && m.height >= 6 {
 		footer = append(footer, mutedStyle.Render(clipText(turbineFrames[m.animationFrame], m.width)))
-		activityRows = 1
+		activityRows++
 	}
-	for i := 0; i < topPadding; i++ {
-		footer = append(footer, fillStyledLine(inputBlockStyle, "", m.width))
+	if topPadding > 0 {
+		rule := mutedStyle.Render(strings.Repeat("─", maxInt(0, m.width)))
+		for i := 0; i < topPadding; i++ {
+			footer = append(footer, rule)
+		}
 	}
 	for _, line := range inputLines {
-		footer = append(footer, fillStyledLine(inputBlockStyle, line, m.width))
+		footer = append(footer, line+strings.Repeat(" ", maxInt(0, m.width-runewidth.StringWidth(line))))
 	}
-	for i := 0; i < bottomPadding; i++ {
-		footer = append(footer, fillStyledLine(inputBlockStyle, "", m.width))
+	if bottomPadding > 0 {
+		rule := mutedStyle.Render(strings.Repeat("─", maxInt(0, m.width)))
+		for i := 0; i < bottomPadding; i++ {
+			footer = append(footer, rule)
+		}
 	}
 	footer = append(footer, statusLine)
 	if m.providerDialog.open || (m.resumeDialog.open || m.jumptoDialog.open || m.modelDialog.open || m.reasoningDialog.open || m.permissionDialog.open || m.connectDialog.open) && m.height < 16 {
@@ -2172,6 +2282,9 @@ func (m *Model) View() tea.View {
 	}
 	if len(popup) == 0 {
 		popup = m.connectDialog.lines(m.width)
+	}
+	if len(popup) == 0 {
+		popup = m.btwLines(m.width)
 	}
 	if len(popup) > 0 {
 		palette = nil
@@ -2507,4 +2620,133 @@ func formatCacheRate(v usage) string {
 		return ""
 	}
 	return fmt.Sprintf("Cache %.0f%%", float64(v.cacheRead)*100/float64(total))
+}
+
+type btwState struct {
+	open     bool
+	active   bool
+	question string
+	answer   string
+	err      string
+	seq      uint64
+	cancel   context.CancelFunc
+}
+
+type btwMsg struct {
+	seq    uint64
+	events []session.Event
+	ch     <-chan session.Event
+	err    error
+}
+
+func (m *Model) startBTW(question string) tea.Cmd {
+	client, sessionID, _ := m.current()
+	sc, ok := client.(SessionControls)
+	if !ok || client == nil {
+		m.recordError(fmt.Errorf("/btw requires a connected backend"))
+		return nil
+	}
+	if m.btw.cancel != nil {
+		m.btw.cancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.btw = btwState{
+		open:     true,
+		active:   true,
+		question: question,
+		seq:      m.btw.seq + 1,
+		cancel:   cancel,
+	}
+	seq := m.btw.seq
+	return func() tea.Msg {
+		forked, err := sc.Session(ctx, sessionID, "fork", "")
+		if err != nil {
+			cancel()
+			return btwMsg{seq: seq, err: err}
+		}
+		ch, err := client.Subscribe(ctx, forked.ID, forked.Seq)
+		if err != nil {
+			cancel()
+			return btwMsg{seq: seq, err: err}
+		}
+		if err := client.Prompt(ctx, forked.ID, question); err != nil {
+			cancel()
+			return btwMsg{seq: seq, err: err}
+		}
+		return listenBTWCmd(seq, ch)()
+	}
+}
+
+func listenBTWCmd(seq uint64, ch <-chan session.Event) tea.Cmd {
+	return func() tea.Msg {
+		ev, ok := <-ch
+		if !ok {
+			return btwMsg{seq: seq}
+		}
+		events := []session.Event{ev}
+		for len(events) < 64 {
+			select {
+			case next, ok := <-ch:
+				if !ok {
+					return btwMsg{seq: seq, events: events}
+				}
+				events = append(events, next)
+			default:
+				return btwMsg{seq: seq, events: events, ch: ch}
+			}
+		}
+		return btwMsg{seq: seq, events: events, ch: ch}
+	}
+}
+
+func (m *Model) btwLines(width int) []string {
+	if !m.btw.open || width < 16 {
+		return nil
+	}
+	inner := maxInt(10, width-4)
+	var body []string
+	body = append(body, "btw: "+clipText(sanitize(m.btw.question), maxInt(4, inner-5)))
+	switch {
+	case m.btw.err != "":
+		body = append(body, "error: "+sanitize(m.btw.err))
+	case m.btw.answer == "" && m.btw.active:
+		body = append(body, "thinking…")
+	default:
+		for _, line := range strings.Split(sanitize(m.btw.answer), "\n") {
+			for _, w := range wrap(line, inner) {
+				body = append(body, w)
+			}
+		}
+	}
+	status := "esc dismiss"
+	if m.btw.active {
+		status = "streaming · " + status
+	}
+	body = append(body, status)
+	out := make([]string, 0, len(body)+2)
+	out = append(out, "┌"+strings.Repeat("─", maxInt(0, width-2))+"┐")
+	for _, line := range body {
+		trimmed := clipText(line, inner)
+		pad := maxInt(0, inner-runewidth.StringWidth(trimmed))
+		out = append(out, "│ "+trimmed+strings.Repeat(" ", pad)+" │")
+	}
+	out = append(out, "└"+strings.Repeat("─", maxInt(0, width-2))+"┘")
+	return out
+}
+
+func (m *Model) queuedLines(width int) []string {
+	if len(m.queuedMessages) == 0 || width < 12 {
+		return nil
+	}
+	out := make([]string, 0, min(len(m.queuedMessages), 3)+1)
+	out = append(out, mutedStyle.Render(clipText(fmt.Sprintf("Queued (%d):", len(m.queuedMessages)), width)))
+	limit := min(len(m.queuedMessages), 3)
+	for i := 0; i < limit; i++ {
+		item := fmt.Sprintf("  %d. %s", i+1, strings.Join(strings.Fields(sanitize(m.queuedMessages[i])), " "))
+		out = append(out, mutedStyle.Render(clipText(item, width)))
+	}
+	if len(m.queuedMessages) > limit {
+		out = append(out, mutedStyle.Render(clipText(fmt.Sprintf("  +%d more", len(m.queuedMessages)-limit), width)))
+	}
+	return out
 }

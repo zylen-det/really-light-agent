@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -22,6 +21,13 @@ import (
 	"syscall"
 	"time"
 )
+
+func daemonURLDefault() string {
+	if x := os.Getenv("RLA_URL"); x != "" {
+		return x
+	}
+	return defaultDaemonURL
+}
 
 func stateRoot() string {
 	if x := os.Getenv("RLA_STATE"); x != "" {
@@ -78,8 +84,11 @@ func main() {
 		fmt.Fprintf(fs.Output(), "Usage: %s [options] [prompt]\n\n", fs.Name())
 		fmt.Fprintln(fs.Output(), "Without a prompt, start the interactive TUI. With a prompt, run non-interactively and print the response.")
 		fmt.Fprintln(fs.Output(), "Place options before the prompt. Non-interactive runs allow tools unless the session is in explicit ask mode.")
-		fmt.Fprintf(fs.Output(), "\nExamples:\n  %s \"Summarize this project\"\n  %s --json \"Summarize this project\"\n\nOptions:\n", fs.Name(), fs.Name())
+		fmt.Fprintf(fs.Output(), "\nExamples:\n  %s \"Summarize this project\"\n  %s --json \"Summarize this project\"\n  %s --url ws://127.0.0.1:9999\n\nOptions:\n", fs.Name(), fs.Name(), fs.Name())
 		fs.PrintDefaults()
+		fmt.Fprintln(fs.Output(), "\nURL precedence:")
+		fmt.Fprintln(fs.Output(), "  Shared URL: --url > $RLA_URL > "+defaultDaemonURL)
+		fmt.Fprintln(fs.Output(), "  Explicit --connect overrides --url/$RLA_URL for the client; explicit --serve <host:port> overrides --url/$RLA_URL for the daemon.")
 	}
 	root := fs.String("state", stateRoot(), "state directory")
 	resume := fs.String("resume", "", "session id")
@@ -87,7 +96,8 @@ func main() {
 	reasoning := fs.String("reasoning", "", "reasoning mode")
 	jsonOut := fs.Bool("json", false, "emit JSONL")
 	fps := fs.Int("fps", 20, "TUI streaming refresh rate (1-120)")
-	connect := fs.String("connect", "", "ACP WebSocket URL (use an existing daemon)")
+	urlFlag := fs.String("url", daemonURLDefault(), "shared ACP WebSocket URL for daemon and client (env: RLA_URL)")
+	connect := fs.String("connect", "", "ACP WebSocket URL (use an existing daemon; overrides --url for client)")
 	ecoConfig := fs.String("ecosystem-config", "", "explicit trusted skills/MCP JSON")
 	token := fs.String("token", "", "ACP bearer token")
 	tokenFile := fs.String("token-file", "", "read daemon token from mode-0600 file")
@@ -98,32 +108,41 @@ func main() {
 	stdio := fs.Bool("stdio", false, "serve ACP over stdio")
 	// --serve is a string flag, not a bool: its value is the listen address,
 	// so `--serve 0.0.0.0:8888` (or --serve=...) starts the daemon on that
-	// address. A bare --serve picks a free port, reported in the startup log.
-	serve := fs.String("serve", "", "serve ACP over WebSocket at [host:port] (bare --serve picks a free port)")
+	// address. A bare --serve uses the shared --url / $RLA_URL / default address.
+	serve := fs.String("serve", "", "serve ACP over WebSocket at [host:port] (bare --serve uses --url; explicit address overrides --url)")
 	// --listen is a deprecated alias kept for internal callers and scripts.
 	listenAddr := fs.String("listen", "", "deprecated alias for --serve [host:port]")
 	// The standard flag package requires a value for string flags, so rewrite
-	// a bare --serve (or -serve) to --serve=127.0.0.1:0 before parsing: the
-	// daemon then binds a free port and the startup log reports it. Only
-	// rewrite when no address follows: a bare flag at the end of the args, or
-	// followed by another option (addresses never start with "-").
-	args := os.Args[1:]
+	// a bare --serve (or -serve) to a sentinel before parsing, then resolve it
+	// from --url / $RLA_URL / defaultDaemonURL.
+	const bareServeSentinel = "__rla_bare_serve__"
+	args := append([]string(nil), os.Args[1:]...)
 	for i, a := range args {
 		if a != "--serve" && a != "-serve" {
 			continue
 		}
 		if i == len(args)-1 || strings.HasPrefix(args[i+1], "-") {
-			args[i] = "--serve=127.0.0.1:0"
+			args[i] = "--serve=" + bareServeSentinel
 		}
 	}
 	_ = fs.Parse(args)
 	daemonMode := *serve != "" || *listenAddr != ""
 	addr := *serve
+	if addr == bareServeSentinel {
+		target, err := parseDaemonURL(*urlFlag)
+		if err != nil {
+			fatal(err)
+		}
+		if target.Scheme == "wss" && (*tlsCert == "" || *tlsKey == "") {
+			fatal(fmt.Errorf("wss:// URL requires --tls-cert and --tls-key when serving"))
+		}
+		addr = target.Addr
+	}
 	if addr == "" {
 		addr = *listenAddr
 	}
 	if daemonMode && addr == "" {
-		addr = "127.0.0.1:0"
+		addr = defaultDaemonAddr
 	}
 	if p := os.Getenv("RLA_METRICS_FILE"); p != "" {
 		defer writeMetrics(p)
@@ -142,7 +161,7 @@ func main() {
 		*token = os.Getenv("RLA_TOKEN")
 	}
 	if a := fs.Args(); len(a) > 0 && a[0] == "provider" {
-		providerCLI(*root, a[1:])
+		providerCLI(*root, *urlFlag, a[1:])
 		return
 	}
 	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
@@ -171,7 +190,7 @@ func main() {
 		return
 	}
 	if !daemonMode && !*stdio && prompt != "" {
-		u, t, e := ensureDaemon(*root, *ecoConfig)
+		u, t, e := ensureDaemon(*root, *ecoConfig, *urlFlag)
 		if e != nil {
 			fatal(e)
 		}
@@ -179,7 +198,7 @@ func main() {
 		return
 	}
 	if !daemonMode && !*stdio && prompt == "" {
-		u, t, e := ensureDaemon(*root, *ecoConfig)
+		u, t, e := ensureDaemon(*root, *ecoConfig, *urlFlag)
 		if e != nil {
 			fatal(e)
 		}
@@ -237,30 +256,28 @@ func main() {
 		serveCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		auth := acp.Auth{Token: *token, Remote: *token != ""}
+		onReady := func(scheme, boundAddr string) {
+			u := scheme + "://" + boundAddr
+			if *urlFile != "" {
+				_ = os.WriteFile(*urlFile, []byte(u), 0600)
+			}
+			serveNotice(u, *root, *idleTimeout, auth.Token != "")
+		}
 		var e error
 		if *tlsCert != "" || *tlsKey != "" {
 			if *tlsCert == "" || *tlsKey == "" {
 				fatal(fmt.Errorf("--tls-cert and --tls-key must be used together"))
 			}
-			e = acp.ListenAndServeTLS(serveCtx, addr, *tlsCert, *tlsKey, h, auth, func(addr string) {
-				serveNotice("wss://"+addr, *root, *idleTimeout, auth.Token != "")
+			e = acp.ListenAndServeTLS(serveCtx, addr, *tlsCert, *tlsKey, h, auth, func(boundAddr string) {
+				onReady("wss", boundAddr)
 			})
 		} else if *idleTimeout > 0 {
-			// The idle server does not report a bound address, so resolve a
-			// bare --serve (port 0) up front to keep the startup log honest.
-			notice := addr
-			if ln, e := net.Listen("tcp", addr); e == nil {
-				notice = ln.Addr().String()
-				_ = ln.Close()
-			}
-			serveNotice("ws://"+notice, *root, *idleTimeout, auth.Token != "")
-			e = acp.ListenAndServeIdle(serveCtx, addr, h, auth, *idleTimeout, m.Busy)
+			e = acp.ListenAndServeIdleReady(serveCtx, addr, h, auth, *idleTimeout, m.Busy, func(boundAddr string) {
+				onReady("ws", boundAddr)
+			})
 		} else {
-			e = acp.ListenAndServeReady(serveCtx, addr, h, auth, func(addr string) {
-				if *urlFile != "" {
-					_ = os.WriteFile(*urlFile, []byte("ws://"+addr), 0600)
-				}
-				serveNotice("ws://"+addr, *root, 0, auth.Token != "")
+			e = acp.ListenAndServeReady(serveCtx, addr, h, auth, func(boundAddr string) {
+				onReady("ws", boundAddr)
 			})
 		}
 		if e != nil && e.Error() != "http: Server closed" {

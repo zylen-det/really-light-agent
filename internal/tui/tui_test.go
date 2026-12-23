@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"github.com/mattn/go-runewidth"
 	"really-light-agent/internal/session"
 	"strings"
@@ -415,5 +417,32 @@ func TestTurbineAndDialogWidths(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestThemeSystemAndLinedComposer(t *testing.T) {
+	t.Cleanup(func() { _ = applyTheme("default") })
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	customDir := themeDir()
+	if err := os.MkdirAll(customDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(customDir, "ocean.json"), []byte(`{"accent":"#00afff"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	m := New(Options{})
+	m.width, m.height = 60, 20
+	for _, name := range []string{"terminal", "light", "ocean", "default"} {
+		m.input = "/theme " + name
+		cmd := m.commandInput()
+		if cmd == nil || activeThemeName != name {
+			t.Fatalf("theme %q not applied (active=%q)", name, activeThemeName)
+		}
+	}
+	view := stripANSI(m.View().Content)
+	rule := strings.Repeat("─", 60)
+	if strings.Count(view, rule) < 2 {
+		t.Fatalf("expected top and bottom composer rules in:\n%s", view)
 	}
 }

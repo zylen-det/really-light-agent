@@ -86,6 +86,7 @@ type Snapshot struct {
 	Seq               uint64          `json:"seq"`
 	Active            bool            `json:"active"`
 	Queued            int             `json:"queued"`
+	QueuedMessages    []string        `json:"queuedMessages,omitempty"`
 	Pending           []Permission    `json:"pending,omitempty"`
 	Title             string          `json:"title,omitempty"`
 	UpdatedAt         time.Time       `json:"updatedAt,omitempty"`
@@ -386,7 +387,23 @@ func (s *sessionState) snapshot() Snapshot {
 	if mode == "" {
 		mode = "ask"
 	}
-	return Snapshot{ID: s.id, CWD: s.cwd, Model: s.model, Reasoning: s.reasoning, PermissionMode: mode, Leaf: s.leaf, TurnID: s.turnID, Text: s.text, Seq: s.eventSeq, Active: s.busy, Queued: len(s.queue), Pending: p, CompactCount: s.compactCount, ContextUsage: append(json.RawMessage(nil), s.contextUsage...), ContextUsageKnown: s.contextUsageKnown}
+	return Snapshot{ID: s.id, CWD: s.cwd, Model: s.model, Reasoning: s.reasoning, PermissionMode: mode, Leaf: s.leaf, TurnID: s.turnID, Text: s.text, Seq: s.eventSeq, Active: s.busy, Queued: len(s.queue), QueuedMessages: s.queuedPromptsLocked(), Pending: p, CompactCount: s.compactCount, ContextUsage: append(json.RawMessage(nil), s.contextUsage...), ContextUsageKnown: s.contextUsageKnown}
+}
+
+func (s *sessionState) queuedPromptsLocked() []string {
+	if len(s.queue) == 0 {
+		return nil
+	}
+	out := make([]string, len(s.queue))
+	for i, q := range s.queue {
+		out[i] = q.prompt
+	}
+	return out
+}
+
+func (s *sessionState) publishQueueLocked() {
+	b, _ := json.Marshal(map[string]any{"messages": s.queuedPromptsLocked()})
+	s.publishLocked(Event{Type: "queue", SessionID: s.id, Data: b})
 }
 
 func (s *sessionState) ensureCompactCountLocked() {
@@ -642,6 +659,9 @@ func (m *Manager) SubmitImages(id, requestID, prompt, mode string, images []Imag
 			s.queue, s.steers = s.queue[:oldQueue], s.steers[:oldSteers]
 			return "", e
 		}
+		if len(s.queue) != oldQueue {
+			s.publishQueueLocked()
+		}
 		return tid, nil
 	}
 	s.startLocked(tid, prompt, images)
@@ -829,7 +849,7 @@ func (s *sessionState) finish(tid string, err error) {
 	}
 	s.flushTextLocked()
 	s.text = s.turnText
-	if err != nil {
+	if status == "error" {
 		s.appendLocked(Entry{Role: "system", Text: err.Error(), Type: "error"})
 	}
 	// Report the total turn duration (LLM plus tool execution) so frontends
@@ -850,6 +870,7 @@ func (s *sessionState) finish(tid string, err error) {
 	if len(s.queue) > 0 && !s.stopping {
 		q := s.queue[0]
 		s.queue = s.queue[1:]
+		s.publishQueueLocked()
 		s.startLocked(q.id, q.prompt, q.images)
 	} else {
 		s.releaseLocked()

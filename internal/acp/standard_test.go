@@ -18,6 +18,21 @@ func (testRunner) Run(_ context.Context, req session.Request, emit func(session.
 	return nil
 }
 
+type memWire struct {
+	in  chan []byte
+	out chan []byte
+}
+
+func (w *memWire) ReadMessage() ([]byte, error) { b := <-w.in; return b, nil }
+func (w *memWire) WriteMessage(b []byte) error  { w.out <- append([]byte(nil), b...); return nil }
+
+type streamRunner struct{}
+
+func (streamRunner) Run(_ context.Context, _ session.Request, emit func(session.Event)) error {
+	emit(session.Event{Type: "delta", Text: "hello", TurnID: ""})
+	return nil
+}
+
 type resumeRunner struct{}
 
 func (resumeRunner) Run(_ context.Context, _ session.Request, emit func(session.Event)) error {

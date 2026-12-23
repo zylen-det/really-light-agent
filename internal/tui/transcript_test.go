@@ -210,3 +210,37 @@ func TestAssistantSegmentsStayAroundToolsLiveAndReplay(t *testing.T) {
 	replay.applyEvent(message2)
 	check(replay)
 }
+
+func TestToolAndReasoningGroupCollapsesAndExpands(t *testing.T) {
+	m := New(Options{})
+	m.width, m.height = 80, 24
+	m.applyEvent(session.Event{Seq: 1, Type: "reasoning_start", TurnID: "t", Data: []byte(`{"id":"r1"}`)})
+	m.applyEvent(session.Event{Seq: 2, Type: "reasoning_end", TurnID: "t", Text: "thinking", Data: []byte(`{"id":"r1"}`)})
+	m.applyEvent(session.Event{Seq: 3, Type: "tool_start", TurnID: "t", Text: "edit", Data: []byte(`{"id":"e1","name":"edit"}`)})
+	m.applyEvent(session.Event{Seq: 4, Type: "tool_end", TurnID: "t", Data: []byte(`{"id":"e1","output":"ok"}`)})
+	m.applyEvent(session.Event{Seq: 5, Type: "tool_start", TurnID: "t", Text: "edit", Data: []byte(`{"id":"e2","name":"edit"}`)})
+	m.applyEvent(session.Event{Seq: 6, Type: "tool_end", TurnID: "t", Data: []byte(`{"id":"e2","output":"ok"}`)})
+	m.applyEvent(session.Event{Seq: 7, Type: "tool_start", TurnID: "t", Text: "read", Data: []byte(`{"id":"r2","name":"read"}`)})
+	m.applyEvent(session.Event{Seq: 8, Type: "tool_end", TurnID: "t", Data: []byte(`{"id":"r2","output":"ok"}`)})
+
+	collapsed := stripANSI(strings.Join(m.transcriptRows(80), "\n"))
+	if !strings.Contains(collapsed, "▸ 1 thought, 2 edits, 1 read") || strings.Contains(collapsed, "thinking") {
+		t.Fatalf("expected collapsed summary, got:\n%s", collapsed)
+	}
+	m.View()
+	groupRow := -1
+	for y, key := range m.toolClickRows {
+		if strings.HasPrefix(key, "group:") {
+			groupRow = y
+			break
+		}
+	}
+	if groupRow < 0 {
+		t.Fatal("group header not clickable")
+	}
+	m.Update(tea.MouseClickMsg{X: 1, Y: groupRow, Button: tea.MouseLeft})
+	expanded := stripANSI(strings.Join(m.transcriptRows(80), "\n"))
+	if !strings.Contains(expanded, "▾ 1 thought, 2 edits, 1 read") || !strings.Contains(expanded, "▸ reasoning") {
+		t.Fatalf("expected expanded group, got:\n%s", expanded)
+	}
+}

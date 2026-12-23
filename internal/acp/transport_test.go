@@ -83,3 +83,37 @@ func TestWebSocketAllowsCrossOrigin(t *testing.T) {
 	}
 	_ = c.Close(websocket.StatusNormalClosure, "")
 }
+
+func TestListenAndServeIdleReadyReportsBoundAddress(t *testing.T) {
+	m, e := session.New(t.TempDir(), streamRunner{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer m.Close()
+	ready := make(chan string, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- ListenAndServeIdleReady(ctx, "127.0.0.1:0", NewHandler(m, nil), Auth{}, 100*time.Millisecond, nil, func(addr string) {
+			ready <- addr
+		})
+	}()
+	bound := <-ready
+	if bound == "" || bound == "127.0.0.1:0" {
+		t.Fatalf("unexpected bound address %q", bound)
+	}
+	c, err := DialWebSocket(context.Background(), "ws://"+bound, "")
+	if err != nil {
+		t.Fatalf("dial bound idle server %s: %v", bound, err)
+	}
+	_ = c.Close()
+	select {
+	case err := <-done:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			t.Fatalf("idle server exit: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("idle server did not shut down after idle timeout")
+	}
+}

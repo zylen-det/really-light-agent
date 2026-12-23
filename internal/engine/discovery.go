@@ -159,8 +159,13 @@ func modelsListURL(protocol, raw string) (string, error) {
 	}
 	path := strings.TrimRight(u.Path, "/")
 	if !strings.HasSuffix(path, "/models") {
-		if path == "" && (strings.EqualFold(protocol, "messages") || strings.EqualFold(protocol, "anthropic")) {
-			path = "/v1"
+		if path == "" {
+			switch strings.ToLower(strings.TrimSpace(protocol)) {
+			case "messages", "anthropic":
+				path = "/v1"
+			case "google", "gemini":
+				path = "/v1beta"
+			}
 		}
 		path += "/models"
 	}

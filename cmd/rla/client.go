@@ -171,6 +171,9 @@ func (x *rpcClient) Prompt(ctx context.Context, id, prompt string) error {
 	_, e := x.PromptID(ctx, id, prompt)
 	return e
 }
+func (x *rpcClient) PromptWithMode(ctx context.Context, id, prompt, mode string) error {
+	return x.call(ctx, "session/prompt", map[string]any{"sessionId": id, "prompt": prompt, "mode": mode}, nil)
+}
 func (x *rpcClient) PromptImages(ctx context.Context, id, prompt string, images []session.Image) error {
 	return x.call(ctx, "_rla/session/prompt-images", map[string]any{"sessionId": id, "prompt": prompt, "images": images}, nil)
 }

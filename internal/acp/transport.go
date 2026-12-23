@@ -2,6 +2,7 @@ package acp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -12,6 +13,10 @@ import (
 
 	"github.com/coder/websocket"
 )
+
+// ErrUnauthorized is returned by DialWebSocket when the server rejects
+// authentication with HTTP 401.
+var ErrUnauthorized = errors.New("unauthorized")
 
 // Auth controls remote access. A token is optional; when present, remote
 // clients must send it as a bearer token.
@@ -93,12 +98,21 @@ func NewServer(h Handler, auth Auth) *Server {
 func (s *Server) Connections() int64 { return s.active.Load() }
 
 func ListenAndServeIdle(ctx context.Context, addr string, h Handler, auth Auth, idle time.Duration, busy func() bool) error {
+	return ListenAndServeIdleReady(ctx, addr, h, auth, idle, busy, nil)
+}
+
+// ListenAndServeIdleReady is like ListenAndServeIdle but reports the effective
+// bound address (including when addr uses port 0) before serving.
+func ListenAndServeIdleReady(ctx context.Context, addr string, h Handler, auth Auth, idle time.Duration, busy func() bool, ready func(string)) error {
 	if idle <= 0 {
-		return ListenAndServe(ctx, addr, h, auth)
+		return ListenAndServeReady(ctx, addr, h, auth, ready)
 	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
+	}
+	if ready != nil {
+		ready(ln.Addr().String())
 	}
 	s := NewServer(h, auth)
 	srv := &http.Server{Handler: s}
@@ -166,8 +180,11 @@ func ListenAndServeTLS(ctx context.Context, addr, certFile, keyFile string, h Ha
 
 func DialWebSocket(ctx context.Context, url string, token string) (*Conn, error) {
 	opts := &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + token}}}
-	c, _, e := websocket.Dial(ctx, url, opts)
+	c, resp, e := websocket.Dial(ctx, url, opts)
 	if e != nil {
+		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
+			return nil, fmt.Errorf("%w: %v", ErrUnauthorized, e)
+		}
 		return nil, e
 	}
 	c.SetReadLimit(16 * 1024 * 1024)

@@ -47,6 +47,41 @@ func TestResumeDialogSelectsSession(t *testing.T) {
 	}
 }
 
+type cwdResumeFake struct {
+	fakeClient
+}
+
+func (f *cwdResumeFake) ListSessions(context.Context) ([]SessionItem, error) {
+	return []SessionItem{
+		{ID: "here", Title: "local work", CWD: "/work/a"},
+		{ID: "there", Title: "other work", CWD: "/work/b"},
+	}, nil
+}
+
+func (f *cwdResumeFake) Session(_ context.Context, _, _, id string) (session.Snapshot, error) {
+	return session.Snapshot{ID: id}, nil
+}
+
+func TestResumeDialogTogglesCWDAndAll(t *testing.T) {
+	m := New(Options{Client: &cwdResumeFake{}, SessionID: "here"})
+	m.sessionCWD = "/work/a"
+	cmd := m.openResumeDialog()
+	m.Update(cmd())
+	if got := m.resumeDialog.matches(); len(got) != 1 || got[0].ID != "here" {
+		t.Fatalf("cwd filter failed: %+v", got)
+	}
+	if view := strings.Join(m.resumeDialog.lines(80, 24), "\n"); !strings.Contains(view, "[cwd]") {
+		t.Fatalf("expected [cwd] title, got:\n%s", view)
+	}
+	m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyTab}))
+	if got := m.resumeDialog.matches(); len(got) != 2 {
+		t.Fatalf("all filter failed: %+v", got)
+	}
+	if view := strings.Join(m.resumeDialog.lines(80, 24), "\n"); !strings.Contains(view, "[all]") {
+		t.Fatalf("expected [all] title, got:\n%s", view)
+	}
+}
+
 func TestResumeDialogMouseSelection(t *testing.T) {
 	f := &resumeFake{fakeClient: fakeClient{ch: make(chan session.Event, 1)}}
 	m := New(Options{Client: f, SessionID: "old"})

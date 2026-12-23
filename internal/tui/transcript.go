@@ -147,6 +147,13 @@ func (m *Model) applyEvent(e session.Event) {
 	case "steer":
 		m.upsertBlock("steer:"+eventIdentity(e), blockUser, e.TurnID).text = e.Text
 		m.markTranscriptDirty()
+	case "queue":
+		var data struct {
+			Messages []string `json:"messages"`
+		}
+		if json.Unmarshal(e.Data, &data) == nil {
+			m.queuedMessages = append([]string(nil), data.Messages...)
+		}
 	case "turn_end":
 		var turnData struct {
 			Status     string `json:"status"`
@@ -678,9 +685,93 @@ func toolDetail(raw json.RawMessage) string {
 	return sanitize(string(raw))
 }
 
+func isCollapsibleActivity(b messageBlock) bool {
+	return b.kind == blockTool || b.kind == blockReasoning
+}
+
+func formatActivityCount(label string, count int) string {
+	if count == 1 {
+		return fmt.Sprintf("1 %s", label)
+	}
+	return fmt.Sprintf("%d %ss", count, label)
+}
+
+func renderToolGroupHeader(blocks []messageBlock, expanded bool, width int) []string {
+	type bucket struct {
+		label string
+		count int
+	}
+	var buckets []bucket
+	idxByLabel := make(map[string]int)
+	state := "done"
+	for _, b := range blocks {
+		label := "thought"
+		if b.kind == blockTool {
+			label = strings.TrimSpace(b.toolName)
+			if label == "" {
+				label = "tool"
+			}
+		}
+		if i, ok := idxByLabel[label]; ok {
+			buckets[i].count++
+		} else {
+			idxByLabel[label] = len(buckets)
+			buckets = append(buckets, bucket{label: label, count: 1})
+		}
+		switch b.toolState {
+		case "running":
+			state = "running"
+		case "error", "cancelled", "incomplete":
+			if state != "running" {
+				state = b.toolState
+			}
+		}
+	}
+	parts := make([]string, 0, len(buckets))
+	for _, b := range buckets {
+		parts = append(parts, formatActivityCount(b.label, b.count))
+	}
+	marker := "▸"
+	if expanded {
+		marker = "▾"
+	}
+	header := marker + " " + strings.Join(parts, ", ")
+	if width < 16 {
+		width = 16
+	}
+	headerWidth := width
+	if runewidth.StringWidth(state)+1 < width {
+		headerWidth -= runewidth.StringWidth(state) + 1
+	}
+	left := clipText(header, headerWidth)
+	gap := maxInt(1, width-runewidth.StringWidth(left)-runewidth.StringWidth(state))
+	line := mutedStyle.Render(left) + strings.Repeat(" ", gap) + mutedStyle.Render(state)
+	return []string{line}
+}
+
 func (m *Model) toggleLastTool() bool {
 	for i := len(m.blocks) - 1; i >= 0; i-- {
 		if m.blocks[i].kind == blockTool {
+			// If inside a collapsed group, expand the group first so the tool is visible.
+			start := i
+			for start > 0 && isCollapsibleActivity(m.blocks[start-1]) && m.blocks[start-1].turnID == m.blocks[i].turnID {
+				start--
+			}
+			end := i
+			for end+1 < len(m.blocks) && isCollapsibleActivity(m.blocks[end+1]) && m.blocks[end+1].turnID == m.blocks[i].turnID {
+				end++
+			}
+			if end-start+1 >= 2 {
+				groupKey := "group:" + m.blocks[start].key
+				if !m.toolGroupsExpanded[groupKey] {
+					if m.toolGroupsExpanded == nil {
+						m.toolGroupsExpanded = make(map[string]bool)
+					}
+					m.toolGroupsExpanded[groupKey] = true
+					m.markTranscriptDirty()
+					return true
+				}
+			}
 			m.blocks[i].expanded = !m.blocks[i].expanded
 			m.markTranscriptDirty()
 			return true
@@ -699,20 +790,50 @@ func (m *Model) transcriptRows(width int) []string {
 	rows := make([]string, 0, len(m.blocks)*2)
 	m.toolRowOffsets = make(map[int]string)
 	m.messageRowOffsets = make(map[int]uint64)
-	for i := range m.blocks {
+	for i := 0; i < len(m.blocks); {
 		if i > 0 {
 			rows = append(rows, "")
+		}
+		if isCollapsibleActivity(m.blocks[i]) {
+			end := i + 1
+			for end < len(m.blocks) && isCollapsibleActivity(m.blocks[end]) && m.blocks[end].turnID == m.blocks[i].turnID {
+				end++
+			}
+			if end-i >= 2 {
+				groupKey := "group:" + m.blocks[i].key
+				expanded := m.toolGroupsExpanded[groupKey]
+				headerRows := renderToolGroupHeader(m.blocks[i:end], expanded, width)
+				for row := range headerRows {
+					m.messageRowOffsets[len(rows)+row] = m.blocks[i].firstSeq
+					m.toolRowOffsets[len(rows)+row] = groupKey
+				}
+				rows = append(rows, headerRows...)
+				if expanded {
+					for j := i; j < end; j++ {
+						rows = append(rows, "")
+						blockRows := renderMessageBlock(m.blocks[j], width)
+						for row := range blockRows {
+							m.messageRowOffsets[len(rows)+row] = m.blocks[j].firstSeq
+							m.toolRowOffsets[len(rows)+row] = m.blocks[j].key
+						}
+						rows = append(rows, blockRows...)
+					}
+				}
+				i = end
+				continue
+			}
 		}
 		blockRows := renderMessageBlock(m.blocks[i], width)
 		for row := range blockRows {
 			m.messageRowOffsets[len(rows)+row] = m.blocks[i].firstSeq
 		}
-		if m.blocks[i].kind == blockTool || m.blocks[i].kind == blockReasoning {
+		if isCollapsibleActivity(m.blocks[i]) {
 			for row := range blockRows {
 				m.toolRowOffsets[len(rows)+row] = m.blocks[i].key
 			}
 		}
 		rows = append(rows, blockRows...)
+		i++
 	}
 	m.transcriptCache = rows
 	m.transcriptWidth = width
@@ -868,9 +989,9 @@ func renderToolBlock(block messageBlock, width int) []string {
 	header := fmt.Sprintf("%s %s", marker, name)
 	var diff []editDiffLine
 	var hasDiff bool
+	var added, removed int
 	var specific string
 	if name == "edit" {
-		var added, removed int
 		diff, added, removed, hasDiff = editDiff(block.input)
 		if hasDiff {
 			specific = editDiffLabel(added, removed)
@@ -895,10 +1016,32 @@ func renderToolBlock(block messageBlock, width int) []string {
 		}
 	}
 	header = clipText(header, headerWidth)
+	var headerRow string
 	if headerWidth < width {
-		header += strings.Repeat(" ", max(1, width-runewidth.StringWidth(header)-runewidth.StringWidth(right))) + right
+		gap := strings.Repeat(" ", max(1, width-runewidth.StringWidth(header)-runewidth.StringWidth(right)))
+		if hasDiff {
+			suffix := state
+			if timing != "" {
+				suffix += " · " + timing
+			}
+			bg := toolBlockStyle.GetBackground()
+			addSt := diffAddCountStyle.Background(bg)
+			remSt := diffRemoveCountStyle.Background(bg)
+			headerRow = toolBlockStyle.Render(header+gap+"(") +
+				addSt.Render(fmt.Sprintf("+%d", added)) +
+				toolBlockStyle.Render(" ") +
+				remSt.Render(fmt.Sprintf("-%d", removed)) +
+				toolBlockStyle.Render(") · "+suffix)
+			if used := runewidth.StringWidth(stripANSI(headerRow)); used < width {
+				headerRow += toolBlockStyle.Render(strings.Repeat(" ", width-used))
+			}
+		} else {
+			headerRow = fillStyledLine(toolBlockStyle, header+gap+right, width)
+		}
+	} else {
+		headerRow = fillStyledLine(toolBlockStyle, header, width)
 	}
-	out := []string{fillStyledLine(toolBlockStyle, header, width)}
+	out := []string{headerRow}
 	if block.expanded {
 		if hasDiff {
 			start := editStartLine(block.detail)

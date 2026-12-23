@@ -8,6 +8,8 @@ import (
 
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 
 	"strings"
@@ -16,6 +18,8 @@ import (
 
 type resumeDialog struct {
 	open, loading       bool
+	cwdOnly             bool
+	currentCWD          string
 	seq                 uint64
 	items               []SessionItem
 	selected            int
@@ -27,7 +31,13 @@ type resumeDialog struct {
 func (d *resumeDialog) matches() []SessionItem {
 	q := strings.ToLower(strings.TrimSpace(d.query.Value()))
 	out := make([]SessionItem, 0, len(d.items))
+	targetCWD := filepath.Clean(d.currentCWD)
 	for _, item := range d.items {
+		if d.cwdOnly && d.currentCWD != "" {
+			if item.CWD == "" || filepath.Clean(item.CWD) != targetCWD {
+				continue
+			}
+		}
 		if searchRank(q, []string{item.Title}, []string{item.ID, item.CWD}) >= 0 {
 			out = append(out, item)
 		}
@@ -104,6 +114,13 @@ func (m *Model) openResumeDialog() tea.Cmd {
 	d.items = nil
 	d.selected = 0
 	d.err = ""
+	d.currentCWD = m.sessionCWD
+	d.cwdOnly = m.sessionCWD != ""
+	if d.currentCWD == "" {
+		if wd, err := os.Getwd(); err == nil {
+			d.currentCWD = wd
+		}
+	}
 	d.query.SetValue("")
 	_ = d.query.Focus()
 	client, _, epoch := m.current()
@@ -128,7 +145,11 @@ func (d *resumeDialog) lines(width, height int) []string {
 	if !d.open {
 		return nil
 	}
-	w, inner, lines, line := selectorFrame(width, "Select session", &d.query)
+	title := "Select session [all]"
+	if d.cwdOnly && d.currentCWD != "" {
+		title = "Select session [cwd]"
+	}
+	w, inner, lines, line := selectorFrame(width, title, &d.query)
 	switch {
 	case d.loading:
 		lines = append(lines, line("Loading sessions…"))
@@ -183,5 +204,5 @@ func (d *resumeDialog) lines(width, height int) []string {
 			lines = append(lines, line(label))
 		}
 	}
-	return append(lines, line(mutedStyle.Render("↑/↓ choose · enter apply · esc cancel")), "╰"+strings.Repeat("─", w-2)+"╯")
+	return append(lines, line(mutedStyle.Render("↑/↓ choose · tab cwd/all · enter apply · esc cancel")), "╰"+strings.Repeat("─", w-2)+"╯")
 }

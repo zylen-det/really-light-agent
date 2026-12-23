@@ -919,6 +919,20 @@ func reasoningProviderOptions(provider, reasoning string) fantasy.ProviderOption
 	case "anthropic":
 		e := anthropic.Effort(reasoning)
 		return fantasy.ProviderOptions{anthropic.Name: &anthropic.ProviderOptions{Effort: &e}}
+	case "google":
+		lvl := strings.ToUpper(strings.TrimSpace(reasoning))
+		switch lvl {
+		case google.ThinkingLevelMinimal, google.ThinkingLevelLow, google.ThinkingLevelMedium, google.ThinkingLevelHigh:
+			inc := true
+			return fantasy.ProviderOptions{google.Name: &google.ProviderOptions{
+				ThinkingConfig: &google.ThinkingConfig{
+					ThinkingLevel:   &lvl,
+					IncludeThoughts: &inc,
+				},
+			}}
+		default:
+			return nil
+		}
 	default:
 		return nil
 	}
@@ -991,6 +1005,13 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, proto string, 
 	var metricMu sync.Mutex
 	started := time.Now()
 	var first time.Time
+	markFirst := func() {
+		metricMu.Lock()
+		if first.IsZero() {
+			first = time.Now()
+		}
+		metricMu.Unlock()
+	}
 	var steerHistory []fantasy.Message
 	providerUsage := false
 	compaction := &stepCompaction{initialSeqs: msgSeqs, maxChars: r.maxHistory, maxOutput: maxOutput}
@@ -1042,23 +1063,21 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, proto string, 
 			return nil
 		},
 		OnTextDelta: func(_, text string) error {
-			metricMu.Lock()
-			if first.IsZero() {
-				first = time.Now()
-			}
-			metricMu.Unlock()
+			markFirst()
 			emit(session.Event{Type: "delta", Text: text})
 			return nil
 		},
 		OnReasoningStart: func(id string, initial fantasy.ReasoningContent) error {
 			part := startReasoning(id)
 			if initial.Text != "" {
+				markFirst()
 				part.text = initial.Text
 				emit(session.Event{Type: "reasoning_delta", Text: initial.Text, Data: raw(map[string]string{"id": part.id})})
 			}
 			return nil
 		},
 		OnReasoningDelta: func(id, text string) error {
+			markFirst()
 			part := reasoningParts[id]
 			if part == nil {
 				part = startReasoning(id)
@@ -1078,10 +1097,12 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, proto string, 
 			return nil
 		},
 		OnToolInputStart: func(id, name string) error {
+			markFirst()
 			emit(session.Event{Type: "tool_start", Text: name, Data: raw(map[string]string{"id": id, "name": name})})
 			return nil
 		},
 		OnToolCall: func(call fantasy.ToolCallContent) error {
+			markFirst()
 			emit(session.Event{Type: "tool_input", Data: raw(map[string]string{"id": call.ToolCallID, "name": call.ToolName, "input": call.Input})})
 			return nil
 		},
@@ -1101,10 +1122,14 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, proto string, 
 			f := first
 			s := started
 			metricMu.Unlock()
-			decode := time.Since(f).Seconds()
+			// Sub-50ms bursts (e.g. single-chunk Gemini replies) reflect transport
+			// buffering rather than decode speed; omit TPS instead of reporting
+			// inflated numbers.
+			const minTPSDecode = 50 * time.Millisecond
+			decode := time.Since(f)
 			tps := float64(0)
-			if decode > 0 {
-				tps = float64(u.OutputTokens) / decode
+			if decode >= minTPSDecode && u.OutputTokens > 0 {
+				tps = float64(u.OutputTokens) / decode.Seconds()
 			}
 			metricMu.Lock()
 			known := providerUsage

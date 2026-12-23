@@ -11,7 +11,7 @@ import (
 	"strings"
 )
 
-func providerCLI(root string, args []string) {
+func providerCLI(root, rawURL string, args []string) {
 	for i, a := range args {
 		if a == "--offline" {
 			clean := append([]string{}, args[:i]...)
@@ -20,7 +20,7 @@ func providerCLI(root string, args []string) {
 			return
 		}
 	}
-	u, t, e := ensureDaemon(root, "")
+	u, t, e := ensureDaemon(root, "", rawURL)
 	if e != nil {
 		fatal(e)
 	}

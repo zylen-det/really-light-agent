@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,21 +25,26 @@ type sessionTUIClient struct {
 	mgr *session.Manager
 }
 
-func (c sessionTUIClient) Subscribe(ctx context.Context, id string, after uint64) (<-chan session.Event, error) {
-	_, ch, closeSub, err := c.mgr.Subscribe(id, after)
-	if err != nil {
-		return nil, err
-	}
-	go func() {
-		<-ctx.Done()
-		closeSub()
-	}()
-	return ch, nil
+func (c sessionTUIClient) Subscribe(_ context.Context, id string, after uint64) (<-chan session.Event, error) {
+	_, ch, _, err := c.mgr.Subscribe(id, after)
+	return ch, err
 }
 
 func (c sessionTUIClient) Prompt(_ context.Context, id, text string) error {
 	_, err := c.mgr.Submit(id, "", text, "")
 	return err
+}
+
+func (c sessionTUIClient) PromptWithMode(_ context.Context, id, text, mode string) error {
+	_, err := c.mgr.Submit(id, "", text, mode)
+	return err
+}
+
+func (c sessionTUIClient) Session(_ context.Context, id, method, arg string) (session.Snapshot, error) {
+	if method == "fork" {
+		return c.mgr.Fork(id, arg)
+	}
+	return session.Snapshot{}, fmt.Errorf("unsupported method %q", method)
 }
 
 func (c sessionTUIClient) Cancel(_ context.Context, id string) error {
@@ -167,4 +174,335 @@ func TestGeminiWriteToolEndToEndWithSessionAndTUI(t *testing.T) {
 	if !strings.Contains(view, "write") || !strings.Contains(view, "done") || !strings.Contains(view, "Created hello.txt.") {
 		t.Fatalf("unexpected TUI view:\n%s", view)
 	}
+
+	// Single-chunk Gemini replies complete in <1ms; TPS must be omitted (0)
+	// rather than recording an inflated burst rate in history or TUI.
+	hist, err := mgr.History(snap.ID, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range hist {
+		if ev.Type != "usage" {
+			continue
+		}
+		var u struct {
+			TPS float64 `json:"tps"`
+		}
+		if err := json.Unmarshal(ev.Data, &u); err != nil {
+			t.Fatal(err)
+		}
+		if u.TPS != 0 {
+			t.Fatalf("single-chunk Gemini reply recorded TPS=%.1f, want 0", u.TPS)
+		}
+	}
+}
+
+func TestGeminiReasoningAndCancelEndToEnd(t *testing.T) {
+	reqBodyCh := make(chan []byte, 1)
+	streamStarted := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		select {
+		case reqBodyCh <- body:
+		default:
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Thinking...\",\"thought\":true}]}}]}\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		close(streamStarted)
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	root := t.TempDir()
+	workDir := t.TempDir()
+	blob, err := json.Marshal(map[string]engine.ProviderConfig{
+		"gemini": {
+			ID:        "gemini",
+			Name:      "gemini",
+			Protocol:  "google",
+			BaseURL:   srv.URL + "/v1beta",
+			Connected: true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "providers.json"), blob, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := engine.OpenCatalog(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds, err := engine.OpenCredentials(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RLA_API_KEY_GEMINI", "test-key")
+
+	r := engine.New(root, engine.Config{
+		Catalog:     cat,
+		Credentials: creds,
+		Factory:     engine.DefaultFactory(creds, cat),
+	})
+	mgr, err := session.New(filepath.Join(root, "sessions"), r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	snap, err := mgr.Create(workDir, "gemini/gemini-3.8-flash", "medium")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	model := tui.New(tui.Options{SessionID: snap.ID, Client: sessionTUIClient{mgr: mgr}})
+	model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	msgCh := make(chan tea.Msg, 32)
+	var dispatch func(tea.Cmd)
+	dispatch = func(c tea.Cmd) {
+		if c == nil {
+			return
+		}
+		go func() {
+			msg := c()
+			if msg == nil {
+				return
+			}
+			if batch, ok := msg.(tea.BatchMsg); ok {
+				for _, sub := range batch {
+					dispatch(sub)
+				}
+				return
+			}
+			msgCh <- msg
+		}()
+	}
+	dispatch(model.Init())
+
+	if _, err := mgr.Submit(snap.ID, "req-cancel", "think about something", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-streamStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Gemini stream to start")
+	}
+
+	// Verify Gemini 3 thinkingConfig was sent on the wire.
+	rawReq := <-reqBodyCh
+	var parsed map[string]any
+	if err := json.Unmarshal(rawReq, &parsed); err != nil {
+		t.Fatalf("unmarshal request: %v", err)
+	}
+	genCfg, _ := parsed["generationConfig"].(map[string]any)
+	thinkCfg, _ := genCfg["thinkingConfig"].(map[string]any)
+	if thinkCfg["thinkingLevel"] != "MEDIUM" || thinkCfg["includeThoughts"] != true {
+		t.Fatalf("unexpected thinkingConfig: %#v", thinkCfg)
+	}
+
+	if err := mgr.Cancel(snap.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	for {
+		select {
+		case msg := <-msgCh:
+			_, next := model.Update(msg)
+			dispatch(next)
+			view := model.View().Content
+			if strings.Contains(view, "Interrupted") {
+				if strings.Contains(view, "context canceled") || strings.Contains(view, "streamGenerateContent") {
+					t.Fatalf("cancelled view leaked raw provider error:\n%s", view)
+				}
+				goto checkHistory
+			}
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for Interrupted in TUI; view:\n%s", model.View().Content)
+		}
+	}
+
+checkHistory:
+	hist, err := mgr.History(snap.ID, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawCancelled bool
+	for _, ev := range hist {
+		if ev.Type == "error" {
+			t.Fatalf("cancelled turn persisted error event: %q", ev.Text)
+		}
+		if ev.Type == "turn_end" && ev.Text == "cancelled" {
+			sawCancelled = true
+		}
+	}
+	if !sawCancelled {
+		t.Fatal("cancelled turn did not persist turn_end=cancelled")
+	}
+}
+
+type btwQueueRunner struct {
+	gate    chan struct{}
+	entered chan struct{}
+	steers  chan []string
+}
+
+func (r *btwQueueRunner) Run(ctx context.Context, req session.Request, emit func(session.Event)) error {
+	if strings.Contains(req.Prompt, "side question") {
+		emit(session.Event{Type: "delta", Text: "side answer"})
+		return nil
+	}
+	if req.Prompt == "first" {
+		close(r.entered)
+		select {
+		case <-r.gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		r.steers <- req.DrainSteer()
+		emit(session.Event{Type: "delta", Text: "first done"})
+		return nil
+	}
+	emit(session.Event{Type: "delta", Text: "queued done:" + req.Prompt})
+	return nil
+}
+
+func TestBTWAndSteerQueueEndToEndWithSessionAndTUI(t *testing.T) {
+	r := &btwQueueRunner{gate: make(chan struct{}), entered: make(chan struct{}), steers: make(chan []string, 1)}
+	mgr, err := session.New(t.TempDir(), r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	snap, err := mgr.Create(t.TempDir(), "m", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	model := tui.New(tui.Options{SessionID: snap.ID, Client: sessionTUIClient{mgr: mgr}})
+	model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	msgCh := make(chan tea.Msg, 64)
+	var dispatch func(tea.Cmd)
+	dispatch = func(c tea.Cmd) {
+		if c == nil {
+			return
+		}
+		go func() {
+			msg := c()
+			if msg == nil {
+				return
+			}
+			if batch, ok := msg.(tea.BatchMsg); ok {
+				for _, sub := range batch {
+					dispatch(sub)
+				}
+				return
+			}
+			msgCh <- msg
+		}()
+	}
+	dispatch(model.Init())
+
+	if _, err := mgr.Submit(snap.ID, "r1", "first", ""); err != nil {
+		t.Fatal(err)
+	}
+	<-r.entered
+	var gateOnce sync.Once
+	closeGate := func() { gateOnce.Do(func() { close(r.gate) }) }
+	defer closeGate()
+
+	// Wait until the initial turn event is visible in the TUI before queueing.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(model.View().Content, "first") {
+			break
+		}
+		select {
+		case msg := <-msgCh:
+			_, next := model.Update(msg)
+			dispatch(next)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	// Queue a follow-up and send a steer while first turn is running.
+	model.Update(tea.PasteMsg{Content: "/queue follow up"})
+	_, cmd := model.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
+	if cmd == nil {
+		t.Fatal("queue command returned nil cmd")
+	}
+	dispatch(cmd)
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case msg := <-msgCh:
+			_, next := model.Update(msg)
+			dispatch(next)
+		case <-time.After(10 * time.Millisecond):
+		}
+		if strings.Contains(model.View().Content, "Queued (1):") && strings.Contains(model.View().Content, "1. follow up") {
+			break
+		}
+	}
+	if !strings.Contains(model.View().Content, "Queued (1):") {
+		cur, _ := mgr.Get(snap.ID)
+		t.Fatalf("queued message not shown in view (mgr.Queued=%d msgs=%v):\n%s", cur.Queued, cur.QueuedMessages, model.View().Content)
+	}
+
+	model.Update(tea.PasteMsg{Content: "/steer redirect"})
+	_, cmd = model.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
+	dispatch(cmd)
+
+	// Also run /btw while main session is active; verify it answers in overlay and keeps main session.
+	model.Update(tea.PasteMsg{Content: "/btw side question"})
+	_, cmd = model.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
+	dispatch(cmd)
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case msg := <-msgCh:
+			_, next := model.Update(msg)
+			dispatch(next)
+		case <-time.After(10 * time.Millisecond):
+		}
+		if strings.Contains(model.View().Content, "side answer") {
+			break
+		}
+	}
+	if !strings.Contains(model.View().Content, "side answer") {
+		t.Fatalf("btw answer not shown:\n%s", model.View().Content)
+	}
+
+	// Dismiss /btw, release first turn, verify steer arrived and queued turn ran.
+	model.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEscape}))
+	closeGate()
+
+	if steers := <-r.steers; len(steers) != 1 || steers[0] != "redirect" {
+		t.Fatalf("steers=%v, want [redirect]", steers)
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case msg := <-msgCh:
+			_, next := model.Update(msg)
+			dispatch(next)
+		case <-time.After(10 * time.Millisecond):
+		}
+		view := model.View().Content
+		if strings.Contains(view, "queued done:follow up") && !strings.Contains(view, "Queued (1):") {
+			return
+		}
+	}
+	t.Fatalf("queued follow-up did not finish or clear; view:\n%s", model.View().Content)
 }

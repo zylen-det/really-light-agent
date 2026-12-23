@@ -25,6 +25,18 @@ func TestToolInputOutputAndClickBody(t *testing.T) {
 		t.Fatalf("collapsed = %q", rows)
 	}
 	m.View()
+	groupRow := -1
+	for y, key := range m.toolClickRows {
+		if key == "group:"+m.blocks[0].key {
+			groupRow = y
+			break
+		}
+	}
+	if groupRow < 0 {
+		t.Fatal("tool group header not visible")
+	}
+	m.Update(tea.MouseClickMsg{X: 1, Y: groupRow, Button: tea.MouseLeft})
+	m.View()
 	row := -1
 	for y, key := range m.toolClickRows {
 		if key == m.blocks[0].key {
@@ -177,5 +189,20 @@ func TestExpandedToolUsesFullTerminalWidth(t *testing.T) {
 	m.Update(tea.MouseClickMsg{X: 79, Y: y, Button: tea.MouseLeft})
 	if m.blocks[0].expanded {
 		t.Fatal("right edge did not collapse tool")
+	}
+}
+
+func TestEditToolDiffCountsAreColored(t *testing.T) {
+	_ = applyTheme("default")
+	m := New(Options{})
+	m.applyEvent(session.Event{Type: "tool_start", TurnID: "t", Data: []byte(`{"id":"e1","name":"edit"}`)})
+	m.applyEvent(session.Event{Type: "tool_input", TurnID: "t", Data: []byte(`{"id":"e1","name":"edit","input":"{\"path\":\"a.go\",\"old\":\"a\",\"new\":\"b\"}"}`)})
+	m.applyEvent(session.Event{Type: "tool_end", TurnID: "t", Data: []byte(`{"id":"e1","output":"edited"}`)})
+	rows := renderToolBlock(m.blocks[0], 80)
+	if !strings.Contains(stripANSI(rows[0]), "(+1 -1)") {
+		t.Fatalf("missing diff label: %q", stripANSI(rows[0]))
+	}
+	if !strings.Contains(rows[0], "\x1b[") {
+		t.Fatalf("expected ANSI color codes in %q", rows[0])
 	}
 }

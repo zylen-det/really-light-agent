@@ -65,11 +65,30 @@ One daemon, multiple frontends. Clients attached to the same session share its s
            └───────────┘
 ```
 
+By default, `rla` probes `ws://127.0.0.1:8788` and reuses a running `rla`
+daemon if found (using `daemon.token` in the state directory), or starts one
+there automatically. If port `8788` is occupied by a non-`rla` process or
+rejects authentication, `rla` reports an error.
+
+To use a different shared URL for both the client and auto-started daemon, pass
+`--url` or set `RLA_URL`:
+
+```sh
+rla --url ws://127.0.0.1:9999
+RLA_URL=ws://127.0.0.1:9999 rla --state /tmp/rla-2
+```
+
+**URL precedence** — `--url` → `$RLA_URL` → `ws://127.0.0.1:8788`. For
+backwards compatibility, an explicit `--connect ws://...` overrides `--url` on
+the client side (without auto-starting a daemon), and an explicit
+`--serve <host:port>` overrides `--url` on the daemon side (bare `--serve` uses
+`--url` / `$RLA_URL` / `127.0.0.1:8788`).
+
 To run the daemon separately, choose a listen address.
 
 ```sh
-rla --serve                # Use a free port and print the address
-rla --serve 127.0.0.1:8788 # Listen locally
+rla --serve                # Listen on the default 127.0.0.1:8788
+rla --serve 127.0.0.1:0    # Use a free ephemeral port and print the address
 rla --serve 0.0.0.0:8788   # Listen on all IPv4 interfaces
 ```
 
@@ -77,7 +96,7 @@ You can also use `--token` or `--token-file` for authentication and
 `--tls-cert` with `--tls-key` for encryption.
 
 Use `--idle-timeout DURATION` to shut down after a period of inactivity, and
-`--url-file PATH` to write the effective daemon URL for other clients
+`--url-file PATH` to write the effective bound daemon URL for other clients
 (`rla --connect ws://...`).
 
 ## Built-in tools

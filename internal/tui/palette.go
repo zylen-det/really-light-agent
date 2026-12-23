@@ -27,6 +27,9 @@ var paletteItems = []paletteItem{
 	{name: "new", description: "start a fresh session"},
 	{name: "resume", description: "resume another session"},
 	{name: "fork", description: "branch the current session"},
+	{name: "btw", description: "ask a side question with current context"},
+	{name: "steer", description: "redirect the active turn at the next step"},
+	{name: "queue", description: "queue a follow-up message after this turn"},
 	{name: "tree", description: "show session history"},
 	{name: "jumpto", description: "jump to a history position"},
 	{name: "model", description: "change the active model"},
@@ -40,6 +43,7 @@ var paletteItems = []paletteItem{
 	{name: "backend", description: "connect to another ACP backend"},
 	{name: "disconnect", description: "disconnect this frontend"},
 	{name: "settings", description: "show session settings"},
+	{name: "theme", description: "switch color theme (default, terminal, light)"},
 	{name: "help", description: "show keyboard shortcuts and commands"},
 	{name: "exit", description: "quit the TUI"},
 }
@@ -178,6 +182,11 @@ func (m *Model) paletteKey(k tea.Key) (tea.Cmd, bool) {
 			name = m.palette.parent + " " + name
 		}
 		m.closePalette()
+		if name == "btw" || name == "steer" || name == "queue" {
+			m.input = "/" + name + " "
+			m.inputCursor = len([]rune(m.input))
+			return nil, true
+		}
 
 		draft, cursor := m.input, m.inputCursor
 		m.input = "/" + name
