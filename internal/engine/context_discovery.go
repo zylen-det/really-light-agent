@@ -20,8 +20,8 @@ func ModelContextWindow(ctx context.Context, catalog *Catalog, credentials *Cred
 					return model.ContextWindow
 				}
 			}
-			protocol := strings.ToLower(cfg.Protocol)
-			if cfg.BaseURL != "" && (protocol == "openai-compatible" || protocol == "llamacpp" || protocol == "llama.cpp") {
+			resolved := resolveProtocol(provider, cfg.Protocol, cfg.BaseURL)
+			if cfg.BaseURL != "" && (resolved == "openai-compatible" || resolved == "llamacpp") {
 				key := ""
 				if credentials != nil {
 					key, _ = credentials.Secret(provider)
@@ -89,7 +89,7 @@ func discoverCompatibleContext(parent context.Context, base, model, key string) 
 		return 0
 	}
 	for _, item := range list.Data {
-		if item.ID != model {
+		if item.ID != model && strings.TrimPrefix(strings.TrimSpace(item.ID), "models/") != model {
 			continue
 		}
 		if strings.EqualFold(item.OwnedBy, "llamacpp") {

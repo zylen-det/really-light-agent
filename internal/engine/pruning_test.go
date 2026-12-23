@@ -62,7 +62,7 @@ func TestPruningGuard(t *testing.T) {
 	now := time.Now()
 	msgs := withRecentTurns([]fantasy.Message{toolResultMessage(strings.Repeat("a", 80000)), toolResultMessage(strings.Repeat("b", 12000))})
 	seqs := []uint64{1, 2, 3, 4}
-	p := newPrunePolicy("anthropic", "", ModelInfo{}, session.Request{})
+	p := newPrunePolicy("anthropic", "", "", ModelInfo{}, session.Request{})
 	p.cache.LastRequest = now
 	p.lookback = 3
 	check := func(used int64, at time.Time, want bool) {
@@ -156,7 +156,7 @@ func TestPruningBeforeFirstRequest(t *testing.T) {
 }
 
 func TestWarmCacheSuffixAndModelOverrides(t *testing.T) {
-	p := newPrunePolicy("local", "openai-compatible", ModelInfo{CacheTTLSeconds: 90, CacheLookback: 10}, session.Request{})
+	p := newPrunePolicy("local", "openai-compatible", "", ModelInfo{CacheTTLSeconds: 90, CacheLookback: 10}, session.Request{})
 	if p.ttl != 90*time.Second || !p.allowsRewrite(true, 8000, 9) || p.allowsRewrite(true, 8001, 9) || p.allowsRewrite(true, 5, 10) || !p.allowsRewrite(false, 9000, 12) {
 		t.Fatal("unexpected cache policy")
 	}

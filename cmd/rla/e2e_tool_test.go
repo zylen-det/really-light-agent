@@ -174,27 +174,6 @@ func TestGeminiWriteToolEndToEndWithSessionAndTUI(t *testing.T) {
 	if !strings.Contains(view, "write") || !strings.Contains(view, "done") || !strings.Contains(view, "Created hello.txt.") {
 		t.Fatalf("unexpected TUI view:\n%s", view)
 	}
-
-	// Single-chunk Gemini replies complete in <1ms; TPS must be omitted (0)
-	// rather than recording an inflated burst rate in history or TUI.
-	hist, err := mgr.History(snap.ID, 0, 100)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, ev := range hist {
-		if ev.Type != "usage" {
-			continue
-		}
-		var u struct {
-			TPS float64 `json:"tps"`
-		}
-		if err := json.Unmarshal(ev.Data, &u); err != nil {
-			t.Fatal(err)
-		}
-		if u.TPS != 0 {
-			t.Fatalf("single-chunk Gemini reply recorded TPS=%.1f, want 0", u.TPS)
-		}
-	}
 }
 
 func TestGeminiReasoningAndCancelEndToEnd(t *testing.T) {

@@ -19,7 +19,7 @@ type prunePolicy struct {
 
 // TTL is an idle-time heuristic, not an assertion that a provider hit its cache.
 // A negative override disables the warm guard for uncached endpoints.
-func newPrunePolicy(provider, protocol string, m ModelInfo, req session.Request) prunePolicy {
+func newPrunePolicy(provider, protocol, baseURL string, m ModelInfo, req session.Request) prunePolicy {
 	c := req.PromptCache
 	if c == nil {
 		c = &session.PromptCache{}
@@ -28,7 +28,7 @@ func newPrunePolicy(provider, protocol string, m ModelInfo, req session.Request)
 		*c = session.PromptCache{Model: req.Model}
 	}
 	p := prunePolicy{cache: c, bound: m.PrefixBinding, lookback: m.CacheLookback}
-	switch resolveProtocol(provider, protocol, "") {
+	switch resolveProtocol(provider, protocol, baseURL) {
 	case "anthropic":
 		p.ttl = 5 * time.Minute
 		if p.lookback == 0 {

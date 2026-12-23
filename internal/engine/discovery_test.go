@@ -83,3 +83,43 @@ func TestDiscoverModelInfoGeminiCompletionsProtocol(t *testing.T) {
 		t.Fatalf("models=%+v", info.Models)
 	}
 }
+
+func TestDiscoverModelInfoGeminiOpenAICompatUsesBearer(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1beta/openai/models" {
+			t.Errorf("path=%q", r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer key" {
+			t.Errorf("auth=%q", r.Header.Get("Authorization"))
+		}
+		if r.Header.Get("x-goog-api-key") != "" {
+			t.Errorf("unexpected x-goog-api-key=%q", r.Header.Get("x-goog-api-key"))
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"models/gemini-2.5-flash","context_window":1048576}]}`))
+	}))
+	defer srv.Close()
+
+	for _, proto := range []string{"completions", "openai-compatible"} {
+		info, err := DiscoverModelInfo(context.Background(), "gemini", proto, srv.URL+"/v1beta/openai", "key")
+		if err != nil {
+			t.Fatalf("proto=%s err=%v", proto, err)
+		}
+		if len(info.Models) != 1 || info.Models[0].ID != "gemini-2.5-flash" {
+			t.Fatalf("proto=%s models=%+v", proto, info.Models)
+		}
+	}
+
+	root := t.TempDir()
+	cat, err := OpenCatalog(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cat.Add(ProviderConfig{ID: "gemini", Protocol: "completions", BaseURL: srv.URL + "/v1beta/openai"}); err != nil {
+		t.Fatal(err)
+	}
+	creds, _ := OpenCredentials(root)
+	_ = creds.Set("gemini", "key")
+	if got := ModelContextWindow(context.Background(), cat, creds, "gemini/gemini-2.5-flash"); got != 1048576 {
+		t.Fatalf("contextWindow=%d, want 1048576", got)
+	}
+}

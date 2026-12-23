@@ -79,9 +79,10 @@ func DiscoverModelInfo(ctx context.Context, providerID, protocol, rawBaseURL, ap
 	if err != nil {
 		return Info{}, fmt.Errorf("list models request: %w", err)
 	}
-	scheme, ok := providerAuthOverrides[strings.ToLower(strings.TrimSpace(providerID))]
-	if !ok {
-		scheme, ok = protocolAuthOverrides[strings.ToLower(strings.TrimSpace(protocol))]
+	resolved := resolveProtocol(providerID, protocol, rawBaseURL)
+	scheme, ok := protocolAuthOverrides[resolved]
+	if !ok && resolved != "openai-compatible" && resolved != "llamacpp" && resolved != "openai" && resolved != "codex" {
+		scheme, ok = providerAuthOverrides[strings.ToLower(strings.TrimSpace(providerID))]
 	}
 	if apiKey != "" {
 		if ok {
