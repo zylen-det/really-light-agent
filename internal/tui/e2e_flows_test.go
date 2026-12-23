@@ -2,6 +2,9 @@ package tui
 
 import (
 	"context"
+	"encoding/base64"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -56,6 +59,11 @@ func (c *e2eTUIClient) ProviderConnect(_ context.Context, cfg ProviderConfig) ([
 func (c *e2eTUIClient) PromptImages(_ context.Context, _, _ string, images []session.Image) error {
 	c.imagePrompts += len(images)
 	return nil
+}
+
+func (c *e2eTUIClient) Session(_ context.Context, _, method, arg string) (session.Snapshot, error) {
+	c.commands = append(c.commands, [2]string{method, arg})
+	return session.Snapshot{ID: "s1"}, nil
 }
 
 func drainTUI(m *Model, cmd tea.Cmd) {
@@ -187,5 +195,81 @@ func TestTUICoreInteractiveFlowsE2E(t *testing.T) {
 	}
 	if !sawModel || !sawReasoning || !sawJumpto {
 		t.Fatalf("missing expected commands in %v", c.commands)
+	}
+}
+
+func typeTUIAndEnter(m *Model, text string) {
+	for _, r := range text {
+		m.Update(tea.KeyPressMsg(tea.Key{Text: string(r)}))
+	}
+	_, cmd := m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
+	drainTUI(m, cmd)
+}
+
+func TestTUITypedSlashCommandsWithArgsE2E(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	prevTheme := activeThemeName
+	t.Cleanup(func() { _ = applyTheme(prevTheme) })
+
+	c := &e2eTUIClient{fakeClient: fakeClient{ch: make(chan session.Event, 8)}}
+	m := New(Options{Client: c, SessionID: "s1", Model: "openai/gpt-4o-mini"})
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	// 1. Typing /theme default char-by-char executes without palette eating args.
+	if err := applyTheme("light"); err != nil {
+		t.Fatal(err)
+	}
+	typeTUIAndEnter(m, "/theme default")
+	if activeThemeName != "default" {
+		t.Fatalf("activeThemeName = %q, want default", activeThemeName)
+	}
+
+	// 2. Typing /theme install <abs_path> char-by-char opens install confirm and installs it.
+	themeFile := filepath.Join(t.TempDir(), "custom-typed.json")
+	if err := os.WriteFile(themeFile, []byte(`{"accent":"#123456"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	typeTUIAndEnter(m, "/theme install "+themeFile)
+	if !m.jumptoDialog.open || m.jumptoDialog.ecosystem != "confirm" {
+		t.Fatalf("expected confirm dialog open, got open=%v eco=%q", m.jumptoDialog.open, m.jumptoDialog.ecosystem)
+	}
+	_, cmd := m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
+	drainTUI(m, cmd)
+	if activeThemeName != "custom-typed" {
+		t.Fatalf("activeThemeName = %q, want custom-typed", activeThemeName)
+	}
+	// Close the theme list dialog that opens after install.
+	m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEscape}))
+
+	// 3. Typing /image <abs_path> char-by-char attaches image marker to input.
+	pngBytes, err := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z0XQAAAAASUVORK5CYII=")
+	if err != nil {
+		t.Fatal(err)
+	}
+	imgFile := filepath.Join(t.TempDir(), "card.png")
+	if err := os.WriteFile(imgFile, pngBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+	typeTUIAndEnter(m, "/image "+imgFile)
+	if !strings.Contains(m.input, "[Image #1]") || len(m.images) != 1 {
+		t.Fatalf("expected attached image in input=%q images=%d", m.input, len(m.images))
+	}
+	m.input = ""
+	m.inputCursor = -1
+	m.images = nil
+
+	// 4. Typing /btw <question> char-by-char opens the side-question overlay with question.
+	typeTUIAndEnter(m, "/btw side question")
+	if !m.btw.open || m.btw.question != "side question" {
+		t.Fatalf("expected btw open with question, got open=%v question=%q", m.btw.open, m.btw.question)
+	}
+	if m.btw.cancel != nil {
+		m.btw.cancel()
+	}
+
+	// 5. Palette-select of /btw without args preserves prefix behavior.
+	typeTUIAndEnter(m, "/btw")
+	if m.input != "/btw " {
+		t.Fatalf("palette-select /btw input = %q, want %q", m.input, "/btw ")
 	}
 }

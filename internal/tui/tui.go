@@ -1234,13 +1234,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.loadModelContext()
 	case imagePasteMsg:
-		if m.images == nil {
-			m.images = make(map[string]session.Image)
-		}
-		m.imageCounter++
-		marker := fmt.Sprintf("[Image #%d]", m.imageCounter)
-		m.images[marker] = v.image
-		m.insertInput(marker)
+		m.attachImage(v.image)
 		return m, nil
 	case tea.PasteMsg:
 		content := normalizePaste(v.Content)
@@ -1635,19 +1629,10 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case tea.KeyEnter:
 			draft := m.input
 			p := strings.TrimSpace(m.expandPastes(m.input))
-			if strings.HasPrefix(p, "/image ") {
-				path := strings.Trim(strings.TrimSpace(strings.TrimPrefix(p, "/image ")), "\"'")
-				image, err := loadImage(path)
-				if err != nil {
-					m.recordError(fmt.Errorf("image: %w", err))
-					return m, nil
-				}
+			if strings.HasPrefix(p, "/") {
 				m.input = ""
 				m.inputCursor = -1
-				return m.Update(imagePasteMsg{image: image})
-			}
-			if strings.HasPrefix(p, "/") {
-				return m, m.commandInput()
+				return m, m.runSlashCommand(p)
 			}
 			m.input = ""
 			m.inputCursor = -1
@@ -1739,13 +1724,41 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	return m, nil
 }
+func (m *Model) attachImage(image session.Image) {
+	if m.images == nil {
+		m.images = make(map[string]session.Image)
+	}
+	m.imageCounter++
+	marker := fmt.Sprintf("[Image #%d]", m.imageCounter)
+	m.images[marker] = image
+	m.insertInput(marker)
+}
+
 func (m *Model) commandInput() tea.Cmd {
-	p := strings.TrimSpace(m.input)
+	p := strings.TrimSpace(m.expandPastes(m.input))
 	if !strings.HasPrefix(p, "/") {
 		return nil
 	}
 	m.input = ""
 	m.inputCursor = -1
+	return m.runSlashCommand(p)
+}
+
+func (m *Model) runSlashCommand(p string) tea.Cmd {
+	p = strings.TrimSpace(p)
+	if !strings.HasPrefix(p, "/") {
+		return nil
+	}
+	if strings.HasPrefix(p, "/image ") {
+		path := strings.Trim(strings.TrimSpace(strings.TrimPrefix(p, "/image ")), "\"'")
+		image, err := loadImage(path)
+		if err != nil {
+			m.recordError(fmt.Errorf("image: %w", err))
+			return nil
+		}
+		m.attachImage(image)
+		return nil
+	}
 	client, sessionID, epoch := m.current()
 	parts := strings.Fields(p)
 	if len(parts) > 0 && strings.TrimPrefix(parts[0], "/") == "jumpto" {

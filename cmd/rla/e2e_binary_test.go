@@ -17,6 +17,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 func buildRLABinary(t *testing.T) string {
@@ -452,5 +454,113 @@ func TestBinaryURLFlagE2E(t *testing.T) {
 	badURLCmd := exec.CommandContext(ctx, bin, "--state", t.TempDir(), "--url", "http://127.0.0.1:9999", "hi")
 	if out, err := badURLCmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "invalid daemon URL") {
 		t.Fatalf("expected invalid URL error, got err=%v\n%s", err, out)
+	}
+}
+
+func TestBinaryAutoSpawnWebUISharingE2E(t *testing.T) {
+	bin := buildRLABinary(t)
+	llm, _ := startMockOpenAIServer(t)
+
+	state := t.TempDir()
+	work := t.TempDir()
+	cleanupSpawnedDaemon(t, state)
+	seedLocalProvider(t, state, llm.URL+"/v1")
+
+	daemonURL := "ws://" + freeLocalAddr(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Auto-spawn daemon via normal rla invocation without --token.
+	cmd := exec.CommandContext(ctx, bin,
+		"--state", state,
+		"--url", daemonURL,
+		"--model", "local/test-model",
+		"--json",
+		"create hello.txt",
+	)
+	cmd.Dir = work
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("auto-spawn run failed: %v\n%s", err, out)
+	}
+
+	// Simulate a browser Web UI client: no Authorization header, separate Origin.
+	ws, resp, err := websocket.Dial(ctx, daemonURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Origin": []string{"http://127.0.0.1:5173"}},
+	})
+	if err != nil {
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+		}
+		t.Fatalf("Web UI websocket dial failed (status=%d): %v", status, err)
+	}
+	defer ws.Close(websocket.StatusNormalClosure, "")
+
+	call := func(id int, method string, params any) map[string]any {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"method":  method,
+			"params":  params,
+		})
+		if err := ws.Write(ctx, websocket.MessageText, payload); err != nil {
+			t.Fatalf("write %s: %v", method, err)
+		}
+		for {
+			_, msg, err := ws.Read(ctx)
+			if err != nil {
+				t.Fatalf("read %s: %v", method, err)
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal(msg, &decoded); err != nil {
+				t.Fatalf("unmarshal %s: %v", method, err)
+			}
+			if intFromAny(decoded["id"]) != id {
+				continue
+			}
+			if decoded["error"] != nil {
+				t.Fatalf("%s returned error: %v", method, decoded["error"])
+			}
+			res, _ := decoded["result"].(map[string]any)
+			return res
+		}
+	}
+
+	initRes := call(1, "initialize", map[string]any{
+		"protocolVersion": 2,
+		"info":            map[string]any{"name": "rla-webui", "version": "0.1.0"},
+	})
+	if intFromAny(initRes["protocolVersion"]) != 2 {
+		t.Fatalf("unexpected initialize result: %+v", initRes)
+	}
+
+	listRes := call(2, "session/list", map[string]any{})
+	sessions, _ := listRes["sessions"].([]any)
+	if len(sessions) != 1 {
+		t.Fatalf("expected 1 shared session from auto-spawned daemon, got %+v", listRes)
+	}
+	first, _ := sessions[0].(map[string]any)
+	sid, _ := first["sessionId"].(string)
+	cwd, _ := first["cwd"].(string)
+	if sid == "" || cwd == "" {
+		t.Fatalf("missing sessionId/cwd in %+v", first)
+	}
+
+	_ = call(3, "session/load", map[string]any{
+		"sessionId":  sid,
+		"cwd":        cwd,
+		"replayFrom": map[string]any{"type": "start"},
+	})
+}
+
+func intFromAny(v any) int {
+	switch n := v.(type) {
+	case float64:
+		return int(n)
+	case int:
+		return n
+	default:
+		return 0
 	}
 }

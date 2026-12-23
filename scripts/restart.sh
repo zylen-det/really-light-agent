@@ -27,11 +27,8 @@ for entry in Path("/proc").iterdir():
         state = os.path.abspath(os.path.join(cwd, args[args.index("--state") + 1]))
         if state != root:
             continue
-        tok_match = "--token-file" in args and os.path.abspath(os.path.join(cwd, args[args.index("--token-file") + 1])) == os.path.join(root, "daemon.token")
-        url_match = "--url-file" in args and os.path.abspath(os.path.join(cwd, args[args.index("--url-file") + 1])) == os.path.join(root, "daemon.url")
-        if tok_match or url_match:
-            os.kill(int(entry.name), signal.SIGTERM)
-            pids.append(int(entry.name))
+        os.kill(int(entry.name), signal.SIGTERM)
+        pids.append(int(entry.name))
     except (OSError, IndexError):
         continue
 

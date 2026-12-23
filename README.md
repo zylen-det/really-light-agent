@@ -66,9 +66,10 @@ One daemon, multiple frontends. Clients attached to the same session share its s
 ```
 
 By default, `rla` probes `ws://127.0.0.1:8788` and reuses a running `rla`
-daemon if found (using `daemon.token` in the state directory), or starts one
-there automatically. If port `8788` is occupied by a non-`rla` process or
-rejects authentication, `rla` reports an error.
+daemon if found, or starts one there automatically (without a token by
+default, so local clients like the Web UI can share the same daemon). If
+port `8788` is occupied by a non-`rla` process or rejects authentication,
+`rla` reports an error.
 
 To use a different shared URL for both the client and auto-started daemon, pass
 `--url` or set `RLA_URL`:

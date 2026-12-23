@@ -36,6 +36,7 @@ var paletteItems = []paletteItem{
 	{name: "reasoning", description: "change reasoning effort"},
 	{name: "permission", description: "choose ask or yolo"},
 	{name: "compact", description: "toggle compaction for the next turn"},
+	{name: "image", description: "attach an image file"},
 	{name: "mcp", description: "manage MCP servers"},
 	{name: "skill", description: "manage skills"},
 	{name: "skills", description: "manage skills"},
@@ -103,8 +104,13 @@ func (m *Model) paletteQuery() string {
 	return strings.TrimSpace(m.palette.query)
 }
 
+func (m *Model) paletteCommandPart() string {
+	part, _, _ := strings.Cut(m.paletteQuery(), " ")
+	return part
+}
+
 func (m *Model) paletteMatches() []paletteItem {
-	query := strings.ToLower(m.paletteQuery())
+	query := strings.ToLower(m.paletteCommandPart())
 	source := paletteItems
 	if m.palette.parent != "" {
 		source = paletteSubcommands[m.palette.parent]
@@ -174,26 +180,41 @@ func (m *Model) paletteKey(k tea.Key) (tea.Cmd, bool) {
 		m.closePalette()
 		return nil, true
 	case tea.KeyEnter:
+		raw := strings.TrimSpace(m.palette.query)
+		_, argPart, _ := strings.Cut(raw, " ")
 		items := m.paletteMatches()
-		if len(items) == 0 {
-			return nil, true
-		}
-		name := items[m.palette.selected].name
-		if m.palette.parent != "" {
-			name = m.palette.parent + " " + name
+		parent := m.palette.parent
+		var selectedName string
+		if len(items) > 0 {
+			selectedName = items[m.palette.selected].name
 		}
 		m.closePalette()
-		if name == "btw" || name == "steer" || name == "queue" {
+
+		if len(items) == 0 {
+			if raw == "" && parent == "" {
+				return nil, true
+			}
+			full := raw
+			if parent != "" {
+				full = strings.TrimSpace(parent + " " + raw)
+			}
+			return m.runSlashCommand("/" + full), true
+		}
+
+		name := selectedName
+		if parent != "" {
+			name = parent + " " + name
+		}
+		args := strings.TrimSpace(argPart)
+		if args == "" && (name == "btw" || name == "steer" || name == "queue" || name == "image") {
 			m.input = "/" + name + " "
 			m.inputCursor = len([]rune(m.input))
 			return nil, true
 		}
-
-		draft, cursor := m.input, m.inputCursor
-		m.input = "/" + name
-		cmd := m.commandInput()
-		m.input, m.inputCursor = draft, cursor
-		return cmd, true
+		if args != "" {
+			return m.runSlashCommand("/" + name + " " + args), true
+		}
+		return m.runSlashCommand("/" + name), true
 	case tea.KeyUp:
 		m.paletteMove(-1)
 		return nil, true
@@ -201,6 +222,9 @@ func (m *Model) paletteKey(k tea.Key) (tea.Cmd, bool) {
 		m.paletteMove(1)
 		return nil, true
 	case tea.KeyTab:
+		if strings.Contains(m.paletteQuery(), " ") {
+			return nil, true
+		}
 		items := m.paletteMatches()
 		if len(items) == 0 {
 			return nil, true
@@ -222,7 +246,7 @@ func (m *Model) paletteKey(k tea.Key) (tea.Cmd, bool) {
 		m.paletteClamp()
 		return nil, true
 	}
-	if k.Text == " " && m.palette.parent == "" {
+	if k.Text == " " && m.palette.parent == "" && !strings.Contains(m.palette.query, " ") {
 		items := m.paletteMatches()
 		if len(items) > 0 {
 			name := items[m.palette.selected].name
