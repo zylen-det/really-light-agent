@@ -161,7 +161,7 @@ func main() {
 		*token = os.Getenv("RLA_TOKEN")
 	}
 	if a := fs.Args(); len(a) > 0 && a[0] == "provider" {
-		providerCLI(*root, *urlFlag, a[1:])
+		providerCLI(*root, *urlFlag, *token, a[1:])
 		return
 	}
 	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
@@ -190,7 +190,7 @@ func main() {
 		return
 	}
 	if !daemonMode && !*stdio && prompt != "" {
-		u, t, e := ensureDaemon(*root, *ecoConfig, *urlFlag)
+		u, t, e := ensureDaemon(*root, *ecoConfig, *urlFlag, *token)
 		if e != nil {
 			fatal(e)
 		}
@@ -198,7 +198,7 @@ func main() {
 		return
 	}
 	if !daemonMode && !*stdio && prompt == "" {
-		u, t, e := ensureDaemon(*root, *ecoConfig, *urlFlag)
+		u, t, e := ensureDaemon(*root, *ecoConfig, *urlFlag, *token)
 		if e != nil {
 			fatal(e)
 		}

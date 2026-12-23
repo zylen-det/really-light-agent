@@ -163,7 +163,7 @@ func TestCtrlKOpensCommandPalette(t *testing.T) {
 	if !m.palette.open || m.input != "" {
 		t.Fatalf("ctrl+k did not open palette: open=%v input=%q", m.palette.open, m.input)
 	}
-	if !strings.Contains(m.View().Content, "commands") {
+	if !strings.Contains(m.View().Content, "Commands") {
 		t.Fatalf("palette hint missing from view: %q", m.View().Content)
 	}
 }
@@ -245,15 +245,33 @@ func TestSessionTitleAndCompactStatus(t *testing.T) {
 	m.applyEvent(session.Event{Type: "message", Role: "user", Text: "second prompt"})
 	view := stripANSI(m.View().Content)
 	lines := strings.Split(view, "\n")
-	if lines[0] != "first prompt" {
-		t.Fatalf("header = %q", lines[0])
+	if strings.Contains(lines[0], "first prompt") {
+		t.Fatalf("expected session title removed from top row, got %q", lines[0])
 	}
-	if strings.Contains(view, "TPS") || !strings.Contains(view, "Context —/—") || !strings.Contains(view, "ctrl+k") || strings.Contains(view, "TTFT") {
+	bottom := lines[len(lines)-1]
+	if !strings.HasSuffix(bottom, "first prompt") {
+		t.Fatalf("bottom status = %q", bottom)
+	}
+	if strings.Contains(view, "TPS") || !strings.Contains(view, "ctx —/—") || strings.Contains(view, "ctrl+k") || strings.Contains(view, "ctrl+e") || strings.Contains(view, "TTFT") {
 		t.Fatalf("status = %q", view)
 	}
 	m.Update(sessionMsg{snapshot: session.Snapshot{ID: "new", Title: "another session", CWD: "/work/project"}, epoch: m.epoch})
-	if got := stripANSI(strings.Split(m.View().Content, "\n")[0]); got != "another session - /work/project" {
-		t.Fatalf("resumed header = %q", got)
+	resumedLines := strings.Split(stripANSI(m.View().Content), "\n")
+	if got := resumedLines[len(resumedLines)-1]; !strings.HasSuffix(got, "another session - /work/project") {
+		t.Fatalf("resumed bottom status = %q", got)
+	}
+	// Narrow width wraps session label onto its own right-aligned line.
+	m.width = 60
+	m.model = "claude-sonnet-4"
+	wrappedLines := strings.Split(stripANSI(m.View().Content), "\n")
+	if len(wrappedLines) < 2 {
+		t.Fatalf("expected wrapped status lines")
+	}
+	if !strings.Contains(wrappedLines[len(wrappedLines)-2], "claude-sonnet-4") {
+		t.Fatalf("expected status on second-to-last line, got %q", wrappedLines[len(wrappedLines)-2])
+	}
+	if got := wrappedLines[len(wrappedLines)-1]; !strings.HasSuffix(got, "another session - /work/project") || runewidth.StringWidth(got) != m.width {
+		t.Fatalf("expected wrapped right-aligned session label of width %d, got %q", m.width, got)
 	}
 }
 
@@ -267,7 +285,7 @@ func TestSessionInfoIgnoresPreviousSession(t *testing.T) {
 	if m.sessionCWD != "/correct" {
 		t.Fatalf("cwd = %q", m.sessionCWD)
 	}
-	if got := formatContext(m.metrics); got != "Context —/4.1k" {
+	if got := formatContext(m.metrics); got != "ctx —/4.1k" {
 		t.Fatalf("context = %q", got)
 	}
 }

@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -101,18 +99,10 @@ func probeDaemon(ctx context.Context, target daemonTarget, token string) (probeS
 	return probeReady, nil
 }
 
-func readTokenFile(tokFile string) string {
-	b, err := os.ReadFile(tokFile)
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(b))
-}
-
-func probeError(target daemonTarget, tokFile string, status probeStatus, err error) error {
+func probeError(target daemonTarget, status probeStatus, err error) error {
 	switch status {
 	case probeAuthFailed:
-		return fmt.Errorf("daemon at %s rejected authentication (check %s or stop the existing daemon)", target.URL, tokFile)
+		return fmt.Errorf("daemon at %s rejected authentication (provide --token or stop the existing daemon)", target.URL)
 	case probeCollision:
 		return fmt.Errorf("port %s is already in use by a non-rla process (%v); stop it or use --url / --connect / --serve <host:port>", target.Addr, err)
 	default:
@@ -120,7 +110,7 @@ func probeError(target daemonTarget, tokFile string, status probeStatus, err err
 	}
 }
 
-func ensureDaemon(root, ecoConfig, rawURL string) (string, string, error) {
+func ensureDaemon(root, ecoConfig, rawURL, token string) (string, string, error) {
 	if rawURL == "" {
 		rawURL = defaultDaemonURL
 	}
@@ -128,17 +118,15 @@ func ensureDaemon(root, ecoConfig, rawURL string) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	tokFile := filepath.Join(root, "daemon.token")
-	tok := readTokenFile(tokFile)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	status, err := probeDaemon(ctx, target, tok)
+	status, err := probeDaemon(ctx, target, token)
 	cancel()
 	switch status {
 	case probeReady:
-		return target.URL, tok, nil
+		return target.URL, token, nil
 	case probeAuthFailed, probeCollision:
-		return "", "", probeError(target, tokFile, status, err)
+		return "", "", probeError(target, status, err)
 	}
 
 	if e := os.MkdirAll(root, 0700); e != nil {
@@ -149,15 +137,14 @@ func ensureDaemon(root, ecoConfig, rawURL string) (string, string, error) {
 	if e != nil {
 		for i := 0; i < 50; i++ {
 			time.Sleep(100 * time.Millisecond)
-			tok = readTokenFile(tokFile)
 			ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-			status, err = probeDaemon(ctx, target, tok)
+			status, err = probeDaemon(ctx, target, token)
 			cancel()
 			switch status {
 			case probeReady:
-				return target.URL, tok, nil
+				return target.URL, token, nil
 			case probeAuthFailed, probeCollision:
-				return "", "", probeError(target, tokFile, status, err)
+				return "", "", probeError(target, status, err)
 			}
 		}
 		return "", "", fmt.Errorf("daemon startup lock busy")
@@ -166,35 +153,28 @@ func ensureDaemon(root, ecoConfig, rawURL string) (string, string, error) {
 	defer os.Remove(lock)
 
 	// Re-probe after acquiring the lock in case a concurrent starter finished.
-	tok = readTokenFile(tokFile)
 	ctx, cancel = context.WithTimeout(context.Background(), 300*time.Millisecond)
-	status, err = probeDaemon(ctx, target, tok)
+	status, err = probeDaemon(ctx, target, token)
 	cancel()
 	switch status {
 	case probeReady:
-		return target.URL, tok, nil
+		return target.URL, token, nil
 	case probeAuthFailed, probeCollision:
-		return "", "", probeError(target, tokFile, status, err)
+		return "", "", probeError(target, status, err)
 	}
 
 	if target.Scheme == "wss" {
 		return "", "", fmt.Errorf("no daemon running at %s; cannot auto-spawn wss:// daemon without TLS certificates (start one with --serve %s --tls-cert ... --tls-key ...)", target.URL, target.Addr)
 	}
 
-	var b [24]byte
-	if _, e := rand.Read(b[:]); e != nil {
-		return "", "", e
-	}
-	tok = hex.EncodeToString(b[:])
-	if e := os.WriteFile(tokFile, []byte(tok), 0600); e != nil {
-		return "", "", e
-	}
-
 	exe, e := os.Executable()
 	if e != nil {
 		return "", "", e
 	}
-	cmd := []string{"--serve=" + target.Addr, "--state", root, "--token-file", tokFile}
+	cmd := []string{"--serve=" + target.Addr, "--state", root}
+	if token != "" {
+		cmd = append(cmd, "--token", token)
+	}
 	if ecoConfig != "" {
 		cmd = append(cmd, "--ecosystem-config", ecoConfig)
 	}
@@ -205,13 +185,13 @@ func ensureDaemon(root, ecoConfig, rawURL string) (string, string, error) {
 	_ = p
 	for i := 0; i < 100; i++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-		status, err = probeDaemon(ctx, target, tok)
+		status, err = probeDaemon(ctx, target, token)
 		cancel()
 		switch status {
 		case probeReady:
-			return target.URL, tok, nil
+			return target.URL, token, nil
 		case probeAuthFailed, probeCollision:
-			return "", "", probeError(target, tokFile, status, err)
+			return "", "", probeError(target, status, err)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

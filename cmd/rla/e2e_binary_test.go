@@ -316,9 +316,8 @@ func TestBinaryURLFlagE2E(t *testing.T) {
 	if err != nil || string(gotFile) != "from-e2e" {
 		t.Fatalf("hello.txt = %q, err=%v", string(gotFile), err)
 	}
-	tok1 := readTokenFile(filepath.Join(state1, "daemon.token"))
-	if tok1 == "" {
-		t.Fatal("expected daemon.token to be written in state1")
+	if _, err := os.Stat(filepath.Join(state1, "daemon.token")); !os.IsNotExist(err) {
+		t.Fatalf("expected no daemon.token without --token, got err=%v", err)
 	}
 
 	// 2. Second invocation with RLA_URL reuses the same daemon.
@@ -333,10 +332,7 @@ func TestBinaryURLFlagE2E(t *testing.T) {
 	if out, err := cmd2.CombinedOutput(); err != nil {
 		t.Fatalf("second RLA_URL run failed: %v\n%s", err, out)
 	}
-	if got := readTokenFile(filepath.Join(state1, "daemon.token")); got != tok1 {
-		t.Fatalf("daemon.token changed on reuse: got %q, want %q", got, tok1)
-	}
-	rpc1, err := newRPCClient(ctx, url1, tok1)
+	rpc1, err := newRPCClient(ctx, url1, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -363,7 +359,6 @@ func TestBinaryURLFlagE2E(t *testing.T) {
 	cmdConnectWins := exec.CommandContext(ctx, bin,
 		"--url", "http://127.0.0.1:1",
 		"--connect", url1,
-		"--token", tok1,
 		"--model", "local/test-model",
 		"--json",
 		"connect wins",
@@ -391,8 +386,7 @@ func TestBinaryURLFlagE2E(t *testing.T) {
 	if out, err := cmdState2.CombinedOutput(); err != nil {
 		t.Fatalf("second state/url run failed: %v\n%s", err, out)
 	}
-	tok2 := readTokenFile(filepath.Join(state2, "daemon.token"))
-	rpc2, err := newRPCClient(ctx, url2, tok2)
+	rpc2, err := newRPCClient(ctx, url2, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -425,7 +419,22 @@ func TestBinaryURLFlagE2E(t *testing.T) {
 	}
 
 	// 6. Clear errors on auth mismatch, non-rla collision, and invalid URL.
-	authErrCmd := exec.CommandContext(ctx, bin, "--state", state2, "--url", url1, "hi")
+	authURL := "ws://" + freeLocalAddr(t)
+	authServeCmd := exec.CommandContext(ctx, bin, "--state", t.TempDir(), "--url", authURL, "--token", "secret", "--serve")
+	if err := authServeCmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = authServeCmd.Process.Kill()
+		_ = authServeCmd.Wait()
+	}()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if c, err := net.DialTimeout("tcp", strings.TrimPrefix(authURL, "ws://"), 50*time.Millisecond); err == nil {
+			_ = c.Close()
+			break
+		}
+	}
+	authErrCmd := exec.CommandContext(ctx, bin, "--state", state2, "--url", authURL, "hi")
 	if out, err := authErrCmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "rejected authentication") {
 		t.Fatalf("expected auth error, got err=%v\n%s", err, out)
 	}

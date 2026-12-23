@@ -11,6 +11,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/mattn/go-runewidth"
 	"really-light-agent/internal/session"
 )
 
@@ -185,7 +186,7 @@ var (
 	inlineCodeStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("#CD9B68")).Background(lipgloss.Color("235"))
 )
 
-func headerLine(title, cwd string, width int) string {
+func sessionLabel(title, cwd string) string {
 	if title == "" {
 		title = "New conversation"
 	}
@@ -193,7 +194,29 @@ func headerLine(title, cwd string, width int) string {
 	if cwd != "" {
 		text += " - " + sanitize(displayPath(cwd))
 	}
-	return brandStyle.Render(clipText(text, width))
+	return text
+}
+
+func statusBarLines(left, right string, width int) []string {
+	if width <= 0 {
+		return nil
+	}
+	left = clipText(left, width)
+	leftW := runewidth.StringWidth(left)
+	if right == "" {
+		return []string{mutedStyle.Render(left)}
+	}
+	right = clipText(right, width)
+	rightW := runewidth.StringWidth(right)
+	if leftW+2+rightW <= width {
+		gap := width - leftW - rightW
+		return []string{mutedStyle.Render(left+strings.Repeat(" ", gap)) + brandStyle.Render(right)}
+	}
+	pad := maxInt(0, width-rightW)
+	return []string{
+		mutedStyle.Render(left),
+		strings.Repeat(" ", pad) + brandStyle.Render(right),
+	}
 }
 
 func displayPath(path string) string {

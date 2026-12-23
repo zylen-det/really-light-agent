@@ -162,12 +162,12 @@ func TestCompactCountAndResumeUsage(t *testing.T) {
 	m := New(Options{SessionID: "s"})
 	m.width, m.height = 80, 24
 	m.applyEvent(session.Event{Type: "summary", Seq: 1, Text: "summary", Data: []byte(`{"compactCount":1}`)})
-	if !strings.Contains(stripANSI(m.View().Content), "Context —/— (compact 1x)") {
+	if !strings.Contains(stripANSI(m.View().Content), "ctx —/— (compact 1x)") {
 		t.Fatal("missing compact count")
 	}
 	m.Update(eventsMsg{replace: true, snapshot: &session.Snapshot{ID: "s", Model: "local/a", CompactCount: 4, ContextUsageKnown: true, ContextUsage: []byte(`{"context_used":12345,"context_max":65536,"cache_read":8000,"cache_write":1000,"input":1000,"cache_known":true}`)}})
 	view := stripANSI(m.View().Content)
-	if !strings.Contains(view, "(compact 4x)") || !strings.Contains(view, "Context 12.3k/65.5k") || !strings.Contains(view, "Cache 80%") {
+	if !strings.Contains(view, "(compact 4x)") || !strings.Contains(view, "ctx 12.3k/65.5k") || !strings.Contains(view, "Cache 80%") {
 		t.Fatalf("restored view: %s", view)
 	}
 	m.Update(eventsMsg{replace: true, snapshot: &session.Snapshot{ID: "s", Model: "local/b", ContextUsageKnown: true}})

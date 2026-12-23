@@ -2145,8 +2145,6 @@ func (m *Model) View() tea.View {
 	if m.systemContextEditor != nil {
 		return m.systemContextEditor.view(m.width)
 	}
-	showHeader := m.height >= 6
-	header := headerLine(m.sessionTitle, m.sessionCWD, m.width)
 	allInputLines := composerAllLines(m.input, m.width)
 	maxInput := m.height - 6
 	topPadding, gapPadding, bottomPadding := composerPadding(m.height, false)
@@ -2174,15 +2172,9 @@ func (m *Model) View() tea.View {
 	if rate := formatCacheRate(m.metrics); rate != "" {
 		contextStatus += " · " + rate
 	}
-	status := fmt.Sprintf("%s · ctrl+e editor · ctrl+k commands", contextStatus)
+	status := contextStatus
 	if m.permissionMode == "yolo" {
-		status = fmt.Sprintf("YOLO · %s · ctrl+k commands", contextStatus)
-	}
-	if runewidth.StringWidth(status) > m.width {
-		status = fmt.Sprintf("%s ^K", contextStatus)
-		if m.permissionMode == "yolo" {
-			status = "YOLO " + status
-		}
+		status = "YOLO · " + contextStatus
 	}
 	if m.pastLoading {
 		status = "loading history… · " + status
@@ -2207,8 +2199,8 @@ func (m *Model) View() tea.View {
 	if m.interrupting {
 		status = "Interrupting…"
 	}
-	statusLine := mutedStyle.Render(clipText(status, m.width))
-	footer := make([]string, 0, len(inputLines)+3+len(m.queuedMessages))
+	statusLines := statusBarLines(status, sessionLabel(m.sessionTitle, m.sessionCWD), m.width)
+	footer := make([]string, 0, len(inputLines)+2+len(statusLines)+len(m.queuedMessages))
 	activityRows := 0
 	if len(m.queuedMessages) > 0 && m.height >= 6 {
 		qLines := m.queuedLines(m.width)
@@ -2234,22 +2226,15 @@ func (m *Model) View() tea.View {
 			footer = append(footer, rule)
 		}
 	}
-	footer = append(footer, statusLine)
+	footer = append(footer, statusLines...)
 	if m.providerDialog.open || (m.resumeDialog.open || m.jumptoDialog.open || m.modelDialog.open || m.reasoningDialog.open || m.permissionDialog.open || m.connectDialog.open) && m.height < 16 {
 		footer = nil
-		showHeader = false
 	}
 
 	lines := make([]string, 0, m.height)
-	if showHeader {
-		lines = append(lines, header)
-	}
 	transcript := m.transcriptWithPermission()
 	palette := m.paletteLines()
 	resumeHeight := m.height - len(footer)
-	if showHeader {
-		resumeHeight--
-	}
 	// The selector reserves two rows for its border; pass its actual available
 	// height so its list fits without clipping the bottom edge.
 	resumeHeight += 8
@@ -2288,16 +2273,12 @@ func (m *Model) View() tea.View {
 	if bodyTarget < 1 {
 		bodyTarget = 1
 	}
-	headerRows := 0
-	if showHeader {
-		headerRows = 1
-	}
 	overlay := palette
 	overlayStart := 0
 	if len(popup) > 0 {
 		overlay = popup
 	}
-	overlayCapacity := bodyTarget - headerRows
+	overlayCapacity := bodyTarget
 	if len(overlay) > overlayCapacity {
 		if overlayCapacity < 1 {
 			overlay = nil
@@ -2333,7 +2314,7 @@ func (m *Model) View() tea.View {
 			overlay = overlay[start : start+overlayCapacity]
 		}
 	}
-	transcriptTarget := bodyTarget - headerRows - len(overlay)
+	transcriptTarget := bodyTarget - len(overlay)
 	if transcriptTarget < 0 {
 		transcriptTarget = 0
 	}
@@ -2360,7 +2341,7 @@ func (m *Model) View() tea.View {
 	m.toolClickPast = make(map[int]bool)
 	for row, ref := range m.displayToolRows {
 		if row >= start && row < end {
-			y := headerRows + row - start
+			y := row - start
 			m.toolClickRows[y] = ref.key
 			m.toolClickPast[y] = ref.past
 		}
@@ -2462,7 +2443,7 @@ func formatContext(v usage) string {
 	if v.usedKnown {
 		used = formatCount(v.used)
 	}
-	return "Context " + used + "/" + max
+	return "ctx " + used + "/" + max
 }
 
 func (m *Model) applySnapshotContext(snapshot session.Snapshot) {

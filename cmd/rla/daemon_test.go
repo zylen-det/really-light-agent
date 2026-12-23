@@ -71,7 +71,7 @@ func TestParseDaemonURL(t *testing.T) {
 func TestEnsureDaemonReusesLiveRLADaemonWithoutToken(t *testing.T) {
 	addr := startTestRLADaemon(t, acp.Auth{})
 
-	u, gotTok, err := ensureDaemon(t.TempDir(), "", "ws://"+addr)
+	u, gotTok, err := ensureDaemon(t.TempDir(), "", "ws://"+addr, "")
 	if err != nil {
 		t.Fatalf("ensureDaemon: %v", err)
 	}
