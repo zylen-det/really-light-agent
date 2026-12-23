@@ -31,6 +31,7 @@ type jumptoDialog struct {
 	treeHasMore          bool
 	settings             bool
 	skillpick            bool
+	theme                bool
 	ecosystem            string
 	offset               int
 	seq                  uint64
@@ -111,6 +112,7 @@ func (m *Model) openJumptoDialog(arg string) tea.Cmd {
 	d.tree = false
 	d.settings = false
 	d.skillpick = false
+	d.theme = false
 	d.ecosystem = ""
 	d.open = true
 	d.loading = true
@@ -180,6 +182,9 @@ func (d *jumptoDialog) lines(width, height int) []string {
 	if d.settings {
 		title = "Session settings"
 	}
+	if d.theme {
+		title = "Themes"
+	}
 	if d.tree {
 		title = fmt.Sprintf("Session tree · page %d", d.offset/200+1)
 	}
@@ -222,6 +227,9 @@ func (d *jumptoDialog) lines(width, height int) []string {
 			if d.settings {
 				label = fmt.Sprintf("%s%-18s %s", marker, item.role, item.text)
 			}
+			if d.theme {
+				label = fmt.Sprintf("%s%-10s %s", marker, item.role, item.text)
+			}
 			if d.tree {
 				activeMark := ""
 				if item.active {
@@ -245,6 +253,9 @@ func (d *jumptoDialog) lines(width, height int) []string {
 	}
 	if d.settings {
 		help = "↑/↓ choose · enter edit · esc cancel"
+	}
+	if d.theme {
+		help = "↑/↓ choose · enter apply · esc cancel"
 	}
 	if d.tree {
 		help = "↑/↓ choose · enter switch · pgup/pgdn page · esc cancel"

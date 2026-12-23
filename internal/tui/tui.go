@@ -1540,6 +1540,9 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					if d.settings {
 						return m, m.editSetting(item.id)
 					}
+					if d.theme {
+						return m, m.selectTheme(item.id)
+					}
 					if d.ecosystem == "confirm" {
 						return m, m.ecosystemConfirm(item)
 					}
@@ -1859,19 +1862,7 @@ func (m *Model) commandInput() tea.Cmd {
 		}
 	case "theme":
 		arg := strings.TrimSpace(strings.TrimPrefix(p, parts[0]))
-		if arg == "" {
-			return func() tea.Msg {
-				return eventsMsg{events: []session.Event{{Type: "command", Text: fmt.Sprintf("Theme: %s (available: %s)", activeThemeName, strings.Join(availableThemes(), ", "))}}, epoch: epoch}
-			}
-		}
-		if err := applyTheme(arg); err != nil {
-			m.recordError(err)
-			return nil
-		}
-		m.markTranscriptDirty()
-		return func() tea.Msg {
-			return eventsMsg{events: []session.Event{{Type: "command", Text: "Theme: " + activeThemeName}}, epoch: epoch}
-		}
+		return m.themeCommand(arg, epoch)
 	case "compact", "mcp", "skills":
 		if sc, ok := client.(SlashControls); ok {
 			arg := strings.TrimSpace(strings.TrimPrefix(p, parts[0]))
@@ -1933,6 +1924,7 @@ func (m *Model) commandInput() tea.Cmd {
 		m.jumptoDialog.ecosystem = ""
 		m.jumptoDialog.tree = true
 		m.jumptoDialog.settings = false
+		m.jumptoDialog.theme = false
 		m.jumptoDialog.open = true
 		m.jumptoDialog.query.SetValue("")
 		_ = m.jumptoDialog.query.Focus()

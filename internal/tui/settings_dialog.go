@@ -10,7 +10,7 @@ import (
 func (m *Model) openSettingsDialog() tea.Cmd {
 	d := &m.jumptoDialog
 	d.seq++
-	d.open, d.settings, d.tree, d.loading = true, true, false, false
+	d.open, d.settings, d.tree, d.theme, d.loading = true, true, false, false, false
 	d.ecosystem = ""
 	d.err = ""
 	d.selected = 0

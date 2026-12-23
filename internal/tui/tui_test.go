@@ -446,3 +446,68 @@ func TestThemeSystemAndLinedComposer(t *testing.T) {
 		t.Fatalf("expected top and bottom composer rules in:\n%s", view)
 	}
 }
+
+func TestThemeSubcommands(t *testing.T) {
+	t.Cleanup(func() { _ = applyTheme("default") })
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	src := filepath.Join(t.TempDir(), "solarized.json")
+	if err := os.WriteFile(src, []byte(`{"accent":"#268bd2"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	m := New(Options{})
+	m.width, m.height = 80, 24
+
+	// Palette shows [list] [install] for /theme and expands on space.
+	m.openPalette()
+	m.palette.query = "theme"
+	m.paletteClamp()
+	if got := strings.Join(m.paletteLines(), "\n"); !strings.Contains(got, "/theme [list] [install]") {
+		t.Fatalf("palette missing theme subcommands:\n%s", got)
+	}
+	_, _ = m.paletteKey(tea.Key{Text: " "})
+	if m.palette.parent != "theme" || len(m.paletteMatches()) != 2 {
+		t.Fatalf("palette did not expand theme subcommands: parent=%q matches=%v", m.palette.parent, m.paletteMatches())
+	}
+	m.closePalette()
+
+	// `/theme list` opens theme selector and Enter applies the chosen theme.
+	m.input = "/theme list"
+	_ = m.commandInput()
+	if !m.jumptoDialog.open || !m.jumptoDialog.theme {
+		t.Fatalf("expected theme list dialog to open")
+	}
+	for i, item := range m.jumptoDialog.items {
+		if item.id == "light" {
+			m.jumptoDialog.selected = i
+			break
+		}
+	}
+	_, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if activeThemeName != "light" || m.jumptoDialog.open {
+		t.Fatalf("expected light theme applied and dialog closed, active=%q open=%v", activeThemeName, m.jumptoDialog.open)
+	}
+
+	// `/theme install` opens the install form.
+	m.input = "/theme install"
+	_ = m.commandInput()
+	if !m.ecoForm.open || m.ecoForm.kind != "theme" {
+		t.Fatalf("expected theme install form to open, open=%v kind=%q", m.ecoForm.open, m.ecoForm.kind)
+	}
+	m.ecoForm.close()
+
+	// `/theme install <path> <name>` opens confirm dialog, and confirming installs & applies it.
+	m.input = "/theme install " + src + " solar"
+	_ = m.commandInput()
+	if !m.jumptoDialog.open || m.jumptoDialog.ecosystem != "confirm" {
+		t.Fatalf("expected confirm dialog, open=%v eco=%q", m.jumptoDialog.open, m.jumptoDialog.ecosystem)
+	}
+	_, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if activeThemeName != "solar" {
+		t.Fatalf("expected installed theme solar to be active, got %q", activeThemeName)
+	}
+	if !m.jumptoDialog.open || !m.jumptoDialog.theme {
+		t.Fatalf("expected theme list dialog after install, open=%v theme=%v", m.jumptoDialog.open, m.jumptoDialog.theme)
+	}
+}

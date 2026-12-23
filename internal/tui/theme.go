@@ -8,8 +8,10 @@ import (
 	"sort"
 	"strings"
 
+	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+	"really-light-agent/internal/session"
 )
 
 type ThemeSpec struct {
@@ -223,3 +225,114 @@ func stylePaletteLine(line string, index, total int) string {
 }
 
 func stripANSI(s string) string { return ansi.Strip(s) }
+
+func installTheme(source, name string) (string, error) {
+	if !filepath.IsAbs(source) {
+		return "", fmt.Errorf("theme path must be absolute")
+	}
+	b, err := os.ReadFile(source)
+	if err != nil {
+		return "", err
+	}
+	spec := builtinThemes["default"]
+	if err := json.Unmarshal(b, &spec); err != nil {
+		return "", fmt.Errorf("invalid theme file %q: %w", source, err)
+	}
+	key := strings.ToLower(strings.TrimSpace(name))
+	if key == "" {
+		base := filepath.Base(filepath.Clean(source))
+		key = strings.ToLower(strings.TrimSuffix(base, filepath.Ext(base)))
+	}
+	if key == "" || strings.ContainsAny(key, "/\\") || strings.Contains(key, "..") {
+		return "", fmt.Errorf("invalid theme name %q", key)
+	}
+	if _, ok := builtinThemes[key]; ok {
+		return "", fmt.Errorf("cannot overwrite built-in theme %q", key)
+	}
+	dir := themeDir()
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(dir, key+".json"), b, 0644); err != nil {
+		return "", err
+	}
+	return key, nil
+}
+
+func (m *Model) openThemeList() tea.Cmd {
+	d := &m.jumptoDialog
+	d.seq++
+	d.open = true
+	d.loading = false
+	d.tree = false
+	d.settings = false
+	d.skillpick = false
+	d.theme = true
+	d.ecosystem = ""
+	d.err = ""
+	d.selected = 0
+	d.query.SetValue("")
+	_ = d.query.Focus()
+	themes := availableThemes()
+	d.items = make([]jumptoMessage, 0, len(themes))
+	for i, name := range themes {
+		role := ""
+		if name == activeThemeName {
+			role = "[active]"
+			d.selected = i
+		}
+		d.items = append(d.items, jumptoMessage{id: name, role: role, text: name})
+	}
+	return nil
+}
+
+func (m *Model) selectTheme(name string) tea.Cmd {
+	if err := applyTheme(name); err != nil {
+		m.jumptoDialog.err = err.Error()
+		return nil
+	}
+	m.markTranscriptDirty()
+	m.jumptoDialog.close()
+	epoch := m.epoch
+	return func() tea.Msg {
+		return eventsMsg{events: []session.Event{{Type: "command", Text: "Theme: " + activeThemeName}}, epoch: epoch}
+	}
+}
+
+func (m *Model) themeCommand(arg string, epoch uint64) tea.Cmd {
+	fields := strings.Fields(arg)
+	if len(fields) == 0 || fields[0] == "list" {
+		if len(fields) > 1 {
+			m.recordError(fmt.Errorf("usage: /theme [list | install ABSOLUTE_PATH [NAME] | NAME]"))
+			return nil
+		}
+		return m.openThemeList()
+	}
+	if fields[0] == "install" {
+		if len(fields) == 1 {
+			return m.openEcosystemForm("theme")
+		}
+		if len(fields) > 3 {
+			m.recordError(fmt.Errorf("usage: /theme install ABSOLUTE_PATH [NAME]"))
+			return nil
+		}
+		source := fields[1]
+		if !filepath.IsAbs(source) {
+			m.recordError(fmt.Errorf("theme path must be absolute"))
+			return nil
+		}
+		name := ""
+		if len(fields) == 3 {
+			name = fields[2]
+		}
+		return m.confirmEcosystem(ecosystemPending{kind: "theme", action: "install", name: name, source: source})
+	}
+	if err := applyTheme(arg); err != nil {
+		m.recordError(err)
+		return nil
+	}
+	m.markTranscriptDirty()
+	return func() tea.Msg {
+		return eventsMsg{events: []session.Event{{Type: "command", Text: "Theme: " + activeThemeName}}, epoch: epoch}
+	}
+}

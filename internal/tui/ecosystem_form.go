@@ -22,7 +22,7 @@ func newEcosystemForm() ecosystemForm {
 	return ecosystemForm{name: providerInput("optional name", 128), source: providerInput("absolute path", 2048), transport: providerInput("stdio or http", 16)}
 }
 func (d *ecosystemForm) fields() []*textinput.Model {
-	if d.kind == "skill" {
+	if d.kind == "skill" || d.kind == "theme" {
 		return []*textinput.Model{&d.source, &d.name}
 	}
 	return []*textinput.Model{&d.name, &d.transport, &d.source}
@@ -49,10 +49,14 @@ func (m *Model) openEcosystemForm(kind string) tea.Cmd {
 	d.name.SetValue("")
 	d.source.SetValue("")
 	d.transport.SetValue("stdio")
-	if kind == "skill" {
+	switch kind {
+	case "skill":
 		d.source.Placeholder = "absolute skill directory"
 		d.name.Placeholder = "optional name"
-	} else {
+	case "theme":
+		d.source.Placeholder = "absolute theme JSON file"
+		d.name.Placeholder = "optional name"
+	default:
 		d.source.Placeholder = "command or HTTPS URL"
 		d.name.Placeholder = "server name"
 	}
@@ -60,12 +64,18 @@ func (m *Model) openEcosystemForm(kind string) tea.Cmd {
 }
 func (d *ecosystemForm) pending() (ecosystemPending, error) {
 	p := ecosystemPending{kind: d.kind, name: strings.TrimSpace(d.name.Value()), source: strings.TrimSpace(d.source.Value())}
-	if d.kind == "skill" {
+	switch d.kind {
+	case "skill":
 		p.action = "install"
 		if !filepath.IsAbs(p.source) {
 			return p, fmt.Errorf("skill path must be absolute")
 		}
-	} else {
+	case "theme":
+		p.action = "install"
+		if !filepath.IsAbs(p.source) {
+			return p, fmt.Errorf("theme path must be absolute")
+		}
+	default:
 		p.action = "connect"
 		p.transport = strings.ToLower(strings.TrimSpace(d.transport.Value()))
 		if p.name == "" || p.source == "" || (p.transport != "stdio" && p.transport != "http") {
@@ -115,7 +125,10 @@ func (d *ecosystemForm) lines(width int) []string {
 	}
 	title := "Install skill · global"
 	labels := []string{"Source path", "Name (optional)"}
-	if d.kind == "mcp" {
+	switch d.kind {
+	case "theme":
+		title = "Install theme · global"
+	case "mcp":
 		title = "Connect MCP · global"
 		labels = []string{"Name", "Transport (stdio/http)", "Command or HTTPS URL"}
 	}

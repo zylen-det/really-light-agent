@@ -30,6 +30,7 @@ func (m *Model) ecosystemList(kind string) tea.Cmd {
 	d.tree = false
 	d.settings = false
 	d.skillpick = false
+	d.theme = false
 	d.ecosystem = kind
 	d.items = nil
 	d.err = ""
@@ -129,6 +130,7 @@ func (m *Model) confirmEcosystem(p ecosystemPending) tea.Cmd {
 	d.loading = false
 	d.settings = false
 	d.skillpick = false
+	d.theme = false
 	d.tree = false
 	d.ecosystem = "confirm"
 	d.err = ""
@@ -144,6 +146,19 @@ type ecosystemPending struct{ kind, action, name, source, transport string }
 
 func (m *Model) ecosystemConfirm(item jumptoMessage) tea.Cmd {
 	p := m.ecoPending
+	if p.kind == "theme" {
+		if item.id != "confirm" {
+			return m.openThemeList()
+		}
+		installed, err := installTheme(p.source, p.name)
+		if err != nil {
+			m.jumptoDialog.err = err.Error()
+			return nil
+		}
+		_ = applyTheme(installed)
+		m.markTranscriptDirty()
+		return m.openThemeList()
+	}
 	if item.id != "confirm" {
 		return m.ecosystemList(p.kind)
 	}

@@ -43,7 +43,7 @@ var paletteItems = []paletteItem{
 	{name: "backend", description: "connect to another ACP backend"},
 	{name: "disconnect", description: "disconnect this frontend"},
 	{name: "settings", description: "show session settings"},
-	{name: "theme", description: "switch color theme (default, terminal, light)"},
+	{name: "theme", description: "manage color themes"},
 	{name: "help", description: "show keyboard shortcuts and commands"},
 	{name: "exit", description: "quit the TUI"},
 }
@@ -52,6 +52,7 @@ var paletteSubcommands = map[string][]paletteItem{
 	"skill":  {{name: "list", description: "list and toggle skills"}, {name: "install", description: "install a local skill"}},
 	"skills": {{name: "list", description: "list and toggle skills"}, {name: "install", description: "install a local skill"}},
 	"mcp":    {{name: "list", description: "list and toggle MCP servers"}, {name: "connect", description: "register an MCP server"}},
+	"theme":  {{name: "list", description: "list and select themes"}, {name: "install", description: "install a local theme"}},
 }
 
 func helpText() string {
