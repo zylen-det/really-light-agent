@@ -106,9 +106,9 @@ type Permission struct {
 }
 
 type sessionState struct {
-	mu                                            sync.Mutex
-	id, cwd, model, reasoning, leaf, turnID, text string
-	seq                                           uint64
+	mu                                                   sync.Mutex
+	id, cwd, model, reasoning, leaf, turnID, text, title string
+	seq                                                  uint64
 	// eventSeq is the frontend event cursor. Unlike seq (durable history
 	// entries), it also advances for transient streaming deltas, so persisted
 	// entries carry their event cursor explicitly for reconnect replay.
@@ -172,6 +172,7 @@ type sessionMeta struct {
 	Model             string            `json:"model"`
 	Reasoning         string            `json:"reasoning"`
 	PermissionMode    string            `json:"permissionMode,omitempty"`
+	Title             string            `json:"title,omitempty"`
 	Leaf              string            `json:"leaf"`
 	Seq               uint64            `json:"seq"`
 	EventSeq          uint64            `json:"eventSeq,omitempty"`
@@ -209,7 +210,7 @@ func New(root string, runner Runner) (*Manager, error) {
 		if b, er := os.ReadFile(filepath.Join(root, id, "session.json")); er == nil {
 			var meta sessionMeta
 			if json.Unmarshal(b, &meta) == nil {
-				s.cwd, s.model, s.reasoning = meta.CWD, meta.Model, meta.Reasoning
+				s.cwd, s.model, s.reasoning, s.title = meta.CWD, meta.Model, meta.Reasoning, meta.Title
 				if meta.PermissionMode == "ask" || meta.PermissionMode == "yolo" {
 					s.permissionMode = meta.PermissionMode
 				}
@@ -296,7 +297,7 @@ func (m *Manager) List(offset, limit int) ([]Snapshot, error) {
 		if info, err := os.Stat(filepath.Join(filepath.Dir(s.historyPath), "session.json")); err == nil {
 			snap.UpdatedAt = info.ModTime()
 		}
-		snap.Title = strings.Join(strings.Fields(firstPrompt(s.historyPath)), " ")
+		snap.Title = s.effectiveTitle()
 		out = append(out, snap)
 		s.mu.Unlock()
 	}
@@ -363,8 +364,15 @@ func (m *Manager) Get(id string) (Snapshot, error) {
 	if info, err := os.Stat(filepath.Join(filepath.Dir(s.historyPath), "session.json")); err == nil {
 		snapshot.UpdatedAt = info.ModTime()
 	}
-	snapshot.Title = strings.Join(strings.Fields(firstPrompt(s.historyPath)), " ")
+	snapshot.Title = s.effectiveTitle()
 	return snapshot, nil
+}
+
+func (s *sessionState) effectiveTitle() string {
+	if s.title != "" {
+		return s.title
+	}
+	return strings.Join(strings.Fields(firstPrompt(s.historyPath)), " ")
 }
 
 func (s *sessionState) snapshot() Snapshot {
@@ -471,7 +479,7 @@ func (s *sessionState) saveMeta() error {
 	if s.compactCountKnown {
 		compactCount = &s.compactCount
 	}
-	b, _ := json.Marshal(sessionMeta{ID: s.id, CWD: s.cwd, Model: s.model, Reasoning: s.reasoning, PermissionMode: s.permissionMode, Leaf: s.leaf, Seq: s.seq, EventSeq: s.eventSeq, Text: s.text, Seen: s.seen, Queued: qp, Steers: s.steers, Compact: s.forceCompact, CompactCount: compactCount, ContextUsage: s.contextUsage, ContextUsageKnown: s.contextUsageKnown})
+	b, _ := json.Marshal(sessionMeta{ID: s.id, CWD: s.cwd, Model: s.model, Reasoning: s.reasoning, PermissionMode: s.permissionMode, Title: s.title, Leaf: s.leaf, Seq: s.seq, EventSeq: s.eventSeq, Text: s.text, Seen: s.seen, Queued: qp, Steers: s.steers, Compact: s.forceCompact, CompactCount: compactCount, ContextUsage: s.contextUsage, ContextUsageKnown: s.contextUsageKnown})
 	p := filepath.Join(filepath.Dir(s.historyPath), "session.json")
 	tmp := p + ".tmp"
 	if e := os.WriteFile(tmp, append(b, '\n'), 0600); e != nil {
@@ -512,7 +520,7 @@ func (m *Manager) SubscribeWindow(id string, width, height int) (Snapshot, []Eve
 	n := s.nextSub
 	s.subs[n] = ch
 	snapshot := s.snapshot()
-	snapshot.Title = strings.Join(strings.Fields(firstPrompt(s.historyPath)), " ")
+	snapshot.Title = s.effectiveTitle()
 	return snapshot, events, ch, func() {
 		s.mu.Lock()
 		if current := s.subs[n]; current != nil {
@@ -1258,7 +1266,11 @@ func (m *Manager) ForkAt(id, leaf, cwd string) (Snapshot, error) {
 		src.mu.Unlock()
 		return Snapshot{}, e
 	}
-	sourceCWD, model, reasoning := src.cwd, src.model, src.reasoning
+	sourceCWD, model, reasoning, sourceTitle := src.cwd, src.model, src.reasoning, src.effectiveTitle()
+	if sourceTitle == "" {
+		sourceTitle = "(New conversation)"
+	}
+	forkTitle := sourceTitle + " - fork"
 	if leaf == "" {
 		leaf = src.leaf
 	}
@@ -1288,6 +1300,7 @@ func (m *Manager) ForkAt(id, leaf, cwd string) (Snapshot, error) {
 		return Snapshot{}, e
 	}
 	dst.mu.Lock()
+	dst.title = forkTitle
 	// Copied IDs are retained. Keep new generated IDs above the source's
 	// sequence so a branch with gaps cannot later create duplicate IDs.
 	dst.seq = maxSeq
@@ -1296,6 +1309,13 @@ func (m *Manager) ForkAt(id, leaf, cwd string) (Snapshot, error) {
 		if dst.writeErr != nil {
 			e = dst.writeErr
 			break
+		}
+	}
+	if e == nil && len(chain) == 0 {
+		if err := dst.ensureWritableLocked(); err != nil {
+			e = err
+		} else {
+			e = dst.saveMeta()
 		}
 	}
 	dst.mu.Unlock()

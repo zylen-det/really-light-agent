@@ -134,8 +134,10 @@ type Model struct {
 	client                Client
 	sessionID             string
 	sessionTitle          string
+	sessionFullTitle      string
 	sessionCWD            string
 	sessionLeaf           string
+	pendingForkNotice     string
 	events                []session.Event
 	input                 string
 	longEditor            *longTextEditor
@@ -303,9 +305,11 @@ type reconnectMsg struct {
 	epoch  uint64
 }
 type sessionMsg struct {
-	snapshot session.Snapshot
-	err      error
-	epoch    uint64
+	snapshot        session.Snapshot
+	err             error
+	epoch           uint64
+	forkedFromID    string
+	forkedFromTitle string
 }
 type sessionInfoMsg struct {
 	snapshot session.Snapshot
@@ -519,6 +523,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.reasoning = v.snapshot.Reasoning
 			m.permissionMode = normalizePermissionMode(v.snapshot.PermissionMode)
 			if v.snapshot.Title != "" {
+				m.sessionFullTitle = v.snapshot.Title
 				m.sessionTitle = clipText(v.snapshot.Title, 30)
 			}
 			return m, m.loadModelContext()
@@ -982,11 +987,16 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.applyEvent(e)
 		}
+		if v.replace && m.pendingForkNotice != "" {
+			m.appendSystemBlock(blockSystem, "fork-notice", m.pendingForkNotice, "")
+			m.pendingForkNotice = ""
+		}
 		if snapshot := v.snapshot; snapshot != nil {
 			m.compactCount = snapshot.CompactCount
 			m.applySnapshotContext(*snapshot)
 			m.sessionCWD, m.model, m.reasoning, m.permissionMode = snapshot.CWD, snapshot.Model, snapshot.Reasoning, normalizePermissionMode(snapshot.PermissionMode)
 			if snapshot.Title != "" {
+				m.sessionFullTitle = snapshot.Title
 				m.sessionTitle = clipText(snapshot.Title, 30)
 			}
 			if snapshot.Seq > m.after {
@@ -1102,6 +1112,8 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.historyGeneration++
 		m.sessionID = v.snapshot.ID
 		m.networkErrorRecorded = false
+		m.pendingForkNotice = ""
+		m.sessionFullTitle = v.snapshot.Title
 		m.sessionTitle = clipText(v.snapshot.Title, 30)
 		m.sessionCWD = v.snapshot.CWD
 		m.sessionLeaf = v.snapshot.Leaf
@@ -1120,6 +1132,15 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.events = nil
 		m.resetTranscript()
 		m.resetPast()
+		if v.forkedFromID != "" {
+			sourceName := v.forkedFromTitle
+			if sourceName == "" {
+				sourceName = "(New conversation)"
+			}
+			notice := fmt.Sprintf("forked from '%s' (%s)", sourceName, v.forkedFromID)
+			m.pendingForkNotice = notice
+			m.appendSystemBlock(blockSystem, "fork-notice", notice, "")
+		}
 		m.toolTimer = false
 		m.viewOffset = 0
 		m.scrolled = false
@@ -1193,6 +1214,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.after = 0
 		m.events = nil
 		m.sessionTitle = ""
+		m.sessionFullTitle = ""
 		m.sessionCWD = ""
 		m.model = ""
 		m.reasoning = ""
@@ -1219,6 +1241,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.jumptoDialog.close()
 		m.err = nil
 		m.herdrKey = ""
+		m.pendingForkNotice = ""
 		m.mu.Unlock()
 		if oldConn, ok := old.(ConnectionControls); ok {
 			_ = oldConn.Disconnect(context.Background())
@@ -2019,9 +2042,25 @@ func (m *Model) runSlashCommand(p string) tea.Cmd {
 	}
 	if method == "new" || method == "resume" || method == "fork" {
 		if sc, ok := client.(SessionControls); ok {
+			var sourceTitle, forkedFromID string
+			if method == "fork" && sessionID != "" {
+				forkedFromID = sessionID
+				m.mu.Lock()
+				sourceTitle = m.sessionFullTitle
+				if sourceTitle == "" {
+					sourceTitle = m.sessionTitle
+				}
+				m.mu.Unlock()
+			}
 			return func() tea.Msg {
 				s, e := sc.Session(context.Background(), sessionID, method, arg)
-				return sessionMsg{snapshot: s, err: e, epoch: epoch}
+				return sessionMsg{
+					snapshot:        s,
+					err:             e,
+					epoch:           epoch,
+					forkedFromID:    forkedFromID,
+					forkedFromTitle: sourceTitle,
+				}
 			}
 		}
 	}

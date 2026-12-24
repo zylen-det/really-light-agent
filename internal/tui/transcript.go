@@ -282,7 +282,9 @@ func (m *Model) applyMessage(e session.Event) {
 	case "user":
 		m.active = true
 		if m.sessionTitle == "" {
-			m.sessionTitle = clipText(strings.Join(strings.Fields(e.Text), " "), 30)
+			full := strings.Join(strings.Fields(e.Text), " ")
+			m.sessionFullTitle = full
+			m.sessionTitle = clipText(full, 30)
 		}
 		b := m.upsertBlock(messageIdentity(e, "user"), blockUser, e.TurnID)
 		if e.Timestamp != nil {
