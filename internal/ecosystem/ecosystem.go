@@ -1,5 +1,5 @@
-// Package ecosystem discovers skills and configured MCP descriptors without
-// eagerly starting external processes.
+// Package ecosystem discovers skills and manages trusted MCP server
+// connections and tool schemas.
 package ecosystem
 
 import (
@@ -8,12 +8,15 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"really-light-agent/internal/session"
@@ -25,7 +28,6 @@ type Item struct {
 	Kind        string          `json:"kind,omitempty"`
 	Name        string          `json:"name,omitempty"`
 	Description string          `json:"description,omitempty"`
-	URI         string          `json:"uri,omitempty"`
 	Schema      json.RawMessage `json:"schema,omitempty"`
 }
 type MCPServer struct {
@@ -35,20 +37,34 @@ type MCPServer struct {
 	URL       string            `json:"url,omitempty"`
 	Trusted   bool              `json:"trusted"`
 	Env       map[string]string `json:"env,omitempty"`
+	Headers   map[string]string `json:"headers,omitempty"`
 }
+
+// ServerTools holds the discovered MCP tools for a single enabled server.
+type ServerTools struct {
+	Server string
+	Tools  []*mcp.Tool
+}
+
 type Manager struct {
-	root    string
-	home    string
-	noHome  bool // suppress the implicit ~/.agents/skills scan (tests/hermetic setups)
-	skills  []string
-	mcp     []MCPServer
-	mu      sync.Mutex
-	clients map[string]*mcp.ClientSession
+	root      string
+	home      string
+	noHome    bool // suppress the implicit ~/.agents/skills scan (tests/hermetic setups)
+	skills    []string
+	mcp       []MCPServer
+	mu        sync.Mutex
+	clients   map[string]*mcp.ClientSession
+	toolCache map[string][]*mcp.Tool
 }
 
 func New(root string) *Manager {
 	home, _ := os.UserHomeDir()
-	return &Manager{root: root, home: home, clients: make(map[string]*mcp.ClientSession)}
+	return &Manager{
+		root:      root,
+		home:      home,
+		clients:   make(map[string]*mcp.ClientSession),
+		toolCache: make(map[string][]*mcp.Tool),
+	}
 }
 
 // SetHome overrides the home directory used for the implicit ~/.agents/skills
@@ -100,137 +116,211 @@ func copyDir(src, dst string) error {
 	})
 }
 
-func (m *Manager) CallMCP(ctx context.Context, req session.Request, server, tool string, args map[string]any) (string, error) {
-	if req.Authorize == nil {
-		return "", errors.New("authorization required")
-	}
-	ok, e := req.Authorize(ctx, "mcp.call", fmt.Sprintf("MCP %s tool %s args %v", server, tool, args))
-	if e != nil || !ok {
-		if e != nil {
-			return "", e
-		}
-		return "", session.ErrPermissionDenied
-	}
-	var cfg *MCPServer
+func (m *Manager) findTrustedEnabledMCP(server string) (*MCPServer, error) {
 	managed, err := m.loadManaged()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	servers := append(append([]MCPServer{}, m.mcp...), managed.MCP...)
-	for i := range servers {
-		if servers[i].Name == server {
-			cfg = &servers[i]
-			break
+	if managed.Disabled["mcp:"+server] {
+		return nil, errors.New("untrusted or unknown MCP server")
+	}
+	for i := range m.mcp {
+		if m.mcp[i].Name == server && m.mcp[i].Trusted {
+			s := m.mcp[i]
+			return &s, nil
 		}
 	}
-	if cfg == nil || !cfg.Trusted || !m.enabled("mcp", server) {
-		return "", errors.New("untrusted or unknown MCP server")
-	}
-	key := req.SessionID + "\x00" + server
-	m.mu.Lock()
-	cs := m.clients[key]
-	m.mu.Unlock()
-	if cs == nil {
-		var tr mcp.Transport
-		if cfg.Command != "" {
-			parts := strings.Fields(cfg.Command)
-			if len(parts) == 0 {
-				return "", errors.New("empty MCP command")
-			}
-			cmd := exec.Command(parts[0], parts[1:]...)
-			if cfg.Env != nil {
-				cmd.Env = os.Environ()
-				for k, v := range cfg.Env {
-					cmd.Env = append(cmd.Env, k+"="+v)
-				}
-			}
-			tr = &mcp.CommandTransport{Command: cmd, MaxLineLength: 2 * 1024 * 1024}
-		} else {
-			u, e := safeMCPURL(cfg.URL)
-			if e != nil {
-				return "", e
-			}
-			tr = &mcp.StreamableClientTransport{Endpoint: u}
-		}
-		cs, e = mcp.NewClient(&mcp.Implementation{Name: "really-light-agent", Version: "0.1"}, nil).Connect(ctx, tr, nil)
-		if e != nil {
-			return "", e
-		}
-		if _, e = cs.ListTools(ctx, nil); e != nil {
-			cs.Close()
-			return "", e
-		}
-		m.mu.Lock()
-		m.clients[key] = cs
-		m.mu.Unlock()
-	}
-	r, e := cs.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
-	if e != nil {
-		return "", e
-	}
-	var out strings.Builder
-	for _, c := range r.Content {
-		if t, ok := c.(*mcp.TextContent); ok {
-			out.WriteString(t.Text)
+	for i := range managed.MCP {
+		if managed.MCP[i].Name == server && managed.MCP[i].Trusted {
+			s := managed.MCP[i]
+			return &s, nil
 		}
 	}
-	return out.String(), nil
+	return nil, errors.New("untrusted or unknown MCP server")
 }
 
-// ListMCPTools performs lazy discovery and exposes provider schemas through
-// the same trust/authorization boundary as calls.
-func (m *Manager) ListMCPTools(ctx context.Context, req session.Request, server string) ([]Item, error) {
+// CallMCP invokes a tool on a trusted, enabled MCP server after authorization.
+func (m *Manager) CallMCP(ctx context.Context, req session.Request, server, tool string, args map[string]any) (*mcp.CallToolResult, error) {
 	if req.Authorize == nil {
 		return nil, errors.New("authorization required")
 	}
-	ok, e := req.Authorize(ctx, "mcp.discover", "List tools for MCP server "+server)
+	argsBlob, _ := json.Marshal(args)
+	if len(argsBlob) == 0 {
+		argsBlob = []byte("{}")
+	}
+	ok, e := req.Authorize(ctx, "mcp.call", fmt.Sprintf("MCP %s tool %s args %s", server, tool, string(argsBlob)))
 	if e != nil || !ok {
 		if e != nil {
 			return nil, e
 		}
 		return nil, session.ErrPermissionDenied
 	}
-	var cfg *MCPServer
-	managed, err := m.loadManaged()
+	cfg, err := m.findTrustedEnabledMCP(server)
 	if err != nil {
 		return nil, err
 	}
-	servers := append(append([]MCPServer{}, m.mcp...), managed.MCP...)
-	for i := range servers {
-		if servers[i].Name == server {
-			cfg = &servers[i]
-			break
-		}
+	cs, _, err := m.ensureMCP(ctx, req.SessionID, server, cfg)
+	if err != nil {
+		return nil, err
 	}
-	if cfg == nil || !cfg.Trusted || !m.enabled("mcp", server) {
-		return nil, errors.New("untrusted or unknown MCP server")
-	}
-	key := req.SessionID + "\x00" + server
-	m.mu.Lock()
-	cs := m.clients[key]
-	m.mu.Unlock()
-	if cs == nil {
-		cs, e = m.connectMCP(ctx, server, cfg, key)
-		if e != nil {
-			return nil, e
-		}
-	}
-	r, e := cs.ListTools(ctx, nil)
-	if e != nil {
-		return nil, e
-	}
-	out := make([]Item, 0, len(r.Tools))
-	for _, t := range r.Tools {
-		schema, _ := json.Marshal(t.InputSchema)
-		out = append(out, Item{Kind: "mcpTool", Name: t.Name, Description: t.Description, URI: "xd://mcp/" + server + "/" + t.Name, Schema: schema})
-	}
-	return out, nil
+	return cs.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
 }
 
-func (m *Manager) connectMCP(ctx context.Context, server string, cfg *MCPServer, key string) (*mcp.ClientSession, error) {
+// EnabledMCPTools returns the discovered tools for every trusted and enabled
+// MCP server, spawning connections and paginating ListTools on first access
+// and caching the results per session until toggled or closed. Failures on an
+// individual server are returned as warnings rather than blocking other servers.
+func (m *Manager) EnabledMCPTools(ctx context.Context, sessionID string) ([]ServerTools, []string, error) {
+	managed, err := m.loadManaged()
+	if err != nil {
+		return nil, nil, err
+	}
+	seen := make(map[string]bool)
+	var enabled []MCPServer
+	for _, s := range append(append([]MCPServer{}, m.mcp...), managed.MCP...) {
+		if !s.Trusted || managed.Disabled["mcp:"+s.Name] || seen[s.Name] {
+			continue
+		}
+		seen[s.Name] = true
+		enabled = append(enabled, s)
+	}
+	sort.Slice(enabled, func(i, j int) bool { return enabled[i].Name < enabled[j].Name })
+
+	out := make([]ServerTools, 0, len(enabled))
+	var warnings []string
+	for i := range enabled {
+		srv := enabled[i]
+		_, tools, err := m.ensureMCP(ctx, sessionID, srv.Name, &srv)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("MCP server %q failed to load tools: %v", srv.Name, err))
+			continue
+		}
+		out = append(out, ServerTools{Server: srv.Name, Tools: tools})
+	}
+	return out, warnings, nil
+}
+
+// RefreshMCP invalidates cached schemas for server in sessionID and, if the
+// server is trusted and enabled, eagerly connects and lists its tools.
+func (m *Manager) RefreshMCP(ctx context.Context, sessionID, server string) error {
+	m.invalidateMCP(server)
+	cfg, err := m.findTrustedEnabledMCP(server)
+	if err != nil {
+		return nil
+	}
+	_, _, err = m.ensureMCP(ctx, sessionID, server, cfg)
+	return err
+}
+
+func (m *Manager) invalidateMCP(server string) {
+	suffix := "\x00" + server
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for key, client := range m.clients {
+		if strings.HasSuffix(key, suffix) {
+			_ = client.Close()
+			delete(m.clients, key)
+		}
+	}
+	for key := range m.toolCache {
+		if strings.HasSuffix(key, suffix) {
+			delete(m.toolCache, key)
+		}
+	}
+}
+
+func (m *Manager) ensureMCP(ctx context.Context, sessionID, server string, cfg *MCPServer) (*mcp.ClientSession, []*mcp.Tool, error) {
+	key := sessionID + "\x00" + server
+	m.mu.Lock()
+	cs := m.clients[key]
+	tools, hasTools := m.toolCache[key]
+	m.mu.Unlock()
+	if cs != nil && hasTools {
+		return cs, tools, nil
+	}
+	if cs == nil {
+		var err error
+		cs, err = m.connectMCP(ctx, cfg)
+		if err != nil {
+			return nil, nil, err
+		}
+		tools, err = listAllTools(ctx, cs)
+		if err != nil {
+			_ = cs.Close()
+			return nil, nil, err
+		}
+		m.mu.Lock()
+		if existing := m.clients[key]; existing != nil {
+			existingTools, ok := m.toolCache[key]
+			m.mu.Unlock()
+			_ = cs.Close()
+			if ok {
+				return existing, existingTools, nil
+			}
+			return existing, tools, nil
+		}
+		m.clients[key] = cs
+		m.toolCache[key] = tools
+		m.mu.Unlock()
+		return cs, tools, nil
+	}
+	tools, err := listAllTools(ctx, cs)
+	if err != nil {
+		return nil, nil, err
+	}
+	m.mu.Lock()
+	m.toolCache[key] = tools
+	m.mu.Unlock()
+	return cs, tools, nil
+}
+
+func listAllTools(ctx context.Context, cs *mcp.ClientSession) ([]*mcp.Tool, error) {
+	var all []*mcp.Tool
+	var cursor string
+	seenCursors := make(map[string]bool)
+	for {
+		var params *mcp.ListToolsParams
+		if cursor != "" {
+			params = &mcp.ListToolsParams{Cursor: cursor}
+		}
+		res, err := cs.ListTools(ctx, params)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, res.Tools...)
+		if res.NextCursor == "" || seenCursors[res.NextCursor] {
+			break
+		}
+		seenCursors[res.NextCursor] = true
+		cursor = res.NextCursor
+	}
+	return all, nil
+}
+
+type headerRoundTripper struct {
+	base    http.RoundTripper
+	headers map[string]string
+}
+
+func (h *headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	for k, v := range h.headers {
+		clone.Header.Set(k, v)
+	}
+	base := h.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(clone)
+}
+
+func (m *Manager) connectMCP(ctx context.Context, cfg *MCPServer) (*mcp.ClientSession, error) {
 	var tr mcp.Transport
 	if cfg.Command != "" {
-		parts := strings.Fields(cfg.Command)
+		parts, err := splitCommandArgs(cfg.Command)
+		if err != nil {
+			return nil, err
+		}
 		if len(parts) == 0 {
 			return nil, errors.New("empty MCP command")
 		}
@@ -247,16 +337,71 @@ func (m *Manager) connectMCP(ctx context.Context, server string, cfg *MCPServer,
 		if e != nil {
 			return nil, e
 		}
-		tr = &mcp.StreamableClientTransport{Endpoint: u}
+		st := &mcp.StreamableClientTransport{Endpoint: u}
+		if len(cfg.Headers) > 0 {
+			st.HTTPClient = &http.Client{Transport: &headerRoundTripper{headers: cfg.Headers}}
+		}
+		tr = st
 	}
-	cs, e := mcp.NewClient(&mcp.Implementation{Name: "really-light-agent", Version: "0.1"}, nil).Connect(ctx, tr, nil)
-	if e != nil {
-		return nil, e
+	return mcp.NewClient(&mcp.Implementation{Name: "really-light-agent", Version: "0.1"}, nil).Connect(ctx, tr, nil)
+}
+
+// splitCommandArgs splits a shell-style command string into argv tokens,
+// respecting single quotes, double quotes, and backslash escapes.
+func splitCommandArgs(command string) ([]string, error) {
+	var args []string
+	var cur strings.Builder
+	inToken := false
+	var quote rune
+	escaped := false
+
+	for _, r := range command {
+		if escaped {
+			cur.WriteRune(r)
+			escaped = false
+			inToken = true
+			continue
+		}
+		if quote != 0 {
+			if r == '\\' && quote == '"' {
+				escaped = true
+				continue
+			}
+			if r == quote {
+				quote = 0
+				continue
+			}
+			cur.WriteRune(r)
+			continue
+		}
+		switch {
+		case r == '\\':
+			escaped = true
+			inToken = true
+		case r == '\'' || r == '"':
+			quote = r
+			inToken = true
+		case unicode.IsSpace(r):
+			if inToken {
+				args = append(args, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+		default:
+			cur.WriteRune(r)
+			inToken = true
+		}
 	}
-	m.mu.Lock()
-	m.clients[key] = cs
-	m.mu.Unlock()
-	return cs, nil
+	if escaped {
+		return nil, errors.New("unterminated escape in MCP command")
+	}
+	if quote != 0 {
+		return nil, errors.New("unterminated quote in MCP command")
+	}
+	if inToken {
+		args = append(args, cur.String())
+	}
+	return args, nil
 }
 func safeMCPURL(raw string) (string, error) {
 	u, e := url.Parse(raw)
@@ -275,6 +420,9 @@ func (m *Manager) Close() error {
 			first = e
 		}
 		delete(m.clients, k)
+	}
+	for k := range m.toolCache {
+		delete(m.toolCache, k)
 	}
 	return first
 }
@@ -295,11 +443,9 @@ func (m *Manager) Discover(ctx context.Context, req session.Request) ([]Item, er
 			if err != nil {
 				continue
 			}
-			// The directory name is the canonical skill identity: it is what
-			// the xd:// URI, Read, and the managed list all use. The
-			// frontmatter name may differ; showing it here would make the
-			// discover list disagree with every other surface.
-			out = append(out, Item{Kind: "skill", Name: e.Name(), Description: desc, URI: "xd://skills/" + e.Name()})
+			// The directory name is the canonical skill identity that
+			// SkillContent and the managed list both use.
+			out = append(out, Item{Kind: "skill", Name: e.Name(), Description: desc})
 		}
 	}
 	cfg, err := m.loadManaged()
@@ -308,63 +454,15 @@ func (m *Manager) Discover(ctx context.Context, req session.Request) ([]Item, er
 	}
 	for _, s := range append(append([]MCPServer{}, m.mcp...), cfg.MCP...) {
 		if s.Trusted {
-			out = append(out, Item{Kind: "mcp", Name: s.Name, Description: s.Transport, URI: "xd://mcp/" + s.Name})
+			out = append(out, Item{Kind: "mcp", Name: s.Name, Description: s.Transport})
 		}
 	}
 	return out, nil
 }
 
-func (m *Manager) Read(ctx context.Context, req session.Request, uri string) ([]byte, error) {
-	if req.Authorize == nil {
-		return nil, errors.New("authorization required")
-	}
-	ok, e := req.Authorize(ctx, "ecosystem.read", uri)
-	if e != nil || !ok {
-		if e != nil {
-			return nil, e
-		}
-		return nil, session.ErrPermissionDenied
-	}
-	parts := strings.Split(strings.TrimPrefix(uri, "xd://"), "/")
-	if len(parts) < 2 {
-		return nil, fmt.Errorf("invalid xd URI")
-	}
-	switch parts[0] {
-	case "skills":
-		if !m.enabled("skill", parts[1]) {
-			return nil, os.ErrNotExist
-		}
-		base := m.skillDir(parts[1])
-		if base == "" {
-			return nil, os.ErrNotExist
-		}
-		p := filepath.Join(base, "SKILL.md")
-		return bounded(p)
-	case "mcp":
-		if len(parts) >= 3 {
-			xs, e := m.ListMCPTools(ctx, req, parts[1])
-			if e != nil {
-				return nil, e
-			}
-			for _, x := range xs {
-				if x.Name == parts[2] {
-					return json.Marshal(x)
-				}
-			}
-		} else {
-			xs, e := m.ListMCPTools(ctx, req, parts[1])
-			if e != nil {
-				return nil, e
-			}
-			return json.Marshal(xs)
-		}
-	}
-	return nil, os.ErrNotExist
-}
 // SkillContent returns the bounded SKILL.md content of an enabled skill,
-// addressed by its canonical directory name (the xd://skills/<name>
-// identity). It is the internal read path used to expand @skill references
-// in prompts; disabled and unknown skills report false.
+// addressed by its canonical directory name. It is the internal read path used
+// to expand @skill references in prompts; disabled and unknown skills report false.
 func (m *Manager) SkillContent(name string) (string, bool) {
 	if !m.enabled("skill", name) {
 		return "", false

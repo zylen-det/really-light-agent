@@ -53,11 +53,12 @@ func TestCallMCPStdioRequiresApprovalAndCalls(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if out != "x" {
-		t.Fatalf("output=%q", out)
+	if len(out.Content) == 0 || out.Content[0].(*mcp.TextContent).Text != "x" {
+		t.Fatalf("output=%+v", out)
 	}
-	if b, e := m.Read(ctx, req, "xd://mcp/fixture"); e != nil || !strings.Contains(string(b), "echo") {
-		t.Fatalf("schema read=%s err=%v", b, e)
+	servers, warnings, e := m.EnabledMCPTools(ctx, req.SessionID)
+	if e != nil || len(warnings) != 0 || len(servers) != 1 || len(servers[0].Tools) != 1 || servers[0].Tools[0].Name != "echo" {
+		t.Fatalf("EnabledMCPTools=%+v warnings=%v err=%v", servers, warnings, e)
 	}
 	if e = m.Close(); e != nil {
 		t.Fatal(e)
@@ -90,9 +91,8 @@ func TestGlobalSkillDisablePersistsAndBlocksRead(t *testing.T) {
 	if len(items) != 1 || items[0].Enabled {
 		t.Fatalf("persisted items: %+v", items)
 	}
-	req := session.Request{SessionID: "other", Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}
-	if _, err := m.Read(context.Background(), req, "xd://skills/example"); err == nil {
-		t.Fatal("disabled skill remains readable")
+	if _, ok := m.SkillContent("example"); ok {
+		t.Fatal("disabled skill remains accessible via SkillContent")
 	}
 }
 

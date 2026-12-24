@@ -72,6 +72,7 @@ type Request struct {
 	DrainSteer                               func() []string
 	Authorize                                func(context.Context, string, string) (bool, error)
 	ReadRevision                             func(path, revision string, start, end int) bool
+	Warn                                     func(string)
 }
 
 type Runner interface {
@@ -106,9 +107,9 @@ type Permission struct {
 }
 
 type sessionState struct {
-	mu                                                   sync.Mutex
+	mu                                            sync.Mutex
 	id, cwd, model, reasoning, leaf, turnID, text, title string
-	seq                                                  uint64
+	seq                                           uint64
 	// eventSeq is the frontend event cursor. Unlike seq (durable history
 	// entries), it also advances for transient streaming deltas, so persisted
 	// entries carry their event cursor explicitly for reconnect replay.

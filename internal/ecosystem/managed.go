@@ -79,11 +79,7 @@ func (m *Manager) ManagedList(ctx context.Context, kind string) ([]ManagedItem, 
 	var out []ManagedItem
 	for _, i := range items {
 		if i.Kind == kind {
-			name := i.Name
-			if i.Kind == "skill" {
-				name = strings.TrimPrefix(i.URI, "xd://skills/")
-			}
-			out = append(out, ManagedItem{Kind: i.Kind, Name: name, Description: i.Description, Enabled: !c.Disabled[i.Kind+":"+name]})
+			out = append(out, ManagedItem{Kind: i.Kind, Name: i.Name, Description: i.Description, Enabled: !c.Disabled[i.Kind+":"+i.Name]})
 		}
 	}
 	return out, nil
@@ -117,11 +113,19 @@ func (m *Manager) SetEnabled(kind, name string, enabled bool) error {
 	if err = m.saveManaged(c); err != nil {
 		return err
 	}
-	if kind == "mcp" && !enabled {
-		for key, client := range m.clients {
-			if strings.HasSuffix(key, "\x00"+name) {
-				_ = client.Close()
-				delete(m.clients, key)
+	if kind == "mcp" {
+		suffix := "\x00" + name
+		for key := range m.toolCache {
+			if strings.HasSuffix(key, suffix) {
+				delete(m.toolCache, key)
+			}
+		}
+		if !enabled {
+			for key, client := range m.clients {
+				if strings.HasSuffix(key, suffix) {
+					_ = client.Close()
+					delete(m.clients, key)
+				}
 			}
 		}
 	}
@@ -132,10 +136,10 @@ func (m *Manager) InstallSkill(source, name string) error {
 		return errors.New("skill source must be an absolute directory")
 	}
 	if name == "" {
-		// Default to the SKILL.md frontmatter name so the install directory,
-		// the xd:// URI, and every list surface agree on one identity. Fall
-		// back to the source directory's base name when the frontmatter name
-		// is missing or unusable as a directory name.
+		// Default to the SKILL.md frontmatter name so the install directory
+		// and every list surface agree on one identity. Fall back to the
+		// source directory's base name when the frontmatter name is missing
+		// or unusable as a directory name.
 		if fm, _, e := metadata(filepath.Join(source, "SKILL.md")); e == nil && validName(fm) {
 			name = fm
 		} else {

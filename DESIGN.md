@@ -77,7 +77,7 @@ Credential storage 與一般 config/history 分離，使用受保護的本地儲
 
 ## 7. Native Tools 與 Tool Calling
 
-基本工具為 read、edit、write、grep、glob、command。使用成熟實作與 ripgrep 等現有高效工具，不重新發明 shell 或搜尋引擎。以 native function calling 為基礎，參考 OMP 的 `xd://` virtual device discovery：基本工具直接暴露，其他工具按需 discovery，透過 read 取得工具資訊/schema、write 依規格呼叫；不引入 Code Mode/JS orchestration runtime 或 BM25 discovery 作為額外方案。具體 URI、schema 與呼叫格式依實際 OMP 版本核對，不憑空發明相容性。
+基本工具為 read、edit、write、grep、glob、command。使用成熟實作與 ripgrep 等現有高效工具，不重新發明 shell 或搜尋引擎。以 native function calling 為基礎：基本工具直接暴露，已啟用的 MCP server 工具於啟用或 Session 啟動時透過 `ListTools` 取得 schema 並以 `mcp__<server>__<tool>` 原生注入模型工具清單（取代早期曾規劃的 `xd://` virtual device discovery）；不引入 Code Mode/JS orchestration runtime 或 BM25 discovery 作為額外方案。Skills 透過 `@skill` prompt-time expansion 與 `/skill` 管理使用。
 
 ### File tools
 
@@ -101,7 +101,7 @@ Web search 採統一 provider interface，支援 Exa、TinyFish、自訂 provide
 
 採 Agent Skills（SKILL.md metadata → instructions → resources）與 MCP；優先採用既有規格與官方 Go MCP SDK（modelcontextprotocol/go-sdk），核對 stdio、Streamable HTTP 及必要的相容 transport/auth 支援。Skills 可使用相容的 global/project 路徑（例如 ~/.agents/skills/、.agents/skills/），先載入 metadata，需要時才讀取完整內容與資源。
 
-MCP startup 只載入設定；首次 discovery 或 call 才連線/啟動，避免多 Session 開啟時產生大量無用 MCP 子程序。已建立連線依 server state 與安全性重用，保持專案/Session 隔離；discovery 參考 OMP virtual devices。專案提供的配置與可執行內容需先取得信任/授權。
+MCP startup 載入設定；已啟用的 trusted server 於啟用或 Session 啟動時連線、分頁取得 `ListTools` schema 並快取，停用時關閉連線並從模型工具注入移除。已建立連線依 server state 與安全性重用，保持專案/Session 隔離。專案提供的配置與可執行內容需先取得信任/授權，MCP tool 呼叫在 ask mode 下統一經過使用者授權。
 
 目前不提供 plugin 系統或 native plugin hook runtime。
 
@@ -154,7 +154,7 @@ Headless CLI 為一等使用方式：支援直接傳入 prompt、結構化輸出
 | [Catwalk](https://github.com/charmbracelet/catwalk) | Provider/model metadata |
 | [Codex](https://github.com/openai/codex) | Queue/Steer、工具排程、command output、極簡互動 UI |
 | [Pi](https://github.com/earendil-works/pi) | Session Tree JSONL、branch/fork、Compaction |
-| [Oh My Pi](https://github.com/can1357/oh-my-pi) | Hashline、revision-aware tools 相關參考、xd:// discovery、cache-aware pruning |
+| [Oh My Pi](https://github.com/can1357/oh-my-pi) | Hashline、revision-aware tools 相關參考、cache-aware pruning |
 | [OpenCode](https://github.com/anomalyco/opencode) | BYOK 與 provider/model 選擇體驗 |
 | [ACP](https://github.com/agentclientprotocol/agent-client-protocol) | 官方 schema、protocol 語義、版本與 extensions |
 | [ACP TCK](https://github.com/agentclientprotocol/acp-tck) | 協議相容性測試（依可用版本） |

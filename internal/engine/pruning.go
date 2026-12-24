@@ -59,7 +59,7 @@ func protectedCall(c fantasy.ToolCallPart) bool {
 	case "read":
 		var v struct{ Path string }
 		_ = json.Unmarshal([]byte(c.Input), &v)
-		return strings.HasPrefix(v.Path, "skill://") || strings.HasPrefix(v.Path, "xd://skills/")
+		return strings.HasPrefix(v.Path, "skill://")
 	}
 	return false
 }

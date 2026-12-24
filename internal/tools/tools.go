@@ -27,6 +27,7 @@ type Set struct {
 	root          string
 	mu            sync.Mutex
 	browsers      map[string]*browserState
+	warned        map[string]map[string]bool
 	eco           *ecosystem.Manager
 	searchAdapter SearchAdapter
 }
@@ -115,11 +116,7 @@ func (s *Set) Discover(ctx context.Context, req session.Request) ([]ecosystem.It
 	}
 	out := items[:0]
 	for _, item := range items {
-		name := item.Name
-		if item.Kind == "skill" {
-			name = strings.TrimPrefix(item.URI, "xd://skills/")
-		}
-		if enabled, ok := managed[item.Kind+":"+name]; !ok || enabled {
+		if enabled, ok := managed[item.Kind+":"+item.Name]; !ok || enabled {
 			out = append(out, item)
 		}
 	}
@@ -130,6 +127,11 @@ func (s *Set) ManagedList(ctx context.Context, kind string) ([]ecosystem.Managed
 	return s.eco.ManagedList(ctx, kind)
 }
 func (s *Set) SetEcosystemEnabled(kind, name string, enabled bool) error {
+	if kind == "mcp" {
+		s.mu.Lock()
+		s.warned = nil
+		s.mu.Unlock()
+	}
 	return s.eco.SetEnabled(kind, name, enabled)
 }
 
@@ -142,6 +144,12 @@ func (s *Set) SetHome(home string) {
 }
 func (s *Set) InstallSkill(source, name string) error       { return s.eco.InstallSkill(source, name) }
 func (s *Set) RegisterMCP(server ecosystem.MCPServer) error { return s.eco.RegisterMCP(server) }
+func (s *Set) RefreshMCP(ctx context.Context, sessionID, name string) error {
+	if s == nil || s.eco == nil {
+		return nil
+	}
+	return s.eco.RefreshMCP(ctx, sessionID, name)
+}
 
 type pathInput struct {
 	Path       string `json:"path"`
@@ -172,7 +180,7 @@ type commandInput struct {
 	Command string `json:"command"`
 }
 
-func (s *Set) Tools(_ context.Context, req session.Request) ([]fantasy.AgentTool, error) {
+func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTool, error) {
 	base := s.root
 	if req.CWD != "" {
 		base = req.CWD
@@ -192,13 +200,6 @@ func (s *Set) Tools(_ context.Context, req session.Request) ([]fantasy.AgentTool
 		return nil
 	}
 	read := fantasy.NewAgentTool("read", "Read a UTF-8 file inside the session workspace; output starts with [path#revision] followed by numbered lines", func(ctx context.Context, in pathInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
-		if strings.HasPrefix(in.Path, "xd://") {
-			b, e := s.eco.Read(ctx, req, in.Path)
-			if e != nil {
-				return fantasy.NewTextErrorResponse(e.Error()), nil
-			}
-			return fantasy.NewTextResponse(string(b)), nil
-		}
 		p, e := work.path(in.Path)
 		if e != nil && e.Error() != "exit status 1" {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
@@ -244,21 +245,6 @@ func (s *Set) Tools(_ context.Context, req session.Request) ([]fantasy.AgentTool
 		return fantasy.NewTextResponse(formatReadRange(lines, in.Path, tag, start, end)), nil
 	})
 	write := fantasy.NewAgentTool("write", "Write a UTF-8 file inside the session workspace", func(ctx context.Context, in writeInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
-		if strings.HasPrefix(in.Path, "xd://") {
-			parts := strings.Split(strings.TrimPrefix(in.Path, "xd://mcp/"), "/")
-			if strings.HasPrefix(in.Path, "xd://mcp/") && len(parts) >= 2 {
-				var args map[string]any
-				if e := json.Unmarshal([]byte(in.Content), &args); e != nil {
-					return fantasy.NewTextErrorResponse(e.Error()), nil
-				}
-				out, e := s.eco.CallMCP(ctx, req, parts[0], parts[1], args)
-				if e != nil {
-					return fantasy.NewTextErrorResponse(e.Error()), nil
-				}
-				return fantasy.NewTextResponse(out), nil
-			}
-			return fantasy.NewTextErrorResponse("xd resources are read-only; use an MCP tool for writes"), nil
-		}
 		if e := guard(ctx, "write "+in.Path); e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
@@ -405,7 +391,13 @@ func (s *Set) Tools(_ context.Context, req session.Request) ([]fantasy.AgentTool
 			parallel(x)
 		}
 	}
-	return append([]fantasy.AgentTool{read, write, edit, grep, glob, command}, extra...), nil
+	all := append([]fantasy.AgentTool{read, write, edit, grep, glob, command}, extra...)
+	usedNames := make(map[string]bool, len(all))
+	for _, t := range all {
+		usedNames[t.Info().Name] = true
+	}
+	all = append(all, s.mcpTools(ctx, req, usedNames)...)
+	return all, nil
 }
 
 // rewriteCommand uses an installed RTK as an optional command optimizer.

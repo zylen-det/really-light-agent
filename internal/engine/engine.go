@@ -893,6 +893,11 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 	}
 	compaction.initialSeqs = msgSeqs
 	if r.tools != nil {
+		if req.Warn == nil {
+			req.Warn = func(msg string) {
+				emit(session.Event{Type: "status", Text: msg})
+			}
+		}
 		ts, e := r.tools(ctx, req)
 		if e != nil {
 			return e

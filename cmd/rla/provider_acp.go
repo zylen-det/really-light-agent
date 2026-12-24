@@ -283,6 +283,9 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 		switch x.Action {
 		case "toggle":
 			err = p.toolset.SetEcosystemEnabled(x.Kind, x.Name, x.Enabled)
+			if err == nil && x.Kind == "mcp" && x.Enabled {
+				_ = p.toolset.RefreshMCP(ctx, x.SessionID, x.Name)
+			}
 		case "install":
 			if x.Kind != "skill" {
 				return nil, &acp.Error{Code: acp.InvalidParams, Message: "install supports skills only"}
@@ -299,6 +302,9 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 				server.URL = x.Source
 			}
 			err = p.toolset.RegisterMCP(server)
+			if err == nil {
+				_ = p.toolset.RefreshMCP(ctx, x.SessionID, x.Name)
+			}
 		default:
 			return nil, &acp.Error{Code: acp.InvalidParams, Message: "unknown ecosystem action"}
 		}
