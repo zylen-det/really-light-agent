@@ -1004,7 +1004,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if item.Enabled {
 				state = "on"
 			}
-			d.items = append(d.items, jumptoMessage{id: item.Name, parent: state, role: "[" + state + "]", text: item.Name + " " + item.Description})
+			d.items = append(d.items, jumptoMessage{id: item.Name, parent: state, role: "[" + state + "]", text: item.Name + " " + item.Description, description: item.Description})
 		}
 		return m, nil
 	case jumptoListMsg:

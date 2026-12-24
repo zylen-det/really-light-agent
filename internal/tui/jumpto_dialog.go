@@ -17,12 +17,13 @@ import (
 // Seq identifies the transcript message; text is the preview shown in the
 // dialog and also the filter haystack.
 type jumptoMessage struct {
-	seq        uint64
-	id, parent string
-	role       string
-	text       string
-	treePrefix string
-	active     bool
+	seq         uint64
+	id, parent  string
+	role        string
+	text        string
+	description string
+	treePrefix  string
+	active      bool
 }
 
 type jumptoDialog struct {
@@ -222,7 +223,21 @@ func (d *jumptoDialog) lines(width, height int) []string {
 			}
 			label := fmt.Sprintf("%s#%*d  %-10s %s", marker, seqWidth, item.seq, item.role+":", strings.Join(strings.Fields(sanitize(item.text)), " "))
 			if d.ecosystem != "" {
-				label = fmt.Sprintf("%s%-12s %s", marker, item.role, item.text)
+				if d.ecosystem == "confirm" {
+					label = fmt.Sprintf("%s%-12s %s", marker, item.role, item.text)
+				} else {
+					head := fmt.Sprintf("%s%-12s %s", marker, item.role, item.id)
+					if i == d.selected {
+						head = paletteSelectedStyle.Render(head)
+					}
+					if desc := strings.Join(strings.Fields(sanitize(item.description)), " "); desc != "" {
+						label = head + "  " + mutedStyle.Render(desc)
+					} else {
+						label = head
+					}
+					lines = append(lines, line(label))
+					continue
+				}
 			}
 			if d.settings {
 				label = fmt.Sprintf("%s%-18s %s", marker, item.role, item.text)
