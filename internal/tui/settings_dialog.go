@@ -26,7 +26,7 @@ func (m *Model) openSettingsDialog() tea.Cmd {
 		{id: "cwd", role: "Working directory", text: value(m.sessionCWD) + " (read-only)"},
 		{id: "model", role: "Model", text: value(m.model)},
 		{id: "reasoning", role: "Reasoning", text: value(m.reasoning)},
-		{id: "permission", role: "Permission", text: value(m.permissionMode)},
+		{id: "permission", role: "Permission", text: value(normalizePermissionMode(m.permissionMode))},
 		{id: "system-context", role: "System context", text: "global (editable)"},
 	}
 	return nil

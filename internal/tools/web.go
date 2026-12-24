@@ -48,7 +48,7 @@ func webTools(req session.Request, browser *browserState, adapter SearchAdapter,
 			return e
 		}
 		if !ok {
-			return fmt.Errorf("permission denied")
+			return session.ErrPermissionDenied
 		}
 		return nil
 	}

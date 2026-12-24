@@ -15,10 +15,11 @@ import (
 )
 
 type fakeClient struct {
-	ch         chan session.Event
-	subs       int
-	permission bool
-	prompts    []string
+	ch              chan session.Event
+	subs            int
+	permission      bool
+	permissionAllow bool
+	prompts         []string
 }
 
 type slashFake struct {
@@ -40,8 +41,9 @@ func (f *fakeClient) Prompt(_ context.Context, _ string, prompt string) error {
 	return nil
 }
 func (f *fakeClient) Cancel(context.Context, string) error { return nil }
-func (f *fakeClient) Permission(context.Context, string, string, bool) error {
+func (f *fakeClient) Permission(_ context.Context, _ string, _ string, allow bool) error {
 	f.permission = true
+	f.permissionAllow = allow
 	return nil
 }
 func (f *fakeClient) Command(context.Context, string, string, string) error { return nil }
@@ -84,12 +86,40 @@ func TestComposerPreservesSpaces(t *testing.T) {
 func TestPermissionRequiresControlKey(t *testing.T) {
 	f := &fakeClient{ch: make(chan session.Event, 1)}
 	m := New(Options{Client: f, SessionID: "s"})
+	if m.permissionMode != "yolo" {
+		t.Fatalf("fresh permissionMode=%q, want yolo", m.permissionMode)
+	}
+	if !strings.Contains(m.View().Content, "YOLO") {
+		t.Fatalf("fresh status bar missing YOLO: %q", m.View().Content)
+	}
+	m.openPermissionDialog()
+	if m.permissionDialog.selected != 1 {
+		t.Fatalf("fresh permission dialog selected=%d, want 1 (yolo)", m.permissionDialog.selected)
+	}
+	m.permissionDialog.close()
+
 	d, _ := json.Marshal(map[string]string{"id": "p1", "description": "write file"})
 	m.Update(eventsMsg{events: []session.Event{{Seq: 1, Type: "permission", Data: d}}})
+	promptView := strings.Join(m.transcriptWithPermission(), "\n")
+	if !strings.Contains(promptView, "ctrl+n") || !strings.Contains(promptView, "deny") {
+		t.Fatalf("missing deny hint in permission prompt: %q", promptView)
+	}
+	if !strings.Contains(promptView, "ctrl+y approve") {
+		t.Fatalf("missing approve hint in permission prompt: %q", promptView)
+	}
 	_, cmd := m.Update(tea.KeyPressMsg(tea.Key{Text: "y"}))
 	if cmd != nil || m.input != "y" || f.permission {
 		t.Fatal("typing triggered permission")
 	}
+	_, cmd = m.Update(tea.KeyPressMsg(tea.Key{Code: 'n', Mod: tea.ModCtrl}))
+	if cmd == nil {
+		t.Fatal("ctrl+n did not return permission command")
+	}
+	_ = cmd()
+	if !f.permission || f.permissionAllow {
+		t.Fatalf("ctrl+n resolved permission=%v allow=%v, want permission=true allow=false", f.permission, f.permissionAllow)
+	}
+	m.permissionBusy = false
 	_, cmd = m.Update(tea.KeyPressMsg(tea.Key{Code: 'y', Mod: tea.ModCtrl}))
 	if cmd != nil {
 		_ = cmd()

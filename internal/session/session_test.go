@@ -458,8 +458,14 @@ func TestPermissionReconnectAndCancel(t *testing.T) {
 	r := &gateRunner{started: make(chan struct{}), release: make(chan struct{}), authorize: make(chan struct{})}
 	m, _ := New(t.TempDir(), r)
 	s, _ := m.Create(".", "", "")
+	if s.PermissionMode != "yolo" {
+		t.Fatalf("fresh session permissionMode=%q, want yolo", s.PermissionMode)
+	}
 	if err := m.SetPermissionMode(s.ID, "ask"); err != nil {
 		t.Fatal(err)
+	}
+	if askSnap, err := m.Get(s.ID); err != nil || askSnap.PermissionMode != "ask" {
+		t.Fatalf("ask snapshot=%+v err=%v", askSnap, err)
 	}
 	m.Submit(s.ID, "p", "ask", "")
 	<-r.started

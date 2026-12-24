@@ -17,6 +17,10 @@ import (
 	"time"
 )
 
+// ErrPermissionDenied is returned to the model when the user explicitly denies
+// a tool permission request (e.g. ctrl+n in TUI, reject_once in ACP, Deny in Web UI).
+var ErrPermissionDenied = errors.New("User denied permission for this tool call. Stop what you are doing and wait for the user's instructions; do not retry or work around this with another tool.")
+
 type Message struct {
 	Role, Text                  string
 	ToolID, ToolName, ToolInput string
@@ -385,7 +389,7 @@ func (s *sessionState) snapshot() Snapshot {
 	}
 	mode := s.permissionMode
 	if mode == "" {
-		mode = "ask"
+		mode = "yolo"
 	}
 	return Snapshot{ID: s.id, CWD: s.cwd, Model: s.model, Reasoning: s.reasoning, PermissionMode: mode, Leaf: s.leaf, TurnID: s.turnID, Text: s.text, Seq: s.eventSeq, Active: s.busy, Queued: len(s.queue), QueuedMessages: s.queuedPromptsLocked(), Pending: p, CompactCount: s.compactCount, ContextUsage: append(json.RawMessage(nil), s.contextUsage...), ContextUsageKnown: s.contextUsageKnown}
 }

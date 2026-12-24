@@ -24,7 +24,7 @@ func (m *Model) openPermissionDialog() {
 	d.title = "Permission mode · YOLO auto-approves all tools"
 	d.options = []string{"ask", "yolo"}
 	d.selected = 0
-	if m.permissionMode == "yolo" {
+	if normalizePermissionMode(m.permissionMode) == "yolo" {
 		d.selected = 1
 	}
 }

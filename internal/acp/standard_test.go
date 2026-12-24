@@ -284,6 +284,9 @@ func TestPermissionConfigOptionPersistsOnSession(t *testing.T) {
 	var result sessionCreateResult
 	createdJSON, _ := json.Marshal(created)
 	_ = json.Unmarshal(createdJSON, &result)
+	if initialSnap, err := m.Get(result.SessionID); err != nil || initialSnap.PermissionMode != "yolo" {
+		t.Fatalf("initial permission mode=%q err=%v, want yolo", initialSnap.PermissionMode, err)
+	}
 	if _, err = h.Handle(context.Background(), Request{Method: "session/set_config_option", Params: raw(map[string]any{
 		"sessionId": result.SessionID,
 		"configId":  "permission",

@@ -109,7 +109,7 @@ func (m *Manager) CallMCP(ctx context.Context, req session.Request, server, tool
 		if e != nil {
 			return "", e
 		}
-		return "", errors.New("permission denied")
+		return "", session.ErrPermissionDenied
 	}
 	var cfg *MCPServer
 	managed, err := m.loadManaged()
@@ -188,7 +188,7 @@ func (m *Manager) ListMCPTools(ctx context.Context, req session.Request, server 
 		if e != nil {
 			return nil, e
 		}
-		return nil, errors.New("permission denied")
+		return nil, session.ErrPermissionDenied
 	}
 	var cfg *MCPServer
 	managed, err := m.loadManaged()
@@ -323,7 +323,7 @@ func (m *Manager) Read(ctx context.Context, req session.Request, uri string) ([]
 		if e != nil {
 			return nil, e
 		}
-		return nil, errors.New("permission denied")
+		return nil, session.ErrPermissionDenied
 	}
 	parts := strings.Split(strings.TrimPrefix(uri, "xd://"), "/")
 	if len(parts) < 2 {

@@ -187,7 +187,7 @@ func (s *Set) Tools(_ context.Context, req session.Request) ([]fantasy.AgentTool
 			return e
 		}
 		if !ok {
-			return fmt.Errorf("permission denied")
+			return session.ErrPermissionDenied
 		}
 		return nil
 	}

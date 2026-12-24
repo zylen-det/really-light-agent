@@ -176,6 +176,133 @@ func TestGeminiWriteToolEndToEndWithSessionAndTUI(t *testing.T) {
 	}
 }
 
+func TestGeminiWriteToolDenyEndToEndWithSessionAndTUI(t *testing.T) {
+	step := 0
+	var secondReqBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		step++
+		if step == 2 {
+			b, _ := io.ReadAll(r.Body)
+			secondReqBody = string(b)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if step == 1 {
+			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"write\",\"args\":{\"path\":\"hello.txt\",\"content\":\"hi\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5,\"totalTokenCount\":15}}\n\n")
+			return
+		}
+		fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Skipped hello.txt.\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":4,\"totalTokenCount\":24}}\n\n")
+	}))
+	defer srv.Close()
+
+	root := t.TempDir()
+	workDir := t.TempDir()
+	blob, err := json.Marshal(map[string]engine.ProviderConfig{
+		"gemini": {
+			ID:        "gemini",
+			Name:      "gemini",
+			Protocol:  "completions",
+			BaseURL:   srv.URL + "/v1beta",
+			Connected: true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "providers.json"), blob, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := engine.OpenCatalog(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds, err := engine.OpenCredentials(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RLA_API_KEY_GEMINI", "test-key")
+
+	ts := tools.New(root)
+	defer ts.Close()
+	r := engine.New(root, engine.Config{
+		Catalog:     cat,
+		Credentials: creds,
+		Factory:     engine.DefaultFactory(creds, cat),
+		Tools:       ts.Tools,
+		SkillLookup: ts.SkillContent,
+	})
+	mgr, err := session.New(filepath.Join(root, "sessions"), r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	snap, err := mgr.Create(workDir, "gemini/gemini-2.5-flash", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.SetPermissionMode(snap.ID, "ask"); err != nil {
+		t.Fatal(err)
+	}
+
+	model := tui.New(tui.Options{SessionID: snap.ID, Client: sessionTUIClient{mgr: mgr}})
+	model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	msgCh := make(chan tea.Msg, 32)
+	var dispatch func(tea.Cmd)
+	dispatch = func(c tea.Cmd) {
+		if c == nil {
+			return
+		}
+		go func() {
+			msg := c()
+			if msg == nil {
+				return
+			}
+			if batch, ok := msg.(tea.BatchMsg); ok {
+				for _, sub := range batch {
+					dispatch(sub)
+				}
+				return
+			}
+			msgCh <- msg
+		}()
+	}
+	dispatch(model.Init())
+
+	if _, err := mgr.Submit(snap.ID, "req-1", "create hello.txt", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	denied := false
+	done := false
+	for !done {
+		select {
+		case msg := <-msgCh:
+			_, next := model.Update(msg)
+			dispatch(next)
+			view := model.View().Content
+			if !denied && strings.Contains(view, "ctrl+n deny") {
+				denied = true
+				_, denyCmd := model.Update(tea.KeyPressMsg(tea.Key{Code: 'n', Mod: tea.ModCtrl}))
+				dispatch(denyCmd)
+			}
+			if denied && strings.Contains(view, "Skipped hello.txt.") && strings.Contains(view, "done") {
+				done = true
+			}
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for TUI deny completion (denied=%v); view:\n%s", denied, model.View().Content)
+		}
+	}
+
+	if _, err := os.Stat(filepath.Join(workDir, "hello.txt")); !os.IsNotExist(err) {
+		t.Fatalf("hello.txt should not exist after ctrl+n deny, stat err=%v", err)
+	}
+	if !strings.Contains(secondReqBody, session.ErrPermissionDenied.Error()) {
+		t.Fatalf("expected deny wording in provider payload, got: %s", secondReqBody)
+	}
+}
+
 func TestGeminiReasoningAndCancelEndToEnd(t *testing.T) {
 	reqBodyCh := make(chan []byte, 1)
 	streamStarted := make(chan struct{})

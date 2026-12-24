@@ -343,7 +343,7 @@ func New(o Options) *Model {
 	if herdr == nil {
 		herdr = newHerdrReporterFromEnv()
 	}
-	m := &Model{client: o.Client, sessionID: o.SessionID, model: strings.TrimSpace(o.Model), contextMax: o.ContextMax, width: 80, height: 24, epoch: 1, frame: time.Second / time.Duration(fps), historyIndex: -1, inputCursor: -1, connectDialog: newConnectDialog(), providerDialog: newProviderDialog(), modelDialog: newModelDialog(), resumeDialog: newResumeDialog(), jumptoDialog: newJumptoDialog(), ecoForm: newEcosystemForm(), herdr: herdr}
+	m := &Model{client: o.Client, sessionID: o.SessionID, model: strings.TrimSpace(o.Model), permissionMode: "yolo", contextMax: o.ContextMax, width: 80, height: 24, epoch: 1, frame: time.Second / time.Duration(fps), historyIndex: -1, inputCursor: -1, connectDialog: newConnectDialog(), providerDialog: newProviderDialog(), modelDialog: newModelDialog(), resumeDialog: newResumeDialog(), jumptoDialog: newJumptoDialog(), ecoForm: newEcosystemForm(), herdr: herdr}
 	if o.ContextMax > 0 {
 		m.metrics.max, m.metrics.maxKnown = o.ContextMax, true
 	}
@@ -1128,7 +1128,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.sessionCWD = ""
 		m.model = ""
 		m.reasoning = ""
-		m.permissionMode = ""
+		m.permissionMode = "yolo"
 		m.compactCount = 0
 		m.metrics = usage{max: m.contextMax, maxKnown: m.contextMax > 0}
 		m.resetTranscript()
