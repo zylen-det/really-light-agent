@@ -97,7 +97,7 @@ func TestLongTurnCompactsBetweenStepsAndContinues(t *testing.T) {
 		t.Fatalf("compactions=%d answer=%q", count, answer)
 	}
 	for _, call := range lm.calls[1:] {
-		if len(call.Prompt) < 3 || call.Prompt[0].Role != fantasy.MessageRoleSystem || !strings.Contains(call.Prompt[0].Content[0].(fantasy.TextPart).Text, "add a message selector") {
+		if len(call.Prompt) < 3 || call.Prompt[0].Role != fantasy.MessageRoleUser || !strings.Contains(call.Prompt[0].Content[0].(fantasy.TextPart).Text, "add a message selector") {
 			t.Fatalf("summary lost between steps: %+v", call.Prompt)
 		}
 		toolResults := 0
@@ -122,7 +122,7 @@ func TestStepCompactionPreservesToolCallResultGroups(t *testing.T) {
 		{Role: fantasy.MessageRoleAssistant, Content: []fantasy.MessagePart{fantasy.ToolCallPart{ToolCallID: "c", ToolName: "three", Input: "{}"}}},
 		{Role: fantasy.MessageRoleTool, Content: []fantasy.MessagePart{fantasy.ToolResultPart{ToolCallID: "c", Output: fantasy.ToolResultOutputContentText{Text: "latest"}}}},
 	}
-	c := &stepCompaction{}
+	c := &compactor{}
 	ok, err := c.compact(context.Background(), lm, msgs, func(session.Event) {})
 	if err != nil || !ok {
 		t.Fatalf("compacted=%v err=%v", ok, err)

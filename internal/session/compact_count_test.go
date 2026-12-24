@@ -111,7 +111,7 @@ func TestCompactionSummaryRetainsUncoveredHistory(t *testing.T) {
 	s.appendLocked(Entry{Type: "message", Role: "assistant", Text: "recent answer"})
 	msgs := s.messages()
 	s.mu.Unlock()
-	if len(msgs) != 3 || msgs[0].Role != "system" || msgs[0].Seq != 2 || msgs[1].Text != "keep this" || msgs[2].Text != "recent answer" {
+	if len(msgs) != 3 || msgs[0].Role != "user" || !msgs[0].Summary || msgs[0].Seq != 2 || msgs[1].Text != "keep this" || msgs[2].Text != "recent answer" {
 		t.Fatalf("context=%+v", msgs)
 	}
 	entries, err := m.History(snap.ID, 0, 100)

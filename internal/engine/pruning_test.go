@@ -148,7 +148,7 @@ func TestPruningBeforeFirstRequest(t *testing.T) {
 			if warm && !strings.Contains(lm.checkpointInput, "original task") {
 				t.Fatal("checkpoint input lost original request")
 			}
-			if warm && !strings.Contains(messageText(prompt[0]), contextSummaryMarker) {
+			if warm && !strings.Contains(messageText(prompt[0]), "<summary>") {
 				t.Fatal("checkpoint missing")
 			}
 		})
@@ -164,16 +164,16 @@ func TestWarmCacheSuffixAndModelOverrides(t *testing.T) {
 
 func TestCheckpointAcrossModelWindowChange(t *testing.T) {
 	lm := &compactStepModel{}
-	msgs := []fantasy.Message{fantasy.NewSystemMessage("project rules"), fantasy.NewSystemMessage("[context-summary digest=old] prior"), fantasy.NewUserMessage(strings.Repeat("舊", 50000)), fantasy.NewUserMessage("continue")}
-	c := stepCompaction{window: 32768}
+	msgs := []fantasy.Message{fantasy.NewSystemMessage("project rules"), fantasy.NewUserMessage(formatCompactionSummary("prior")), fantasy.NewUserMessage(strings.Repeat("舊", 50000)), fantasy.NewUserMessage("continue")}
+	c := compactor{window: 32768}
 	events := 0
 	ok, err := c.compact(context.Background(), lm, msgs, func(e session.Event) {
 		if e.Type == "summary" {
 			events++
 		}
 	})
-	if !ok || err != nil || events != 1 || lm.summaries != 2 {
-		t.Fatalf("ok=%v err=%v events=%d summaries=%d", ok, err, events, lm.summaries)
+	if !ok || err != nil || c.pendingSummary == nil || lm.summaries != 2 {
+		t.Fatalf("ok=%v err=%v pending=%v summaries=%d", ok, err, c.pendingSummary, lm.summaries)
 	}
 	view := c.view(msgs)
 	if len(view) != 3 || messageText(view[0]) != "project rules" || messageText(view[2]) != "continue" {

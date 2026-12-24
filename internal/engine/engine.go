@@ -853,6 +853,7 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 	if req.ReadRevision == nil {
 		req.ReadRevision = revisions.Read
 	}
+	compaction := &compactor{maxChars: r.maxHistory, window: contextMax, maxOutput: maxOutput}
 	if preparation != nil {
 		var summary string
 		digest := summaryDigest(preparation.material())
@@ -870,18 +871,17 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 			summary = generated
 		}
 		// Keep the durable event separate from the model view, then include the
-		// resolved digest in the compacted prompt.  The original history remains
-		// untouched while the model still receives the decisions from the
-		// omitted prefix on every subsequent step.
-		summaryText := "[context-summary digest=" + digest + "] " + summary
+		// summary as a user message so every provider (including Gemini) receives it.
+		// Defer persisting the summary event until the next LLM step succeeds.
+		summaryText := contextSummaryMarker + digest + "] " + summary
 		if newSummary {
 			var covered uint64
 			if start > 0 {
 				covered = req.History[start-1].Seq
 			}
-			emit(session.Event{Type: "summary", Text: summaryText, Data: mustJSON(map[string]uint64{"covered_seq": covered})})
+			compaction.pendingSummary = &session.Event{Type: "summary", Role: "user", Text: summaryText, Data: mustJSON(map[string]uint64{"covered_seq": covered})}
 		}
-		msgs = append([]fantasy.Message{{Role: fantasy.MessageRoleSystem, Content: []fantasy.MessagePart{fantasy.TextPart{Text: summaryText}}}}, msgs...)
+		msgs = append([]fantasy.Message{fantasy.NewUserMessage(formatCompactionSummary(summary))}, msgs...)
 		msgSeqs = append([]uint64{0}, msgSeqs...)
 	}
 	// Inject system context (global system.md + project AGENT.md) as a leading
@@ -891,15 +891,16 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 		msgs = append([]fantasy.Message{sysMsg}, msgs...)
 		msgSeqs = append([]uint64{0}, msgSeqs...)
 	}
+	compaction.initialSeqs = msgSeqs
 	if r.tools != nil {
 		ts, e := r.tools(ctx, req)
 		if e != nil {
 			return e
 		}
 		agent := fantasy.NewAgent(lm, fantasy.WithTools(ts...))
-		return r.stream(ctx, agent, proto, req, msgs, msgSeqs, contextMax, maxOutput, policy, providerOptions, revisions, discoverContext, emit)
+		return r.stream(ctx, agent, proto, req, msgs, compaction, contextMax, policy, providerOptions, revisions, discoverContext, emit)
 	}
-	return r.stream(ctx, fantasy.NewAgent(lm), proto, req, msgs, msgSeqs, contextMax, maxOutput, policy, providerOptions, revisions, discoverContext, emit)
+	return r.stream(ctx, fantasy.NewAgent(lm), proto, req, msgs, compaction, contextMax, policy, providerOptions, revisions, discoverContext, emit)
 }
 
 // skillRefRe matches @skill references: "@" followed by a name that is safe
@@ -1031,14 +1032,13 @@ func markAnthropicPromptCache(msgs []fantasy.Message) []fantasy.Message {
 	return out
 }
 
-func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, proto string, req session.Request, msgs []fantasy.Message, msgSeqs []uint64, contextMax, maxOutput int64, policy prunePolicy, providerOptions fantasy.ProviderOptions, revisions *revisionState, discoverContext func() int64, emit func(session.Event)) error {
+func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, proto string, req session.Request, msgs []fantasy.Message, compaction *compactor, contextMax int64, policy prunePolicy, providerOptions fantasy.ProviderOptions, revisions *revisionState, discoverContext func() int64, emit func(session.Event)) error {
 	var mu sync.Mutex
 	var metricMu sync.Mutex
 	started := time.Now()
 	var first time.Time
 	var steerHistory []fantasy.Message
 	providerUsage := false
-	compaction := &stepCompaction{initialSeqs: msgSeqs, maxChars: r.maxHistory, maxOutput: maxOutput}
 	type reasoningPart struct {
 		id, text string
 		started  time.Time
@@ -1157,7 +1157,12 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, proto string, 
 			mu.Lock()
 			policy.cache.LastRequest = time.Now()
 			compaction.lastUsed = u.InputTokens + u.CacheReadTokens + u.CacheCreationTokens
+			pending := compaction.pendingSummary
+			compaction.pendingSummary = nil
 			mu.Unlock()
+			if pending != nil {
+				emit(*pending)
+			}
 			emit(session.Event{Type: "usage", Data: mustJSON(Usage{Input: u.InputTokens, Output: u.OutputTokens, Total: u.TotalTokens, Reasoning: u.ReasoningTokens, CacheRead: u.CacheReadTokens, CacheWrite: u.CacheCreationTokens, TTFTMS: f.Sub(s).Milliseconds(), TPS: tps, ContextUsed: u.InputTokens + u.CacheReadTokens + u.CacheCreationTokens, ContextMax: contextMax, InputKnown: known && (u.InputTokens > 0 || u.CacheReadTokens > 0 || u.CacheCreationTokens > 0), OutputKnown: known && u.OutputTokens > 0, ReasoningKnown: known && u.ReasoningTokens > 0, CacheKnown: known && (u.CacheReadTokens > 0 || u.CacheCreationTokens > 0)})})
 			if u.ReasoningTokens > 0 && len(stepReasoningIDs) == 1 {
 				emit(session.Event{Type: "reasoning_usage", Data: mustJSON(map[string]any{"id": stepReasoningIDs[0], "tokens": u.ReasoningTokens})})
@@ -1215,8 +1220,8 @@ func contextMessagesDetailed(history []session.Message, prompt string, promptSeq
 	}
 	start := 0
 	previousSummary := ""
-	if len(msgs) > 0 && msgs[0].Role == fantasy.MessageRoleSystem {
-		if body, ok := contextSummaryBody(messageText(msgs[0])); ok {
+	if len(msgs) > 0 {
+		if body, ok := compactionSummaryBody(messageText(msgs[0])); ok {
 			previousSummary = body
 			start = 1
 		}
@@ -1256,6 +1261,16 @@ func buildContextMessages(history []session.Message, prompt string, promptSeq ui
 			historyIndex = append(historyIndex, i, i)
 			continue
 		}
+		if m.Summary {
+			body, ok := compactionSummaryBody(m.Text)
+			if !ok {
+				body = strings.TrimSpace(m.Text)
+			}
+			msgs = append(msgs, fantasy.NewUserMessage(formatCompactionSummary(body)))
+			seqs = append(seqs, m.Seq)
+			historyIndex = append(historyIndex, i)
+			continue
+		}
 		role := fantasy.MessageRoleUser
 		if m.Role == "assistant" {
 			role = fantasy.MessageRoleAssistant
@@ -1274,6 +1289,23 @@ func buildContextMessages(history []session.Message, prompt string, promptSeq ui
 		msgs = append(msgs, fantasy.NewUserMessage(prompt))
 		seqs = append(seqs, promptSeq)
 		historyIndex = append(historyIndex, len(history))
+	}
+	return sanitizeTranscriptPrefix(msgs, seqs, historyIndex)
+}
+
+// sanitizeTranscriptPrefix repairs transcripts whose first non-system message
+// is a tool result or assistant message (e.g. from a bricked checkpoint),
+// ensuring Gemini and other strict-adjacency providers always see a user turn first.
+func sanitizeTranscriptPrefix(msgs []fantasy.Message, seqs []uint64, historyIndex []int) ([]fantasy.Message, []uint64, []int) {
+	for len(msgs) > 0 && msgs[0].Role == fantasy.MessageRoleTool {
+		msgs = msgs[1:]
+		seqs = seqs[1:]
+		historyIndex = historyIndex[1:]
+	}
+	if len(msgs) > 0 && msgs[0].Role == fantasy.MessageRoleAssistant {
+		msgs = append([]fantasy.Message{fantasy.NewUserMessage("[Previous context continued]")}, msgs...)
+		seqs = append([]uint64{0}, seqs...)
+		historyIndex = append([]int{historyIndex[0]}, historyIndex...)
 	}
 	return msgs, seqs, historyIndex
 }

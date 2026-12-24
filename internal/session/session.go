@@ -972,11 +972,7 @@ func (s *sessionState) messages() []Message {
 					}
 					filtered = append(filtered, msg)
 				}
-				if data.CoveredSeq > 0 {
-					out = append([]Message{{Role: "system", Text: e.Text, Seq: data.CoveredSeq, Summary: true}}, filtered...)
-				} else {
-					out = append(filtered, Message{Role: "assistant", Text: e.Text, Summary: true})
-				}
+				out = append([]Message{{Role: "user", Text: e.Text, Seq: data.CoveredSeq, Summary: true}}, filtered...)
 			}
 		case "steer":
 			if e.Text != "" {
