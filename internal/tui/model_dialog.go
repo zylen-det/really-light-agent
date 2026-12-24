@@ -40,7 +40,7 @@ func newSelectorInput(placeholder string) textinput.Model {
 }
 
 func newModelDialog() modelDialog {
-	return modelDialog{query: newSelectorInput("filter models")}
+	return modelDialog{query: newSelectorInput("filter or custom model ID")}
 }
 
 func selectorBoxWidth(width int) int {
@@ -122,8 +122,44 @@ func (d *modelDialog) matches() []string {
 	return out
 }
 
+type modelDialogOption struct {
+	value  string
+	label  string
+	custom bool
+}
+
+func (d *modelDialog) customCandidate() string {
+	q := strings.TrimSpace(d.query.Value())
+	if q == "" {
+		return ""
+	}
+	for _, item := range d.items {
+		if item == q {
+			return ""
+		}
+	}
+	return q
+}
+
+func (d *modelDialog) displayOptions() []modelDialogOption {
+	matches := d.matches()
+	custom := d.customCandidate()
+	out := make([]modelDialogOption, 0, len(matches)+1)
+	for _, x := range matches {
+		out = append(out, modelDialogOption{value: x, label: x})
+	}
+	if custom != "" {
+		out = append(out, modelDialogOption{
+			value:  custom,
+			label:  "Use custom model: " + custom,
+			custom: true,
+		})
+	}
+	return out
+}
+
 func (d *modelDialog) clamp() {
-	items := d.matches()
+	items := d.displayOptions()
 	if len(items) == 0 {
 		d.selected = 0
 		return
@@ -137,9 +173,9 @@ func (d *modelDialog) clamp() {
 }
 
 func (d *modelDialog) selectCurrent() {
-	items := d.matches()
+	items := d.displayOptions()
 	for i, item := range items {
-		if item == d.current {
+		if item.value == d.current {
 			d.selected = i
 			return
 		}
@@ -148,7 +184,7 @@ func (d *modelDialog) selectCurrent() {
 }
 
 func (d *modelDialog) move(delta int) {
-	items := d.matches()
+	items := d.displayOptions()
 	if len(items) == 0 {
 		return
 	}
@@ -190,14 +226,14 @@ func (d *modelDialog) update(msg tea.KeyPressMsg) (cmd tea.Cmd, consumed, select
 		d.move(1)
 		return nil, true, false, ""
 	case tea.KeyEnter:
-		items := d.matches()
+		items := d.displayOptions()
 		if len(items) == 0 {
 			d.err = "no matching models"
 			return nil, true, false, ""
 		}
 		d.err = ""
 		d.loading = true
-		return nil, true, true, items[d.selected]
+		return nil, true, true, items[d.selected].value
 	}
 	previous := d.query.Value()
 	updated, inputCmd := d.query.Update(msg)
@@ -220,7 +256,7 @@ func (d *modelDialog) lines(width int) []string {
 	} else if d.err != "" {
 		lines = append(lines, line(errorStyle.Render("! "+clipText(d.err, inner-2))))
 	} else {
-		items := d.matches()
+		items := d.displayOptions()
 		const maxItems = 8
 		start := 0
 		if len(items) > maxItems {
@@ -241,8 +277,8 @@ func (d *modelDialog) lines(width int) []string {
 				if start+i == d.selected {
 					prefix = "› "
 				}
-				label := prefix + item
-				if item == d.current {
+				label := prefix + item.label
+				if item.value == d.current {
 					label += "  (current)"
 				}
 				if start+i == d.selected {

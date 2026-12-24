@@ -47,7 +47,7 @@ func TestCatalogRefreshPreservesOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Add(OpenAICompatible("custom", "http://127.0.0.1:9999", nil)); err != nil {
+	if err := c.Add(OpenAICompatible("custom", "http://127.0.0.1:9999", []ModelInfo{{ID: "my-local"}})); err != nil {
 		t.Fatal(err)
 	}
 	seed := EmbeddedProviders()
@@ -57,15 +57,52 @@ func TestCatalogRefreshPreservesOverrides(t *testing.T) {
 	if err := c.Remove(seed[0].ID); err != nil {
 		t.Fatal(err)
 	}
+	// Simulate a stale discovery-written built-in entry (50 models) with
+	// Connected=true and user-edited Name/BaseURL.
+	embeddedGemini, ok := EmbeddedProvider("gemini")
+	if !ok || len(embeddedGemini.Models) == 0 {
+		t.Fatal("gemini missing from embedded catalog")
+	}
+	staleModels := make([]ModelInfo, 50)
+	for i := range staleModels {
+		staleModels[i] = ModelInfo{ID: fmt.Sprintf("stale-model-%d", i)}
+	}
+	if err := c.Add(ProviderConfig{
+		ID:       "gemini",
+		Name:     "My Gemini Proxy",
+		Protocol: "google",
+		BaseURL:  "http://127.0.0.1:8888/v1beta",
+		Models:   staleModels,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	added, err := c.Refresh(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if added == 0 {
-		t.Fatal("embedded catalog did not refresh")
+	if added < 2 {
+		t.Fatalf("updated=%d, want at least 2 (restored %s + refreshed gemini)", added, seed[0].ID)
+	}
+	gem, ok := c.Get("gemini")
+	if !ok {
+		t.Fatal("gemini missing after refresh")
+	}
+	if !gem.Connected {
+		t.Fatal("gemini Connected status lost on refresh")
+	}
+	if gem.Name != "My Gemini Proxy" || gem.BaseURL != "http://127.0.0.1:8888/v1beta" {
+		t.Fatalf("gemini user overrides lost: %+v", gem)
+	}
+	if len(gem.Models) != len(embeddedGemini.Models) {
+		t.Fatalf("gemini models len=%d, want %d", len(gem.Models), len(embeddedGemini.Models))
+	}
+	for i, m := range gem.Models {
+		if m.ID != embeddedGemini.Models[i].ID {
+			t.Fatalf("gemini model[%d]=%q, want %q", i, m.ID, embeddedGemini.Models[i].ID)
+		}
 	}
 	p, ok := c.Get("custom")
-	if !ok || p.BaseURL != "http://127.0.0.1:9999" {
+	if !ok || p.BaseURL != "http://127.0.0.1:9999" || len(p.Models) != 1 || p.Models[0].ID != "my-local" {
 		t.Fatal("custom override was changed")
 	}
 	ctx, cancel := context.WithCancel(context.Background())

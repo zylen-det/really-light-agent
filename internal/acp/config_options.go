@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"really-light-agent/internal/session"
+	"strings"
 )
 
 func configOptions(s session.Snapshot) []map[string]any {
@@ -184,13 +185,15 @@ func (h *StandardHandler) setConfig(ctx context.Context, raw json.RawMessage) (a
 		return nil, &Error{Code: InvalidParams, Message: "config value must be a string"}
 	}
 	model, reason := s.Model, s.Reasoning
-	opts := h.availableConfigOptions(s)
-	allowed := false
-	for _, o := range opts {
-		if o["configId"] == p.ConfigID {
-			for _, x := range o["options"].([]map[string]any) {
-				if x["value"] == v {
-					allowed = true
+	allowed := p.ConfigID == "model" && strings.TrimSpace(v) != ""
+	if !allowed {
+		opts := h.availableConfigOptions(s)
+		for _, o := range opts {
+			if o["configId"] == p.ConfigID {
+				for _, x := range o["options"].([]map[string]any) {
+					if x["value"] == v {
+						allowed = true
+					}
 				}
 			}
 		}

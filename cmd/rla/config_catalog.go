@@ -11,8 +11,15 @@ func catalogConfigOptions(p *providerExtension) func(session.Snapshot) []map[str
 	return func(s session.Snapshot) []map[string]any {
 		models := []map[string]any{}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		hasCurrent := false
 		for _, id := range p.availableModelIDs(ctx) {
+			if id == s.Model {
+				hasCurrent = true
+			}
 			models = append(models, map[string]any{"value": id, "name": id})
+		}
+		if s.Model != "" && !hasCurrent {
+			models = append(models, map[string]any{"value": s.Model, "name": s.Model})
 		}
 		if len(models) == 0 {
 			models = append(models, map[string]any{"value": s.Model, "name": s.Model})

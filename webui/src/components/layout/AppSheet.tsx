@@ -111,16 +111,18 @@ const ConfigOptions: FC<{
   onChange: AppSheetProps["onConfigChange"];
 }> = ({ options, onChange }) => {
   const [query, setQuery] = useState("");
-  const normalizedQuery = query.trim().toLocaleLowerCase();
+  const trimmedQuery = query.trim();
+  const normalizedQuery = trimmedQuery.toLocaleLowerCase();
   const matches = (value: string) => value.toLocaleLowerCase().includes(normalizedQuery);
   const modelOption = options.find(
     (option): option is SelectOption => option.configId === "model" && option.type === "select",
   );
-  const modelValues = modelOption
-    ? selectValues(modelOption).filter(
-        (value) => !normalizedQuery || matches(`${value.name} ${value.value} ${value.description ?? ""}`),
-      )
-    : [];
+  const allModelValues = modelOption ? selectValues(modelOption) : [];
+  const modelValues = allModelValues.filter(
+    (value) => !normalizedQuery || matches(`${value.name} ${value.value} ${value.description ?? ""}`),
+  );
+  const hasExactMatch = trimmedQuery !== "" && allModelValues.some((value) => value.value === trimmedQuery);
+  const showCustomOption = trimmedQuery !== "" && !hasExactMatch;
   const otherOptions = options.filter((option) => option.configId !== "model");
 
   return (
@@ -128,30 +130,53 @@ const ConfigOptions: FC<{
       {modelOption ? (
         <>
           <div className="sheet-section">{modelOption.name}</div>
-          <SheetSearch value={query} placeholder="Search models" onInput={setQuery} />
+          <SheetSearch value={query} placeholder="Search or enter custom model ID" onInput={setQuery} />
           <div className="model-options-scroll">
-            {modelValues.length > 0 ? (
-              modelValues.map((value) => (
-                <button
-                  key={value.value}
-                  className={["option-row", currentValue(modelOption) === value.value && "selected"]
-                    .filter(Boolean)
-                    .join(" ")}
-                  type="button"
-                  onClick={() => onChange(modelOption.configId, "id", value.value)}
-                >
-                  <div className="option-icon">
-                    <ModelIcon />
-                  </div>
-                  <div className="option-main">
-                    <div className="option-title">{value.name}</div>
-                    <div className="option-desc">{value.description}</div>
-                  </div>
-                  <span className="check">
-                    <CheckIcon />
-                  </span>
-                </button>
-              ))
+            {modelValues.length > 0 || showCustomOption ? (
+              <>
+                {modelValues.map((value) => (
+                  <button
+                    key={value.value}
+                    className={["option-row", currentValue(modelOption) === value.value && "selected"]
+                      .filter(Boolean)
+                      .join(" ")}
+                    type="button"
+                    onClick={() => onChange(modelOption.configId, "id", value.value)}
+                  >
+                    <div className="option-icon">
+                      <ModelIcon />
+                    </div>
+                    <div className="option-main">
+                      <div className="option-title">{value.name}</div>
+                      <div className="option-desc">{value.description}</div>
+                    </div>
+                    <span className="check">
+                      <CheckIcon />
+                    </span>
+                  </button>
+                ))}
+                {showCustomOption ? (
+                  <button
+                    key={`custom:${trimmedQuery}`}
+                    className={["option-row", currentValue(modelOption) === trimmedQuery && "selected"]
+                      .filter(Boolean)
+                      .join(" ")}
+                    type="button"
+                    onClick={() => onChange(modelOption.configId, "id", trimmedQuery)}
+                  >
+                    <div className="option-icon">
+                      <ModelIcon />
+                    </div>
+                    <div className="option-main">
+                      <div className="option-title">Use custom model &ldquo;{trimmedQuery}&rdquo;</div>
+                      <div className="option-desc">Custom model ID</div>
+                    </div>
+                    <span className="check">
+                      <CheckIcon />
+                    </span>
+                  </button>
+                ) : null}
+              </>
             ) : (
               <div className="empty-sessions">No matching models</div>
             )}

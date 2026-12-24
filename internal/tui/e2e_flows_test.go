@@ -136,6 +136,20 @@ func TestTUICoreInteractiveFlowsE2E(t *testing.T) {
 		t.Fatalf("model = %q, want anthropic/claude-sonnet-4-5", m.model)
 	}
 
+	// 2b. /model accepts a manual custom model ID not in the catalog.
+	submitTUIInput(m, "/model")
+	for _, r := range "gemini/gemini-3-pro" {
+		m.Update(tea.KeyPressMsg(tea.Key{Text: string(r)}))
+	}
+	if !strings.Contains(m.View().Content, "Use custom model: gemini/gemini-3-pro") {
+		t.Fatalf("custom model option missing:\n%s", m.View().Content)
+	}
+	_, cmd = m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
+	drainTUI(m, cmd)
+	if m.model != "gemini/gemini-3-pro" {
+		t.Fatalf("custom model = %q, want gemini/gemini-3-pro", m.model)
+	}
+
 	// 3. /reasoning opens reasoning picker and applies selection.
 	submitTUIInput(m, "/reasoning")
 	if !strings.Contains(m.View().Content, "high") {
@@ -182,18 +196,23 @@ func TestTUICoreInteractiveFlowsE2E(t *testing.T) {
 	}
 
 	// Verify backend commands were recorded for model, reasoning, and jumpto.
-	var sawModel, sawReasoning, sawJumpto bool
+	var sawModel, sawCustomModel, sawReasoning, sawJumpto bool
 	for _, call := range c.commands {
 		switch call[0] {
 		case "model":
-			sawModel = call[1] == "anthropic/claude-sonnet-4-5"
+			if call[1] == "anthropic/claude-sonnet-4-5" {
+				sawModel = true
+			}
+			if call[1] == "gemini/gemini-3-pro" {
+				sawCustomModel = true
+			}
 		case "reasoning":
 			sawReasoning = call[1] != ""
 		case "jumpto":
 			sawJumpto = call[1] == "e2"
 		}
 	}
-	if !sawModel || !sawReasoning || !sawJumpto {
+	if !sawModel || !sawCustomModel || !sawReasoning || !sawJumpto {
 		t.Fatalf("missing expected commands in %v", c.commands)
 	}
 }

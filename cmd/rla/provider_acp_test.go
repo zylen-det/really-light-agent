@@ -152,6 +152,52 @@ func TestProviderConnectRPCRoute(t *testing.T) {
 	if len(models) != 1 || models[0] != "rpc-model" {
 		t.Fatalf("models=%v", models)
 	}
+
+	// Connecting a built-in provider against a fake discovery endpoint that
+	// returns extra/non-chat models must keep the embedded Catwalk model list,
+	// while still validating auth (HTTP 401 rejects the connect).
+	embeddedGemini, ok := engine.EmbeddedProvider("gemini")
+	if !ok || len(embeddedGemini.Models) == 0 {
+		t.Fatal("gemini missing from embedded catalog")
+	}
+	fakeGemini := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-goog-api-key") == "bad-key" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"models":[{"name":"models/tts-non-chat"},{"name":"models/lyria-extra"}]}`))
+	}))
+	defer fakeGemini.Close()
+	if _, e = x.ProviderConnect(context.Background(), tui.ProviderConfig{
+		ID:       "gemini",
+		Protocol: "google",
+		BaseURL:  fakeGemini.URL + "/v1beta",
+		APIKey:   "bad-key",
+	}); e == nil {
+		t.Fatal("expected bad-key auth check to fail")
+	}
+	gemModels, e := x.ProviderConnect(context.Background(), tui.ProviderConfig{
+		ID:       "gemini",
+		Protocol: "google",
+		BaseURL:  fakeGemini.URL + "/v1beta",
+		APIKey:   "good-key",
+	})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(gemModels) != len(embeddedGemini.Models) {
+		t.Fatalf("gemini models len=%d, want %d", len(gemModels), len(embeddedGemini.Models))
+	}
+	storedGemini, ok := cat.Get("gemini")
+	if !ok || !storedGemini.Connected || len(storedGemini.Models) != len(embeddedGemini.Models) {
+		t.Fatalf("stored gemini=%+v", storedGemini)
+	}
+	for i, m := range storedGemini.Models {
+		if m.ID != embeddedGemini.Models[i].ID {
+			t.Fatalf("stored gemini model[%d]=%q, want %q", i, m.ID, embeddedGemini.Models[i].ID)
+		}
+	}
 }
 
 func TestProviderConnectRPCMethodNotFoundExplainsRestart(t *testing.T) {

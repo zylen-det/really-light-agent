@@ -299,6 +299,21 @@ func TestPermissionConfigOptionPersistsOnSession(t *testing.T) {
 	if snapshot.PermissionMode != "yolo" {
 		t.Fatalf("permission mode=%q", snapshot.PermissionMode)
 	}
+	if _, err = h.Handle(context.Background(), Request{Method: "session/set_config_option", Params: raw(map[string]any{
+		"sessionId": result.SessionID,
+		"configId":  "model",
+		"type":      "id",
+		"value":     "gemini/gemini-3-pro",
+	})}); err != nil {
+		t.Fatalf("custom model set_config_option failed: %v", err)
+	}
+	snapshot, err = m.Get(result.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Model != "gemini/gemini-3-pro" {
+		t.Fatalf("model=%q, want gemini/gemini-3-pro", snapshot.Model)
+	}
 }
 
 func TestBuildSessionUpdateCarriesEventSeq(t *testing.T) {

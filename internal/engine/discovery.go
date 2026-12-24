@@ -58,26 +58,14 @@ type Info struct {
 	Models []DiscoveredModel
 }
 
-// DiscoverModelInfo asks the provider at baseURL what models it serves and
-// what they support. Built-in providers keep their baked-in metadata; this
-// path exists for custom endpoints (llama.cpp and other OpenAI-compatible
-// servers) so the server's own report becomes catalog metadata.
-//
-// Authentication follows the same layering as crush: Bearer is the universal
-// default; the provider family ID (e.g. "gemini") then overrides it from a
-// declarative table, and finally the wire protocol can override too for
-// custom providers. Wire format and provider family are not the same thing:
-// the built-in Gemini provider speaks the "completions" wire format but
-// authenticates with an x-goog-api-key header, and Google rejects API keys
-// sent as Bearer tokens with HTTP 401.
-func DiscoverModelInfo(ctx context.Context, providerID, protocol, rawBaseURL, apiKey string) (Info, error) {
+func doModelsListRequest(ctx context.Context, providerID, protocol, rawBaseURL, apiKey string) (*http.Response, error) {
 	endpoint, err := modelsListURL(protocol, rawBaseURL)
 	if err != nil {
-		return Info{}, err
+		return nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return Info{}, fmt.Errorf("list models request: %w", err)
+		return nil, fmt.Errorf("list models request: %w", err)
 	}
 	resolved := resolveProtocol(providerID, protocol, rawBaseURL)
 	scheme, ok := protocolAuthOverrides[resolved]
@@ -97,19 +85,65 @@ func DiscoverModelInfo(ctx context.Context, providerID, protocol, rawBaseURL, ap
 	client := &http.Client{Timeout: 20 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return Info{}, fmt.Errorf("list models request failed: %w", err)
+		return nil, fmt.Errorf("list models request failed: %w", err)
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		resp.Body.Close()
+		return nil, fmt.Errorf("list models request failed: HTTP %s", resp.Status)
+	}
+	return resp, nil
+}
+
+// CheckProviderAuth performs a lightweight auth check against the provider's
+// models endpoint without using or returning its model list.
+func CheckProviderAuth(ctx context.Context, providerID, protocol, rawBaseURL, apiKey string) error {
+	resp, err := doModelsListRequest(ctx, providerID, protocol, rawBaseURL, apiKey)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
+func supportsGenerateContent(methods []string) bool {
+	if methods == nil {
+		return true
+	}
+	for _, m := range methods {
+		if m == "generateContent" {
+			return true
+		}
+	}
+	return false
+}
+
+// DiscoverModelInfo asks the provider at baseURL what models it serves and
+// what they support. Built-in providers keep their baked-in Catwalk metadata;
+// this path exists for custom endpoints (llama.cpp and other OpenAI-compatible
+// servers) and catalog-not-provided providers.
+//
+// Authentication follows the same layering as crush: Bearer is the universal
+// default; the provider family ID (e.g. "gemini") then overrides it from a
+// declarative table, and finally the wire protocol can override too for
+// custom providers. Wire format and provider family are not the same thing:
+// the built-in Gemini provider speaks the "completions" wire format but
+// authenticates with an x-goog-api-key header, and Google rejects API keys
+// sent as Bearer tokens with HTTP 401.
+func DiscoverModelInfo(ctx context.Context, providerID, protocol, rawBaseURL, apiKey string) (Info, error) {
+	resp, err := doModelsListRequest(ctx, providerID, protocol, rawBaseURL, apiKey)
+	if err != nil {
+		return Info{}, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return Info{}, fmt.Errorf("list models request failed: HTTP %s", resp.Status)
-	}
 	var payload struct {
 		Data []struct {
-			ID string `json:"id"`
+			ID                         string   `json:"id"`
+			SupportedGenerationMethods []string `json:"supportedGenerationMethods"`
 		} `json:"data"`
 		Models []struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
+			ID                         string   `json:"id"`
+			Name                       string   `json:"name"`
+			SupportedGenerationMethods []string `json:"supportedGenerationMethods"`
 		} `json:"models"`
 	}
 	if err = json.NewDecoder(resp.Body).Decode(&payload); err != nil {
@@ -126,9 +160,14 @@ func DiscoverModelInfo(ctx context.Context, providerID, protocol, rawBaseURL, ap
 		}
 	}
 	for _, model := range payload.Data {
-		add(model.ID)
+		if supportsGenerateContent(model.SupportedGenerationMethods) {
+			add(model.ID)
+		}
 	}
 	for _, model := range payload.Models {
+		if !supportsGenerateContent(model.SupportedGenerationMethods) {
+			continue
+		}
 		if model.ID != "" {
 			add(model.ID)
 		} else {

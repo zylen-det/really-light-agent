@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -166,10 +167,10 @@ type Catalog struct {
 	mtime     time.Time
 }
 
-// Refresh explicitly refreshes the offline embedded Catwalk metadata. Existing
-// provider entries are treated as user overrides and are never overwritten.
-// It performs no network access; a future network refresh can be layered by a
-// caller after validating and merging its data through Add.
+// Refresh explicitly refreshes the offline embedded Catwalk metadata. Built-in
+// provider model lists are wholesale replaced from the embedded catalog while
+// preserving Connected status and user-edited provider fields (Name, Protocol,
+// BaseURL). Custom providers not in the embedded catalog are left untouched.
 func (c *Catalog) Refresh(ctx context.Context) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -177,19 +178,37 @@ func (c *Catalog) Refresh(ctx context.Context) (int, error) {
 	c.reload()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	added := 0
+	updated := 0
 	for _, p := range EmbeddedProviders() {
-		if _, ok := c.providers[p.ID]; !ok {
+		existing, ok := c.providers[p.ID]
+		if !ok {
 			c.providers[p.ID] = p
-			added++
+			updated++
+			continue
+		}
+		merged := p
+		merged.Models = append([]ModelInfo(nil), p.Models...)
+		merged.Connected = existing.Connected
+		if strings.TrimSpace(existing.Name) != "" {
+			merged.Name = existing.Name
+		}
+		if strings.TrimSpace(existing.Protocol) != "" {
+			merged.Protocol = existing.Protocol
+		}
+		if strings.TrimSpace(existing.BaseURL) != "" {
+			merged.BaseURL = existing.BaseURL
+		}
+		if !reflect.DeepEqual(existing, merged) {
+			c.providers[p.ID] = merged
+			updated++
 		}
 	}
-	if added > 0 {
+	if updated > 0 {
 		if err := c.saveLocked(); err != nil {
-			return added, err
+			return updated, err
 		}
 	}
-	return added, nil
+	return updated, nil
 }
 
 func OpenCatalog(root string) (*Catalog, error) {
@@ -293,6 +312,17 @@ func EmbeddedProviders() []ProviderConfig {
 		out = append(out, pc)
 	}
 	return out
+}
+
+// EmbeddedProvider returns the pinned Catwalk entry for id, if present.
+func EmbeddedProvider(id string) (ProviderConfig, bool) {
+	target := strings.TrimSpace(id)
+	for _, p := range EmbeddedProviders() {
+		if p.ID == target {
+			return p, true
+		}
+	}
+	return ProviderConfig{}, false
 }
 func (c *Catalog) Add(p ProviderConfig) error {
 	if strings.TrimSpace(p.ID) == "" {

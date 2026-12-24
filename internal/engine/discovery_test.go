@@ -123,3 +123,23 @@ func TestDiscoverModelInfoGeminiOpenAICompatUsesBearer(t *testing.T) {
 		t.Fatalf("contextWindow=%d, want 1048576", got)
 	}
 }
+
+func TestDiscoverModelInfoFiltersSupportedGenerationMethods(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"models":[
+			{"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent","countTokens"]},
+			{"name":"models/text-embedding-004","supportedGenerationMethods":["embedContent"]},
+			{"name":"models/lyria-realtime-exp","supportedGenerationMethods":["bidiGenerateMusic"]},
+			{"name":"models/empty-caps","supportedGenerationMethods":[]},
+			{"name":"models/no-caps-field"}
+		]}`))
+	}))
+	defer srv.Close()
+	info, err := DiscoverModelInfo(context.Background(), "custom-gem", "google", srv.URL+"/v1beta", "key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(info.Models) != 2 || info.Models[0].ID != "gemini-2.5-flash" || info.Models[1].ID != "no-caps-field" {
+		t.Fatalf("models=%+v, want [gemini-2.5-flash no-caps-field]", info.Models)
+	}
+}

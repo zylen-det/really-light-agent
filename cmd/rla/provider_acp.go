@@ -131,44 +131,68 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 		if strings.TrimSpace(x.ID) == "" {
 			return nil, &acp.Error{Code: acp.InvalidParams, Message: "id required"}
 		}
-		info, e := engine.DiscoverModelInfo(ctx, x.ID, x.Protocol, x.BaseURL, x.APIKey)
-		if e != nil {
-			return nil, e
-		}
-		models := make([]string, 0, len(info.Models))
-		for _, m := range info.Models {
-			models = append(models, m.ID)
-		}
-		modelInfo := make([]engine.ModelInfo, 0, len(info.Models))
-		existing, _ := p.catalog.Get(x.ID)
-		for _, m := range info.Models {
-			// The provider's own report is the first-class metadata; a stored
-			// entry only contributes explicit user overrides (reasoning
-			// options, context window) when discovery reports nothing.
-			info0 := engine.ModelInfo{ID: m.ID, ContextWindow: m.ContextWindow, MaxOutput: m.MaxOutput, Reasoning: m.Reasoning, ReasoningOptions: m.ReasoningOptions}
-			for _, known := range existing.Models {
-				if known.ID == m.ID {
-					if len(info0.ReasoningOptions) == 0 {
-						info0.ReasoningOptions = known.ReasoningOptions
-					}
-					if info0.ContextWindow == 0 {
-						info0.ContextWindow = known.ContextWindow
-					}
-					if info0.MaxOutput == 0 {
-						info0.MaxOutput = known.MaxOutput
-					}
-					info0.Reasoning = info0.Reasoning || known.Reasoning
-					break
+		var models []string
+		var modelInfo []engine.ModelInfo
+		if embedded, ok := engine.EmbeddedProvider(x.ID); ok {
+			if strings.TrimSpace(x.Name) == "" {
+				x.Name = embedded.Name
+			}
+			if strings.TrimSpace(x.Protocol) == "" {
+				x.Protocol = embedded.Protocol
+			}
+			if strings.TrimSpace(x.BaseURL) == "" {
+				x.BaseURL = embedded.BaseURL
+			}
+			if strings.TrimSpace(x.BaseURL) != "" {
+				if e := engine.CheckProviderAuth(ctx, x.ID, x.Protocol, x.BaseURL, x.APIKey); e != nil {
+					return nil, e
 				}
 			}
-			modelInfo = append(modelInfo, info0)
+			modelInfo = append([]engine.ModelInfo(nil), embedded.Models...)
+			models = make([]string, 0, len(modelInfo))
+			for _, m := range modelInfo {
+				models = append(models, m.ID)
+			}
+		} else {
+			info, e := engine.DiscoverModelInfo(ctx, x.ID, x.Protocol, x.BaseURL, x.APIKey)
+			if e != nil {
+				return nil, e
+			}
+			models = make([]string, 0, len(info.Models))
+			for _, m := range info.Models {
+				models = append(models, m.ID)
+			}
+			modelInfo = make([]engine.ModelInfo, 0, len(info.Models))
+			existing, _ := p.catalog.Get(x.ID)
+			for _, m := range info.Models {
+				// The provider's own report is the first-class metadata; a stored
+				// entry only contributes explicit user overrides (reasoning
+				// options, context window) when discovery reports nothing.
+				info0 := engine.ModelInfo{ID: m.ID, ContextWindow: m.ContextWindow, MaxOutput: m.MaxOutput, Reasoning: m.Reasoning, ReasoningOptions: m.ReasoningOptions}
+				for _, known := range existing.Models {
+					if known.ID == m.ID {
+						if len(info0.ReasoningOptions) == 0 {
+							info0.ReasoningOptions = known.ReasoningOptions
+						}
+						if info0.ContextWindow == 0 {
+							info0.ContextWindow = known.ContextWindow
+						}
+						if info0.MaxOutput == 0 {
+							info0.MaxOutput = known.MaxOutput
+						}
+						info0.Reasoning = info0.Reasoning || known.Reasoning
+						break
+					}
+				}
+				modelInfo = append(modelInfo, info0)
+			}
 		}
 		if x.APIKey != "" && p.creds != nil {
-			if e = p.creds.Set(x.ID, x.APIKey); e != nil {
+			if e := p.creds.Set(x.ID, x.APIKey); e != nil {
 				return nil, e
 			}
 		}
-		if e = p.catalog.Add(engine.ProviderConfig{ID: x.ID, Name: x.Name, Protocol: x.Protocol, BaseURL: x.BaseURL, Models: modelInfo}); e != nil {
+		if e := p.catalog.Add(engine.ProviderConfig{ID: x.ID, Name: x.Name, Protocol: x.Protocol, BaseURL: x.BaseURL, Models: modelInfo}); e != nil {
 			return nil, e
 		}
 		return map[string]any{"id": x.ID, "models": models}, nil

@@ -2309,7 +2309,7 @@ func (m *Model) View() tea.View {
 				if first < 0 {
 					first = 0
 				}
-				if n := len(m.modelDialog.matches()); n > 8 && first+8 > n {
+				if n := len(m.modelDialog.displayOptions()); n > 8 && first+8 > n {
 					first = n - 8
 				}
 				start = 2 + m.modelDialog.selected - first - overlayCapacity/2

@@ -150,6 +150,10 @@ Type `/` or press `Ctrl+K` to open the command palette. Select `skill` or
 
 Type `@` to select a skill. Only explicitly referenced skills are added to the model's context.
 
+### Providers and models
+
+Model lists for built-in providers come from the embedded [Catwalk](https://github.com/charmbracelet/catwalk) catalog (custom endpoints and providers without a catalog entry still discover models via `/models`). If Catwalk has not updated yet for a newly released model, open `/model` and type a custom model ID (for example `gemini/gemini-3-pro`) to select it directly.
+
 ### State files
 
 | File | Purpose |
