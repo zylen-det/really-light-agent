@@ -172,6 +172,10 @@ func (d *resumeDialog) lines(width, height int) []string {
 			end = len(items)
 		}
 		now := time.Now()
+		timeWidth := 0
+		for _, item := range items[start:end] {
+			timeWidth = maxInt(timeWidth, lipgloss.Width(relativeTime(item.UpdatedAt, now)))
+		}
 		for i := start; i < end; i++ {
 			item := items[i]
 			marker := "  "
@@ -185,9 +189,10 @@ func (d *resumeDialog) lines(width, height int) []string {
 			title = strings.Join(strings.Fields(sanitize(title)), " ")
 			path := strings.Join(strings.Fields(sanitize(item.CWD)), " ")
 			when := relativeTime(item.UpdatedAt, now)
-			text := title
-			if path != "" {
-				text += "  " + path
+			if i == d.selected {
+				marker = paletteSelectedStyle.Render(marker)
+				title = paletteSelectedStyle.Render(title)
+				when = paletteSelectedStyle.Render(when)
 			}
 			// Reserve the right edge for the timestamp, even for long titles.
 			available := inner - lipgloss.Width(marker) - lipgloss.Width(when) - 2
@@ -195,11 +200,24 @@ func (d *resumeDialog) lines(width, height int) []string {
 			if available < 0 {
 				label = marker + ansi.Truncate(when, maxInt(0, inner-lipgloss.Width(marker)), "")
 			} else {
-				text = ansi.Truncate(text, available, "")
-				label = marker + text + strings.Repeat(" ", inner-lipgloss.Width(marker)-lipgloss.Width(text)-lipgloss.Width(when)) + when
-			}
-			if i == d.selected {
-				label = paletteSelectedStyle.Render(label)
+				shared := inner - lipgloss.Width(marker) - timeWidth - 4
+				if path != "" && shared >= 2 {
+					// Split evenly, letting either column borrow unused space.
+					pathLimit := max(shared/2, shared-lipgloss.Width(title))
+					if width := lipgloss.Width(path); width > pathLimit {
+						path = "…" + ansi.TruncateLeft(path, width-pathLimit+1, "")
+						if lipgloss.Width(path) > pathLimit {
+							// Skip a double-width character straddling the cut.
+							path = "…" + ansi.TruncateLeft(path, 3, "")
+						}
+					}
+					title = ansi.Truncate(title, shared-lipgloss.Width(path), "…")
+					gap := shared + 2 - lipgloss.Width(title) - lipgloss.Width(path)
+					label = marker + title + strings.Repeat(" ", gap) + mutedStyle.Render(path) + strings.Repeat(" ", 2+timeWidth-lipgloss.Width(when)) + when
+				} else {
+					title = ansi.Truncate(title, available, "…")
+					label = marker + title + strings.Repeat(" ", available+2-lipgloss.Width(title)) + when
+				}
 			}
 			lines = append(lines, line(label))
 		}
