@@ -4,6 +4,7 @@ package tui
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -17,6 +18,14 @@ import (
 	"github.com/mattn/go-runewidth"
 	"really-light-agent/internal/session"
 )
+
+// ErrSubscriptionSuperseded indicates that a subscribe RPC was superseded by a
+// newer subscription for the same session.
+var ErrSubscriptionSuperseded = errors.New("subscription superseded")
+
+func isSupersededError(err error) bool {
+	return err != nil && (errors.Is(err, ErrSubscriptionSuperseded) || strings.Contains(err.Error(), "subscription superseded"))
+}
 
 // Client is the deliberately small adapter needed by the frontend. Transport
 // implementations can map these calls to ACP without making the TUI ACP-aware.
@@ -190,6 +199,8 @@ type Model struct {
 	pastError             string
 	sub                   <-chan session.Event
 	epoch                 uint64
+	listening             bool
+	listenGen             uint64
 	frame                 time.Duration
 	connectSeq            uint64
 	palette               paletteState
@@ -232,13 +243,17 @@ type usage struct {
 	cacheKnown bool
 }
 type eventsMsg struct {
-	events   []session.Event
-	err      error
-	epoch    uint64
-	replace  bool
-	snapshot *session.Snapshot
+	events    []session.Event
+	err       error
+	epoch     uint64
+	listenGen uint64
+	replace   bool
+	snapshot  *session.Snapshot
 }
-type frameMsg struct{}
+type frameMsg struct {
+	epoch     uint64
+	listenGen uint64
+}
 type toolTickMsg struct{ epoch uint64 }
 type historyPageMsg struct {
 	entries   []session.Entry
@@ -273,10 +288,14 @@ type permissionResultMsg struct {
 	id    string
 	epoch uint64
 }
-type retryListenMsg struct{ epoch uint64 }
+type retryListenMsg struct {
+	epoch     uint64
+	listenGen uint64
+}
 type listenErrorMsg struct {
-	err   error
-	epoch uint64
+	err       error
+	epoch     uint64
+	listenGen uint64
 }
 type reconnectMsg struct {
 	client Client
@@ -388,6 +407,23 @@ func (m *Model) loadModelContext() tea.Cmd {
 	}
 }
 func (m *Model) listen() tea.Cmd {
+	return m.startListen()
+}
+
+func (m *Model) startListen() tea.Cmd {
+	m.mu.Lock()
+	if m.listening {
+		m.mu.Unlock()
+		return nil
+	}
+	m.listening = true
+	m.listenGen++
+	gen := m.listenGen
+	m.mu.Unlock()
+	return m.listenWithGen(gen)
+}
+
+func (m *Model) listenWithGen(gen uint64) tea.Cmd {
 	return func() tea.Msg {
 		m.mu.Lock()
 		epoch, after := m.epoch, m.after
@@ -396,7 +432,7 @@ func (m *Model) listen() tea.Cmd {
 		sessionID := m.sessionID
 		m.mu.Unlock()
 		if client == nil {
-			return eventsMsg{err: fmt.Errorf("no connected backend"), epoch: epoch}
+			return eventsMsg{err: fmt.Errorf("no connected backend"), epoch: epoch, listenGen: gen}
 		}
 		if ch == nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -412,7 +448,7 @@ func (m *Model) listen() tea.Cmd {
 				ch, e = client.Subscribe(ctx, sessionID, after)
 			}
 			if e != nil {
-				return listenErrorMsg{err: e, epoch: epoch}
+				return listenErrorMsg{err: e, epoch: epoch, listenGen: gen}
 			}
 			m.mu.Lock()
 			// A connect/session command may have replaced the state while the
@@ -420,7 +456,7 @@ func (m *Model) listen() tea.Cmd {
 			// doing so can strand the current listener on an old connection.
 			if epoch != m.epoch {
 				m.mu.Unlock()
-				return eventsMsg{epoch: epoch}
+				return eventsMsg{epoch: epoch, listenGen: gen}
 			}
 			if m.sub == nil {
 				m.sub = ch
@@ -429,11 +465,11 @@ func (m *Model) listen() tea.Cmd {
 			}
 			m.mu.Unlock()
 			if snapshot.ID != "" {
-				return eventsMsg{events: initial, epoch: epoch, snapshot: &snapshot}
+				return eventsMsg{events: initial, epoch: epoch, listenGen: gen, snapshot: &snapshot}
 			}
 		}
 		if ch == nil {
-			return listenErrorMsg{err: fmt.Errorf("backend returned a nil event stream"), epoch: epoch}
+			return listenErrorMsg{err: fmt.Errorf("backend returned a nil event stream"), epoch: epoch, listenGen: gen}
 		}
 		var out []session.Event
 		ev, ok := <-ch
@@ -461,7 +497,7 @@ func (m *Model) listen() tea.Cmd {
 			}
 			m.mu.Unlock()
 		}
-		return eventsMsg{events: out, epoch: epoch}
+		return eventsMsg{events: out, epoch: epoch, listenGen: gen}
 	}
 }
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -668,16 +704,22 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case listenErrorMsg:
-		if v.epoch != m.epoch {
+		if v.epoch != m.epoch || (v.listenGen != 0 && v.listenGen != m.listenGen) {
 			return m, nil
+		}
+		m.mu.Lock()
+		m.listening = false
+		m.mu.Unlock()
+		if isSupersededError(v.err) {
+			return m, m.startListen()
 		}
 		if !m.networkErrorRecorded {
 			m.recordError(v.err)
 			m.networkErrorRecorded = true
 		}
-		return m, tea.Tick(time.Second*2, func(time.Time) tea.Msg { return retryListenMsg{epoch: v.epoch} })
+		return m, tea.Tick(time.Second*2, func(time.Time) tea.Msg { return retryListenMsg{epoch: v.epoch, listenGen: m.listenGen} })
 	case retryListenMsg:
-		if v.epoch == m.epoch {
+		if v.epoch == m.epoch && (v.listenGen == 0 || v.listenGen == m.listenGen) {
 			client, _, epoch := m.current()
 			if c, ok := client.(ReconnectControls); ok {
 				return m, func() tea.Msg {
@@ -685,7 +727,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return reconnectMsg{client: c, err: err, epoch: epoch}
 				}
 			}
-			return m, m.listen()
+			return m, m.startListen()
 		}
 		return m, nil
 	case reconnectMsg:
@@ -700,7 +742,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.recordError(v.err)
 				m.networkErrorRecorded = true
 			}
-			return m, tea.Tick(2*time.Second, func(time.Time) tea.Msg { return retryListenMsg{epoch: v.epoch} })
+			return m, tea.Tick(2*time.Second, func(time.Time) tea.Msg { return retryListenMsg{epoch: v.epoch, listenGen: m.listenGen} })
 		}
 		old := m.client
 		m.promptHistory = nil
@@ -709,12 +751,15 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.historyGeneration++
 		m.client = v.client
 		m.sub = nil
+		m.listening = false
+		m.scheduled = false
+		m.listenGen++
 		m.err = nil
 		m.networkErrorRecorded = false
 		if c, ok := old.(ConnectionControls); ok {
 			_ = c.Disconnect(context.Background())
 		}
-		return m, m.listen()
+		return m, m.startListen()
 	case promptResultMsg:
 		if v.epoch != m.epoch {
 			return m, nil
@@ -895,10 +940,23 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case eventsMsg:
 		if v.epoch != 0 && v.epoch != m.epoch {
-			return m, m.listen()
+			return m, nil
+		}
+		if v.listenGen != 0 && v.listenGen != m.listenGen {
+			return m, nil
+		}
+		if v.listenGen != 0 {
+			m.mu.Lock()
+			m.listening = false
+			m.mu.Unlock()
 		}
 		if v.err != nil {
-			m.recordError(v.err)
+			if !isSupersededError(v.err) {
+				m.recordError(v.err)
+			}
+			if v.listenGen != 0 && m.client != nil {
+				return m, m.startListen()
+			}
 			return m, nil
 		}
 		if len(v.events) > 0 {
@@ -959,7 +1017,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 		}
-		burst := len(v.events) > 0 && !m.scheduled
+		burst := v.listenGen != 0 && len(v.events) > 0 && !m.scheduled
 		if burst {
 			m.scheduled = true
 		}
@@ -969,11 +1027,15 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.timerSecond = time.Now().Unix()
 			timer = toolTimerCmd(m.epoch, m.active)
 		}
+		epoch, gen := m.epoch, m.listenGen
 		m.mu.Unlock()
-		if burst {
-			return m, tea.Batch(timer, tea.Tick(m.frame, func(time.Time) tea.Msg { return frameMsg{} }))
+		if v.listenGen == 0 {
+			return m, timer
 		}
-		return m, tea.Batch(timer, m.listen())
+		if burst {
+			return m, tea.Batch(timer, tea.Tick(m.frame, func(time.Time) tea.Msg { return frameMsg{epoch: epoch, listenGen: gen} }))
+		}
+		return m, tea.Batch(timer, m.startListen())
 	case resumeListMsg:
 		if v.epoch != m.epoch || !m.resumeDialog.open || v.seq != m.resumeDialog.seq {
 			return m, nil
@@ -1027,7 +1089,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case sessionMsg:
 		if v.epoch != 0 && v.epoch != m.epoch {
-			return m, m.listen()
+			return m, nil
 		}
 		if v.err != nil {
 			m.recordError(v.err)
@@ -1051,6 +1113,9 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.applySnapshotContext(v.snapshot)
 		m.epoch++
 		m.sub = nil
+		m.listening = false
+		m.scheduled = false
+		m.listenGen++
 		m.after = 0
 		m.events = nil
 		m.resetTranscript()
@@ -1122,6 +1187,9 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.networkErrorRecorded = false
 		m.epoch++
 		m.sub = nil
+		m.listening = false
+		m.scheduled = false
+		m.listenGen++
 		m.after = 0
 		m.events = nil
 		m.sessionTitle = ""
@@ -1172,7 +1240,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case providerApplyMsg:
 		if v.epoch != 0 && v.epoch != m.epoch {
-			return m, m.listen()
+			return m, nil
 		}
 		if !m.providerDialog.open || v.seq != 0 && v.seq != m.providerDialog.seq {
 			return m, nil
@@ -1209,7 +1277,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case modelApplyMsg:
 		if v.epoch != 0 && v.epoch != m.epoch {
-			return m, m.listen()
+			return m, nil
 		}
 		if !m.modelDialog.open || v.seq != 0 && v.seq != m.modelDialog.seq {
 			return m, nil
@@ -1305,10 +1373,16 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.recordError(fmt.Errorf("%s", message))
 		return m, nil
 	case frameMsg:
+		if v.epoch != 0 && v.epoch != m.epoch {
+			return m, nil
+		}
+		if v.listenGen != 0 && v.listenGen != m.listenGen {
+			return m, nil
+		}
 		m.mu.Lock()
 		m.scheduled = false
 		m.mu.Unlock()
-		return m, m.listen()
+		return m, m.startListen()
 	case toolTickMsg:
 		if v.epoch != m.epoch {
 			return m, nil

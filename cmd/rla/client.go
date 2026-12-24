@@ -121,9 +121,14 @@ func (x *rpcClient) SubscribeWindow(ctx context.Context, id string, width, heigh
 	}
 	x.mu.Unlock()
 	var rpcErr *acp.Error
-	if errors.As(err, &rpcErr) && rpcErr.Code == acp.MethodNotFound {
-		fallback, e := x.SubscribeRecent(ctx, id)
-		return session.Snapshot{}, nil, fallback, e
+	if errors.As(err, &rpcErr) {
+		if rpcErr.Code == acp.MethodNotFound {
+			fallback, e := x.SubscribeRecent(ctx, id)
+			return session.Snapshot{}, nil, fallback, e
+		}
+		if rpcErr.Code == acp.ServerError && strings.Contains(rpcErr.Message, "subscription superseded") {
+			return session.Snapshot{}, nil, nil, fmt.Errorf("%w: %v", tui.ErrSubscriptionSuperseded, err)
+		}
 	}
 	return session.Snapshot{}, nil, nil, err
 }
@@ -163,6 +168,10 @@ func (x *rpcClient) subscribe(ctx context.Context, id string, after uint64, rece
 			close(ch)
 		}
 		x.mu.Unlock()
+		var rpcErr *acp.Error
+		if errors.As(e, &rpcErr) && rpcErr.Code == acp.ServerError && strings.Contains(rpcErr.Message, "subscription superseded") {
+			return nil, fmt.Errorf("%w: %v", tui.ErrSubscriptionSuperseded, e)
+		}
 		return nil, e
 	}
 	return ch, nil

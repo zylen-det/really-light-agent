@@ -177,9 +177,18 @@ func (d *connectDialog) lines(width int) []string {
 		}
 		return "│ " + body + " │"
 	}
-	urlLine := accentStyle.Render("URL   ") + d.url.View()
-	tokenLine := accentStyle.Render("Token ") + d.token.View()
-	status := mutedStyle.Render("Tab switch · Enter connect · Esc cancel")
+	urlLabel := mutedStyle.Render("  URL   ")
+	tokenLabel := mutedStyle.Render("  Token ")
+	hint := "Enter next · Tab switch · Esc cancel"
+	if d.focus == connectURLFocus {
+		urlLabel = accentStyle.Render("› URL   ")
+	} else {
+		tokenLabel = accentStyle.Render("› Token ")
+		hint = "Enter connect · Tab switch · Esc cancel"
+	}
+	urlLine := urlLabel + d.url.View()
+	tokenLine := tokenLabel + d.token.View()
+	status := mutedStyle.Render(hint)
 	if d.connecting {
 		status = accentStyle.Render("connecting…")
 	}
