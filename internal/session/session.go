@@ -1271,7 +1271,7 @@ func (m *Manager) ForkAt(id, leaf, cwd string) (Snapshot, error) {
 	if sourceTitle == "" {
 		sourceTitle = "(New conversation)"
 	}
-	forkTitle := sourceTitle + " - fork"
+	forkTitle := "fork - " + sourceTitle
 	if leaf == "" {
 		leaf = src.leaf
 	}
