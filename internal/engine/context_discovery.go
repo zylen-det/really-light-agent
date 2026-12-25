@@ -26,7 +26,16 @@ func ModelContextWindow(ctx context.Context, catalog *Catalog, credentials *Cred
 				if credentials != nil {
 					key, _ = credentials.Secret(provider)
 				}
-				return discoverCompatibleContext(ctx, cfg.BaseURL, name, key)
+				if cw := discoverCompatibleContext(ctx, cfg.BaseURL, name, key); cw > 0 {
+					return cw
+				}
+			}
+		}
+	}
+	if embedded, ok := EmbeddedProvider(provider); ok {
+		for _, model := range embedded.Models {
+			if model.ID == name && model.ContextWindow > 0 {
+				return model.ContextWindow
 			}
 		}
 	}

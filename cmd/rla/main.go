@@ -452,9 +452,17 @@ func runRemote(url, token, resume, model, reasoning, prompt string, jsonOut bool
 	}
 }
 
+func providerUsage(w *os.File) {
+	fmt.Fprintln(w, "usage: rla provider <list|add|remove|refresh> [--offline]")
+	fmt.Fprintln(w, "  list     list providers and connection status")
+	fmt.Fprintln(w, "  add      add or update a provider (--id, --protocol, --base-url, --model, --key-stdin)")
+	fmt.Fprintln(w, "  remove   remove a provider (--id)")
+	fmt.Fprintln(w, "  refresh  restore embedded provider catalog")
+}
+
 func providerCommand(root string, args []string) {
-	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: rla provider add|list|remove|refresh")
+	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+		providerUsage(os.Stdout)
 		return
 	}
 	cat, e := engine.OpenCatalog(root)
@@ -474,7 +482,13 @@ func providerCommand(root string, args []string) {
 		fmt.Printf("restored %d embedded provider entries (offline)\n", added)
 	case "list":
 		for _, p := range cat.List() {
-			fmt.Printf("%s\t%s\t%s\n", p.ID, p.Protocol, p.BaseURL)
+			status := "not configured"
+			if p.Connected {
+				status = "connected"
+			} else if k, ok := creds.Secret(p.ID); ok && strings.TrimSpace(k) != "" {
+				status = "connected"
+			}
+			fmt.Printf("%s\t%s\t%s\t%s\n", p.ID, p.Protocol, status, p.BaseURL)
 		}
 	case "remove":
 		if len(args) < 2 {
@@ -501,7 +515,7 @@ func providerCommand(root string, args []string) {
 			*model = "default"
 		}
 		if e = cat.Add(engine.ProviderConfig{ID: *id, Name: *id, Protocol: *proto, BaseURL: *base, Models: []engine.ModelInfo{{ID: *model}}}); e == nil {
-			if k := os.Getenv("RLA_API_KEY"); k != "" {
+			if k := engine.NormalizeAPIKey(os.Getenv("RLA_API_KEY")); k != "" {
 				if e = creds.Set(*id, k); e != nil {
 					fatal(e)
 				}
@@ -514,5 +528,9 @@ func providerCommand(root string, args []string) {
 		if e != nil {
 			fatal(e)
 		}
+	default:
+		fmt.Fprintf(os.Stderr, "rla: unknown provider subcommand %q\n", args[0])
+		providerUsage(os.Stderr)
+		os.Exit(1)
 	}
 }

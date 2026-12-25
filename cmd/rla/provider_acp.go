@@ -128,11 +128,24 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 		if e := json.Unmarshal(r.Params, &x); e != nil {
 			return nil, &acp.Error{Code: acp.InvalidParams, Message: e.Error()}
 		}
-		if strings.TrimSpace(x.ID) == "" {
+		x.ID = strings.TrimSpace(x.ID)
+		if x.ID == "" {
 			return nil, &acp.Error{Code: acp.InvalidParams, Message: "id required"}
+		}
+		x.APIKey = engine.NormalizeAPIKey(x.APIKey)
+		if e := engine.ValidateAPIKey(x.APIKey); e != nil {
+			return nil, &acp.Error{Code: acp.InvalidParams, Message: e.Error()}
+		}
+		authKey := x.APIKey
+		if authKey == "" && p.creds != nil {
+			authKey, _ = p.creds.Secret(x.ID)
 		}
 		var models []string
 		var modelInfo []engine.ModelInfo
+		var defaultHeaders map[string]string
+		if existing, ok := p.catalog.Get(x.ID); ok && len(existing.DefaultHeaders) > 0 {
+			defaultHeaders = existing.DefaultHeaders
+		}
 		if embedded, ok := engine.EmbeddedProvider(x.ID); ok {
 			if strings.TrimSpace(x.Name) == "" {
 				x.Name = embedded.Name
@@ -143,8 +156,11 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 			if strings.TrimSpace(x.BaseURL) == "" {
 				x.BaseURL = embedded.BaseURL
 			}
+			if len(defaultHeaders) == 0 {
+				defaultHeaders = embedded.DefaultHeaders
+			}
 			if strings.TrimSpace(x.BaseURL) != "" {
-				if e := engine.CheckProviderAuth(ctx, x.ID, x.Protocol, x.BaseURL, x.APIKey); e != nil {
+				if e := engine.CheckProviderAuth(ctx, x.ID, x.Protocol, x.BaseURL, authKey); e != nil {
 					return nil, e
 				}
 			}
@@ -154,7 +170,7 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 				models = append(models, m.ID)
 			}
 		} else {
-			info, e := engine.DiscoverModelInfo(ctx, x.ID, x.Protocol, x.BaseURL, x.APIKey)
+			info, e := engine.DiscoverModelInfo(ctx, x.ID, x.Protocol, x.BaseURL, authKey)
 			if e != nil {
 				return nil, e
 			}
@@ -192,7 +208,7 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 				return nil, e
 			}
 		}
-		if e := p.catalog.Add(engine.ProviderConfig{ID: x.ID, Name: x.Name, Protocol: x.Protocol, BaseURL: x.BaseURL, Models: modelInfo}); e != nil {
+		if e := p.catalog.Add(engine.ProviderConfig{ID: x.ID, Name: x.Name, Protocol: x.Protocol, BaseURL: x.BaseURL, DefaultHeaders: defaultHeaders, Models: modelInfo}); e != nil {
 			return nil, e
 		}
 		return map[string]any{"id": x.ID, "models": models}, nil
@@ -205,13 +221,24 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 		if e := json.Unmarshal(r.Params, &x); e != nil {
 			return nil, &acp.Error{Code: acp.InvalidParams, Message: e.Error()}
 		}
+		x.ID = strings.TrimSpace(x.ID)
 		if x.ID == "" {
 			return nil, &acp.Error{Code: acp.InvalidParams, Message: "id required"}
 		}
-		if e := p.catalog.Add(engine.ProviderConfig{ID: x.ID, Name: x.Name, Protocol: x.Protocol, BaseURL: x.BaseURL, Models: x.Models}); e != nil {
+		x.APIKey = engine.NormalizeAPIKey(x.APIKey)
+		if e := engine.ValidateAPIKey(x.APIKey); e != nil {
+			return nil, &acp.Error{Code: acp.InvalidParams, Message: e.Error()}
+		}
+		var defaultHeaders map[string]string
+		if existing, ok := p.catalog.Get(x.ID); ok && len(existing.DefaultHeaders) > 0 {
+			defaultHeaders = existing.DefaultHeaders
+		} else if embedded, ok := engine.EmbeddedProvider(x.ID); ok {
+			defaultHeaders = embedded.DefaultHeaders
+		}
+		if e := p.catalog.Add(engine.ProviderConfig{ID: x.ID, Name: x.Name, Protocol: x.Protocol, BaseURL: x.BaseURL, DefaultHeaders: defaultHeaders, Models: x.Models}); e != nil {
 			return nil, e
 		}
-		if x.APIKey != "" {
+		if x.APIKey != "" && p.creds != nil {
 			if e := p.creds.Set(x.ID, x.APIKey); e != nil {
 				return nil, e
 			}
@@ -354,6 +381,23 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 	}
 }
 
+func isProviderConnected(provider engine.ProviderConfig, creds *engine.CredentialStore, defaults map[string]engine.ProviderConfig) bool {
+	if provider.Connected {
+		return true
+	}
+	if creds != nil {
+		if key, ok := creds.Secret(provider.ID); ok && strings.TrimSpace(key) != "" {
+			return true
+		}
+	}
+	// Catalogs created before the connected flag may contain custom or
+	// overridden providers. Embedded templates alone are not connections.
+	if base, ok := defaults[provider.ID]; !ok || !sameProviderTemplate(provider, base) {
+		return true
+	}
+	return false
+}
+
 func (p *providerExtension) catalogModelIDs() []string {
 	seen := map[string]bool{}
 	var ids []string
@@ -362,25 +406,12 @@ func (p *providerExtension) catalogModelIDs() []string {
 		defaults[item.ID] = item
 	}
 	for _, provider := range p.catalog.List() {
-		connected := provider.Connected
-		if p.creds != nil {
-			if key, ok := p.creds.Secret(provider.ID); ok && strings.TrimSpace(key) != "" {
-				connected = true
-			}
-		}
-		// Catalogs created before the connected flag may contain custom or
-		// overridden providers. Embedded templates alone are not connections.
-		if !connected {
-			if base, ok := defaults[provider.ID]; !ok || !sameProviderTemplate(provider, base) {
-				connected = true
-			}
-		}
-		if !connected {
+		if !isProviderConnected(provider, p.creds, defaults) {
 			continue
 		}
 		for _, model := range provider.Models {
 			modelID := strings.TrimSpace(model.ID)
-			if modelID == "" {
+			if modelID == "" || !engine.IsChatModel(modelID) {
 				continue
 			}
 			id := provider.ID + "/" + modelID

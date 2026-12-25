@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -483,27 +485,27 @@ func TestCatalogProviderToolLoopE2E(t *testing.T) {
 	}
 	cases := []sseCase{
 		{
-			name:     "gemini persisted completions routes to native google and executes tool",
-			provider: "gemini",
-			protocol: "completions",
-			basePath: "/v1beta",
-			model:    "gemini/gemini-2.5-flash",
-			envKey:   "RLA_API_KEY_GEMINI",
-			wantPath: "/v1beta/models/gemini-2.5-flash:streamGenerateContent",
-			step1SSE: "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"lookup\",\"args\":{\"q\":\"hi\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5,\"totalTokenCount\":15}}\n\n",
-			step2SSE: "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"done\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":2,\"totalTokenCount\":22}}\n\n",
+			name:      "gemini persisted completions routes to native google and executes tool",
+			provider:  "gemini",
+			protocol:  "completions",
+			basePath:  "/v1beta",
+			model:     "gemini/gemini-2.5-flash",
+			envKey:    "RLA_API_KEY_GEMINI",
+			wantPath:  "/v1beta/models/gemini-2.5-flash:streamGenerateContent",
+			step1SSE:  "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"lookup\",\"args\":{\"q\":\"hi\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5,\"totalTokenCount\":15}}\n\n",
+			step2SSE:  "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"done\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":2,\"totalTokenCount\":22}}\n\n",
 			wantSteps: 2,
 			wantTool:  true,
 		},
 		{
-			name:     "messages protocol (kimi-coding) executes tool",
-			provider: "kimi-coding",
-			protocol: "messages",
-			model:    "kimi-coding/k2",
-			envKey:   "RLA_API_KEY_KIMI_CODING",
-			wantPath: "/v1/messages",
-			step1SSE: "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"k2\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"lookup\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"q\\\":\\\"hi\\\"}\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
-			step2SSE: "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m2\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"k2\",\"content\":[],\"usage\":{\"input_tokens\":20,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+			name:      "messages protocol (kimi-coding) executes tool",
+			provider:  "kimi-coding",
+			protocol:  "messages",
+			model:     "kimi-coding/k2",
+			envKey:    "RLA_API_KEY_KIMI_CODING",
+			wantPath:  "/v1/messages",
+			step1SSE:  "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"k2\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"lookup\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"q\\\":\\\"hi\\\"}\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+			step2SSE:  "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m2\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"k2\",\"content\":[],\"usage\":{\"input_tokens\":20,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
 			wantSteps: 2,
 			wantTool:  true,
 		},
@@ -617,5 +619,402 @@ func TestCatalogProviderToolLoopE2E(t *testing.T) {
 				t.Fatalf("text=%q, want %q", text.String(), "done")
 			}
 		})
+	}
+}
+
+func TestOpenRouterRequiredHeadersAndMissingKey(t *testing.T) {
+	dir := t.TempDir()
+	cat, err := OpenCatalog(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds, err := OpenCredentials(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Missing API key must fail with a categorized auth error before hitting network.
+	factory := DefaultFactory(creds, cat)
+	if _, err := factory(context.Background(), ModelConfig{Provider: "openrouter", Model: "anthropic/claude-sonnet-4.6"}); err == nil {
+		t.Fatal("expected missing API key error for openrouter")
+	} else {
+		var ce *session.CategorizedError
+		if !errors.As(err, &ce) || ce.Info.Category != "auth" {
+			t.Fatalf("expected CategorizedError auth, got %T: %v", err, err)
+		}
+	}
+
+	// 2. With an API key and embedded catalog DefaultHeaders, requests must
+	// carry Authorization Bearer, Content-Type, HTTP-Referer, and X-Title.
+	var capturedHeader http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedHeader = r.Header.Clone()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"anthropic/claude-sonnet-4.6\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6}}\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	embedded, ok := EmbeddedProvider("openrouter")
+	if !ok {
+		t.Fatal("expected embedded openrouter provider")
+	}
+	if embedded.DefaultHeaders["HTTP-Referer"] == "" || embedded.DefaultHeaders["X-Title"] == "" {
+		t.Fatalf("expected embedded openrouter DefaultHeaders, got %#v", embedded.DefaultHeaders)
+	}
+	embedded.BaseURL = srv.URL
+	if err := cat.Add(embedded); err != nil {
+		t.Fatal(err)
+	}
+	if err := creds.Set("openrouter", "sk-or-test-key"); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := New(dir, Config{Catalog: cat, Credentials: creds, Factory: DefaultFactory(creds, cat)})
+	var out strings.Builder
+	if err := runner.Run(context.Background(), session.Request{Model: "openrouter/anthropic/claude-sonnet-4.6", Prompt: "hi"}, func(ev session.Event) {
+		if ev.Type == "delta" {
+			out.WriteString(ev.Text)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != "ok" {
+		t.Fatalf("out=%q, want ok", out.String())
+	}
+	if got := capturedHeader.Get("Authorization"); got != "Bearer sk-or-test-key" {
+		t.Fatalf("Authorization=%q, want Bearer sk-or-test-key", got)
+	}
+	if got := capturedHeader.Get("Content-Type"); !strings.Contains(got, "application/json") {
+		t.Fatalf("Content-Type=%q, want application/json", got)
+	}
+	if got := capturedHeader.Get("HTTP-Referer"); got == "" {
+		t.Fatalf("missing HTTP-Referer header in %#v", capturedHeader)
+	}
+	if got := capturedHeader.Get("X-Title"); got == "" {
+		t.Fatalf("missing X-Title header in %#v", capturedHeader)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func sseOKResponse(model string) *http.Response {
+	body := fmt.Sprintf("data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":%q,\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6}}\n\ndata: [DONE]\n\n", model)
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+func TestOpenRouterRealConstructorAndAuthScenarios(t *testing.T) {
+	const modelID = "openrouter/google/gemma-4-26b-a4b-it:free"
+
+	runWith := func(t *testing.T, setup func(t *testing.T, cat *Catalog, creds *CredentialStore)) (http.Header, string, int, error) {
+		t.Helper()
+		// Isolate env so host environment keys never leak into the test.
+		t.Setenv("RLA_API_KEY_OPENROUTER", "")
+		t.Setenv("OPENROUTER_API_KEY", "")
+		t.Setenv("OPENAI_API_KEY", "")
+
+		dir := t.TempDir()
+		cat, err := OpenCatalog(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		creds, err := OpenCredentials(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		setup(t, cat, creds)
+
+		var captured http.Header
+		var reqURL string
+		calls := 0
+		client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			captured = r.Header.Clone()
+			reqURL = r.URL.String()
+			return sseOKResponse("google/gemma-4-26b-a4b-it:free"), nil
+		})}
+
+		runner := New(dir, Config{
+			Catalog:     cat,
+			Credentials: creds,
+			Factory:     defaultFactoryWithClient(creds, cat, client),
+		})
+		var out strings.Builder
+		err = runner.Run(context.Background(), session.Request{Model: modelID, Prompt: "hi"}, func(ev session.Event) {
+			if ev.Type == "delta" {
+				out.WriteString(ev.Text)
+			}
+		})
+		if err == nil && out.String() != "ok" {
+			t.Fatalf("out=%q, want ok", out.String())
+		}
+		return captured, reqURL, calls, err
+	}
+
+	t.Run("stored key via real openrouter.New", func(t *testing.T) {
+		hdr, reqURL, calls, err := runWith(t, func(t *testing.T, _ *Catalog, creds *CredentialStore) {
+			if err := creds.Set("openrouter", "sk-or-test-key"); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("calls=%d, want 1", calls)
+		}
+		if reqURL != "https://openrouter.ai/api/v1/chat/completions" {
+			t.Fatalf("url=%q", reqURL)
+		}
+		if got := hdr.Get("Authorization"); got != "Bearer sk-or-test-key" {
+			t.Fatalf("Authorization=%q, want Bearer sk-or-test-key", got)
+		}
+		if hdr.Get("HTTP-Referer") == "" || hdr.Get("X-Title") == "" {
+			t.Fatalf("missing OpenRouter attribution headers: %#v", hdr)
+		}
+	})
+
+	t.Run("RLA_API_KEY_OPENROUTER env fallback", func(t *testing.T) {
+		hdr, _, _, err := runWith(t, func(t *testing.T, _ *Catalog, _ *CredentialStore) {
+			t.Setenv("RLA_API_KEY_OPENROUTER", "sk-or-rla-env")
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := hdr.Get("Authorization"); got != "Bearer sk-or-rla-env" {
+			t.Fatalf("Authorization=%q, want Bearer sk-or-rla-env", got)
+		}
+		if hdr.Get("HTTP-Referer") == "" || hdr.Get("X-Title") == "" {
+			t.Fatalf("missing OpenRouter attribution headers: %#v", hdr)
+		}
+	})
+
+	t.Run("OPENROUTER_API_KEY env fallback", func(t *testing.T) {
+		hdr, _, _, err := runWith(t, func(t *testing.T, _ *Catalog, _ *CredentialStore) {
+			t.Setenv("OPENROUTER_API_KEY", "sk-or-std-env")
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := hdr.Get("Authorization"); got != "Bearer sk-or-std-env" {
+			t.Fatalf("Authorization=%q, want Bearer sk-or-std-env", got)
+		}
+	})
+
+	t.Run("empty stored value does not block env fallback", func(t *testing.T) {
+		hdr, _, _, err := runWith(t, func(t *testing.T, _ *Catalog, creds *CredentialStore) {
+			if err := creds.Set("openrouter", "   "); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("OPENROUTER_API_KEY", "sk-or-std-env")
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := hdr.Get("Authorization"); got != "Bearer sk-or-std-env" {
+			t.Fatalf("Authorization=%q, want Bearer sk-or-std-env", got)
+		}
+	})
+
+	t.Run("whitespace and Bearer prefix normalized", func(t *testing.T) {
+		hdr, _, _, err := runWith(t, func(t *testing.T, _ *Catalog, creds *CredentialStore) {
+			if err := creds.Set("openrouter", "  Bearer sk-or-trimmed-key\n"); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := hdr.Get("Authorization"); got != "Bearer sk-or-trimmed-key" {
+			t.Fatalf("Authorization=%q, want Bearer sk-or-trimmed-key", got)
+		}
+	})
+
+	t.Run("DefaultHeaders auth entries cannot clobber Bearer auth", func(t *testing.T) {
+		hdr, _, _, err := runWith(t, func(t *testing.T, cat *Catalog, creds *CredentialStore) {
+			if err := creds.Set("openrouter", "sk-or-test-key"); err != nil {
+				t.Fatal(err)
+			}
+			embedded, ok := EmbeddedProvider("openrouter")
+			if !ok {
+				t.Fatal("missing embedded openrouter")
+			}
+			embedded.DefaultHeaders["Authorization"] = ""
+			embedded.DefaultHeaders["x-api-key"] = "stale"
+			if err := cat.Add(embedded); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := hdr.Get("Authorization"); got != "Bearer sk-or-test-key" {
+			t.Fatalf("Authorization=%q, want Bearer sk-or-test-key", got)
+		}
+		if got := hdr.Get("x-api-key"); got != "" {
+			t.Fatalf("expected x-api-key stripped, got %q", got)
+		}
+		if hdr.Get("HTTP-Referer") == "" || hdr.Get("X-Title") == "" {
+			t.Fatalf("missing OpenRouter attribution headers: %#v", hdr)
+		}
+	})
+
+	t.Run("missing key fails before network with actionable next step", func(t *testing.T) {
+		_, _, calls, err := runWith(t, func(t *testing.T, _ *Catalog, _ *CredentialStore) {})
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if calls != 0 {
+			t.Fatalf("expected 0 network calls when key missing, got %d", calls)
+		}
+		var ce *session.CategorizedError
+		if !errors.As(err, &ce) || ce.Info.Category != "auth" {
+			t.Fatalf("expected CategorizedError auth, got %T: %v", err, err)
+		}
+		if !strings.Contains(ce.Info.NextStep, "/connect openrouter") || !strings.Contains(ce.Info.NextStep, "OPENROUTER_API_KEY") {
+			t.Fatalf("unexpected NextStep: %q", ce.Info.NextStep)
+		}
+	})
+
+	t.Run("key with internal whitespace fails before network without claiming missing", func(t *testing.T) {
+		_, _, calls, err := runWith(t, func(t *testing.T, _ *Catalog, creds *CredentialStore) {
+			malformed := strings.Repeat("a", 67) + " b"
+			if err := creds.Set("openrouter", malformed); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if calls != 0 {
+			t.Fatalf("expected 0 network calls for whitespace key, got %d", calls)
+		}
+		var ce *session.CategorizedError
+		if !errors.As(err, &ce) || ce.Info.Category != "auth" {
+			t.Fatalf("expected CategorizedError auth, got %T: %v", err, err)
+		}
+		if strings.Contains(strings.ToLower(ce.Info.Message), "missing") {
+			t.Fatalf("expected invalid/whitespace error rather than missing, got %q", ce.Info.Message)
+		}
+		if !strings.Contains(ce.Info.Message, "whitespace") || !strings.Contains(ce.Info.NextStep, "/connect openrouter") {
+			t.Fatalf("unexpected error info: %+v", ce.Info)
+		}
+	})
+
+	t.Run("exact persisted state shape without default_headers via Runner.Run", func(t *testing.T) {
+		t.Setenv("RLA_API_KEY_OPENROUTER", "")
+		t.Setenv("OPENROUTER_API_KEY", "")
+		t.Setenv("OPENAI_API_KEY", "")
+
+		dir := t.TempDir()
+		fakeKey := "sk-or-v1-" + strings.Repeat("x", 60) // 69 chars
+		if err := os.WriteFile(filepath.Join(dir, "credentials.json"), []byte(fmt.Sprintf(`{"openrouter":%q}`, fakeKey)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		provsJSON := `{"openrouter":{"id":"openrouter","name":"openrouter","protocol":"completions","base_url":"https://openrouter.ai/api/v1","models":[{"id":"google/gemma-4-26b-a4b-it:free","context_window":262144,"max_output":16384,"reasoning":true,"reasoning_options":["low","medium","high"]}],"connected":true}}`
+		if err := os.WriteFile(filepath.Join(dir, "providers.json"), []byte(provsJSON), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		cat, err := OpenCatalog(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		creds, err := OpenCredentials(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var captured http.Header
+		var reqURL string
+		client := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				captured = r.Header.Clone()
+				reqURL = r.URL.String()
+				return sseOKResponse("google/gemma-4-26b-a4b-it:free"), nil
+			}),
+		}
+		runner := New(dir, Config{
+			Catalog:     cat,
+			Credentials: creds,
+			Factory:     defaultFactoryWithClient(creds, cat, client),
+		})
+		var out strings.Builder
+		if err := runner.Run(context.Background(), session.Request{Model: modelID, Prompt: "hi"}, func(ev session.Event) {
+			if ev.Type == "delta" {
+				out.WriteString(ev.Text)
+			}
+		}); err != nil {
+			t.Fatalf("unexpected Runner.Run error: %v", err)
+		}
+		if out.String() != "ok" {
+			t.Fatalf("out=%q, want ok", out.String())
+		}
+		if reqURL != "https://openrouter.ai/api/v1/chat/completions" {
+			t.Fatalf("url=%q", reqURL)
+		}
+		if got := captured.Get("Authorization"); got != "Bearer "+fakeKey {
+			t.Fatalf("Authorization=%q, want Bearer %s", got, fakeKey)
+		}
+		if captured.Get("HTTP-Referer") == "" || captured.Get("X-Title") == "" {
+			t.Fatalf("missing OpenRouter attribution headers: %#v", captured)
+		}
+	})
+}
+
+func TestSanitizeDefaultHeadersAcrossProtocolsAndLocalNoKey(t *testing.T) {
+	t.Setenv("RLA_API_KEY_OPENAI", "")
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("RLA_API_KEY_ANTHROPIC", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+
+	dir := t.TempDir()
+	cat, err := OpenCatalog(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds, err := OpenCredentials(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Local openai-compatible server with no key must still work.
+	var localAuth string
+	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		localAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"local-m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer localSrv.Close()
+	if err := cat.Add(ProviderConfig{
+		ID:       "local-llm",
+		Protocol: "openai-compatible",
+		BaseURL:  localSrv.URL + "/v1",
+		Models:   []ModelInfo{{ID: "local-m"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runner := New(dir, Config{Catalog: cat, Credentials: creds, Factory: DefaultFactory(creds, cat)})
+	if err := runner.Run(context.Background(), session.Request{Model: "local-llm/local-m", Prompt: "hi"}, func(session.Event) {}); err != nil {
+		t.Fatalf("local no-key run failed: %v", err)
+	}
+	if localAuth != "" {
+		t.Fatalf("expected empty Authorization for keyless local endpoint, got %q", localAuth)
+	}
+
+	// OpenAI and Anthropic must strip auth-bearing DefaultHeaders so they cannot clobber provider auth.
+	sanitized := sanitizeDefaultHeaders(map[string]string{
+		"Authorization":  "Bearer stale",
+		"X-Api-Key":      "stale",
+		"X-Goog-Api-Key": "stale",
+		"Api-Key":        "stale",
+		"X-Custom":       "keep",
+	})
+	if len(sanitized) != 1 || sanitized["X-Custom"] != "keep" {
+		t.Fatalf("sanitized=%#v, want only X-Custom=keep", sanitized)
 	}
 }

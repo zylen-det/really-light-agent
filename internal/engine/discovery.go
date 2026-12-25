@@ -72,6 +72,7 @@ func doModelsListRequest(ctx context.Context, providerID, protocol, rawBaseURL, 
 	if !ok && resolved != "openai-compatible" && resolved != "llamacpp" && resolved != "openai" && resolved != "codex" {
 		scheme, ok = providerAuthOverrides[strings.ToLower(strings.TrimSpace(providerID))]
 	}
+	apiKey = NormalizeAPIKey(apiKey)
 	if apiKey != "" {
 		if ok {
 			req.Header.Set(scheme.header, apiKey)
@@ -80,6 +81,13 @@ func doModelsListRequest(ctx context.Context, providerID, protocol, rawBaseURL, 
 			}
 		} else {
 			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+	}
+	if embedded, ok := EmbeddedProvider(providerID); ok {
+		for k, v := range sanitizeDefaultHeaders(embedded.DefaultHeaders) {
+			if req.Header.Get(k) == "" {
+				req.Header.Set(k, v)
+			}
 		}
 	}
 	client := &http.Client{Timeout: 20 * time.Second}
@@ -138,11 +146,15 @@ func DiscoverModelInfo(ctx context.Context, providerID, protocol, rawBaseURL, ap
 	var payload struct {
 		Data []struct {
 			ID                         string   `json:"id"`
+			ContextWindow              int64    `json:"context_window"`
+			MaxOutputTokens            int64    `json:"max_output_tokens"`
 			SupportedGenerationMethods []string `json:"supportedGenerationMethods"`
 		} `json:"data"`
 		Models []struct {
 			ID                         string   `json:"id"`
 			Name                       string   `json:"name"`
+			InputTokenLimit            int64    `json:"inputTokenLimit"`
+			OutputTokenLimit           int64    `json:"outputTokenLimit"`
 			SupportedGenerationMethods []string `json:"supportedGenerationMethods"`
 		} `json:"models"`
 	}
@@ -151,17 +163,21 @@ func DiscoverModelInfo(ctx context.Context, providerID, protocol, rawBaseURL, ap
 	}
 	seen := map[string]bool{}
 	info := Info{}
-	add := func(raw string) {
+	add := func(raw string, contextWindow, maxOutput int64) {
 		id := strings.TrimSpace(raw)
 		id = strings.TrimPrefix(id, "models/")
 		if id != "" && !seen[id] {
 			seen[id] = true
-			info.Models = append(info.Models, DiscoveredModel{ID: id})
+			info.Models = append(info.Models, DiscoveredModel{
+				ID:            id,
+				ContextWindow: contextWindow,
+				MaxOutput:     maxOutput,
+			})
 		}
 	}
 	for _, model := range payload.Data {
 		if supportsGenerateContent(model.SupportedGenerationMethods) {
-			add(model.ID)
+			add(model.ID, model.ContextWindow, model.MaxOutputTokens)
 		}
 	}
 	for _, model := range payload.Models {
@@ -169,9 +185,9 @@ func DiscoverModelInfo(ctx context.Context, providerID, protocol, rawBaseURL, ap
 			continue
 		}
 		if model.ID != "" {
-			add(model.ID)
+			add(model.ID, model.InputTokenLimit, model.OutputTokenLimit)
 		} else {
-			add(model.Name)
+			add(model.Name, model.InputTokenLimit, model.OutputTokenLimit)
 		}
 	}
 	if len(info.Models) == 0 {

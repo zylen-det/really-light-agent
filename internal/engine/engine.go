@@ -24,6 +24,7 @@ import (
 	"charm.land/fantasy/providers/google"
 	"charm.land/fantasy/providers/openai"
 	"charm.land/fantasy/providers/openaicompat"
+	"charm.land/fantasy/providers/openrouter"
 	"really-light-agent/internal/session"
 )
 
@@ -134,12 +135,13 @@ type ModelConfig struct{ Provider, Model, BaseURL, Protocol, Reasoning, SessionI
 // ProviderConfig is non-secret provider metadata. API keys are held by
 // CredentialStore and are never embedded here or returned by ListProviders.
 type ProviderConfig struct {
-	ID        string      `json:"id"`
-	Name      string      `json:"name,omitempty"`
-	Protocol  string      `json:"protocol"`
-	BaseURL   string      `json:"base_url,omitempty"`
-	Models    []ModelInfo `json:"models,omitempty"`
-	Connected bool        `json:"connected,omitempty"`
+	ID             string            `json:"id"`
+	Name           string            `json:"name,omitempty"`
+	Protocol       string            `json:"protocol"`
+	BaseURL        string            `json:"base_url,omitempty"`
+	DefaultHeaders map[string]string `json:"default_headers,omitempty"`
+	Models         []ModelInfo       `json:"models,omitempty"`
+	Connected      bool              `json:"connected,omitempty"`
 }
 type ModelInfo struct {
 	ID               string   `json:"id"`
@@ -150,6 +152,53 @@ type ModelInfo struct {
 	CacheTTLSeconds  int64    `json:"cache_ttl_seconds,omitempty"`
 	CacheLookback    int      `json:"cache_lookback,omitempty"`
 	PrefixBinding    bool     `json:"prefix_binding,omitempty"`
+}
+
+func cloneHeaders(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		if strings.TrimSpace(k) != "" {
+			out[k] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// IsChatModel reports whether a catalog model ID represents an interactive
+// chat/coding model rather than an embedding, TTS, image, music, or
+// computer-use-only model.
+func IsChatModel(id string) bool {
+	lower := strings.ToLower(strings.TrimSpace(id))
+	if lower == "" {
+		return false
+	}
+	if i := strings.IndexByte(lower, '/'); i >= 0 {
+		lower = lower[i+1:]
+	}
+	for _, needle := range []string{
+		"embedding", "embed-",
+		"-tts", "tts-",
+		"lyria",
+		"imagen", "-image", "image-", "dall-e",
+		"computer-use",
+		"whisper", "transcribe",
+		"moderation",
+		"realtime",
+		"sora", "veo",
+		"babbage", "davinci",
+		"aqa",
+	} {
+		if strings.Contains(lower, needle) {
+			return false
+		}
+	}
+	return true
 }
 
 // OpenAICompatible returns metadata for a custom OpenAI-compatible endpoint
@@ -197,6 +246,9 @@ func (c *Catalog) Refresh(ctx context.Context) (int, error) {
 		}
 		if strings.TrimSpace(existing.BaseURL) != "" {
 			merged.BaseURL = existing.BaseURL
+		}
+		if len(existing.DefaultHeaders) > 0 {
+			merged.DefaultHeaders = cloneHeaders(existing.DefaultHeaders)
 		}
 		if !reflect.DeepEqual(existing, merged) {
 			c.providers[p.ID] = merged
@@ -305,7 +357,13 @@ func EmbeddedProviders() []ProviderConfig {
 		if strings.EqualFold(string(p.ID), "gemini") && strings.EqualFold(proto, "completions") {
 			proto = "google"
 		}
-		pc := ProviderConfig{ID: string(p.ID), Name: p.Name, Protocol: proto, BaseURL: resolveProviderEndpoint(string(p.ID), p.APIEndpoint)}
+		pc := ProviderConfig{
+			ID:             string(p.ID),
+			Name:           p.Name,
+			Protocol:       proto,
+			BaseURL:        resolveProviderEndpoint(string(p.ID), p.APIEndpoint),
+			DefaultHeaders: cloneHeaders(p.DefaultHeaders),
+		}
 		for _, m := range p.Models {
 			pc.Models = append(pc.Models, ModelInfo{ID: m.ID, ContextWindow: m.ContextWindow, MaxOutput: m.DefaultMaxTokens, Reasoning: m.CanReason(), ReasoningOptions: m.ReasoningEffortLevels()})
 		}
@@ -600,7 +658,15 @@ func New(root string, cfg Config) *Runner {
 	if cfg.Factory == nil {
 		cfg.Factory = DefaultFactory(cfg.Credentials, cfg.Catalog)
 	}
-	return &Runner{factory: cfg.Factory, tools: cfg.Tools, maxHistory: max, catalog: cfg.Catalog, credentials: cfg.Credentials, skills: cfg.SkillLookup, root: root}
+	return &Runner{
+		factory:     cfg.Factory,
+		tools:       cfg.Tools,
+		maxHistory:  max,
+		catalog:     cfg.Catalog,
+		credentials: cfg.Credentials,
+		skills:      cfg.SkillLookup,
+		root:        root,
+	}
 }
 
 // DefaultFactory lazily creates Fantasy providers. A missing key is allowed
@@ -610,7 +676,13 @@ func New(root string, cfg Config) *Runner {
 // options, not a generic OAuth exchange or refresh contract. Provider-specific
 // OAuth should be added only when its official client flow is wired separately.
 func DefaultFactory(creds *CredentialStore, catalog *Catalog) ModelFactory {
-	client := sharedHTTPClient()
+	return defaultFactoryWithClient(creds, catalog, sharedHTTPClient())
+}
+
+func defaultFactoryWithClient(creds *CredentialStore, catalog *Catalog, client *http.Client) ModelFactory {
+	if client == nil {
+		client = sharedHTTPClient()
+	}
 	return func(ctx context.Context, cfg ModelConfig) (fantasy.LanguageModel, error) {
 		if strings.EqualFold(cfg.Provider, "codex") {
 			return newCodexModel(ctx, cfg.Model, cfg.SessionID)
@@ -619,8 +691,20 @@ func DefaultFactory(creds *CredentialStore, catalog *Catalog) ModelFactory {
 		if creds != nil {
 			key, _ = creds.Secret(cfg.Provider)
 		}
+		key = NormalizeAPIKey(key)
+		if err := ValidateAPIKey(key); err != nil {
+			return nil, &session.CategorizedError{
+				Info: session.ErrorInfo{
+					Category: "auth",
+					Message:  fmt.Sprintf("invalid API key for provider %q: contains whitespace", cfg.Provider),
+					NextStep: fmt.Sprintf("Run /connect %s to re-enter your API key without spaces or line breaks.", cfg.Provider),
+				},
+				Err: err,
+			}
+		}
 		base := cfg.BaseURL
 		protocol := strings.ToLower(cfg.Protocol)
+		var headers map[string]string
 		if catalog != nil {
 			if cp, ok := catalog.Get(cfg.Provider); ok {
 				if base == "" {
@@ -629,6 +713,12 @@ func DefaultFactory(creds *CredentialStore, catalog *Catalog) ModelFactory {
 				if protocol == "" {
 					protocol = strings.ToLower(cp.Protocol)
 				}
+				headers = sanitizeDefaultHeaders(cp.DefaultHeaders)
+			}
+		}
+		if len(headers) == 0 {
+			if embedded, ok := EmbeddedProvider(cfg.Provider); ok {
+				headers = sanitizeDefaultHeaders(embedded.DefaultHeaders)
 			}
 		}
 		if base != "" {
@@ -637,28 +727,58 @@ func DefaultFactory(creds *CredentialStore, catalog *Catalog) ModelFactory {
 			}
 		}
 		p := resolveProtocol(cfg.Provider, protocol, base)
+		isOpenRouter := strings.EqualFold(cfg.Provider, "openrouter")
+		if key == "" && (p == "openai" || p == "anthropic" || p == "google" || isOpenRouter || (p == "openai-compatible" && base == "")) {
+			envs := providerEnvVarNames(cfg.Provider)
+			nextStep := fmt.Sprintf("Run /connect %s to configure an API key.", cfg.Provider)
+			if len(envs) > 0 {
+				nextStep = fmt.Sprintf("Run /connect %s to configure an API key, or set %s.", cfg.Provider, strings.Join(envs, " / "))
+			}
+			return nil, &session.CategorizedError{
+				Info: session.ErrorInfo{
+					Category: "auth",
+					Message:  fmt.Sprintf("missing API key for provider %q", cfg.Provider),
+					NextStep: nextStep,
+				},
+			}
+		}
 		var provider fantasy.Provider
 		var err error
-		switch p {
-		case "openai-compatible", "llamacpp":
+		switch {
+		case isOpenRouter && (base == "" || strings.TrimRight(base, "/") == openrouter.DefaultURL):
+			opts := []openrouter.Option{openrouter.WithAPIKey(key), openrouter.WithHTTPClient(client)}
+			if len(headers) > 0 {
+				opts = append(opts, openrouter.WithHeaders(headers))
+			}
+			provider, err = openrouter.New(opts...)
+		case p == "openai-compatible" || p == "llamacpp":
 			opts := []openaicompat.Option{openaicompat.WithAPIKey(key), openaicompat.WithHTTPClient(client)}
 			if base != "" {
 				opts = append(opts, openaicompat.WithBaseURL(base))
 			}
+			if len(headers) > 0 {
+				opts = append(opts, openaicompat.WithHeaders(headers))
+			}
 			provider, err = openaicompat.New(opts...)
-		case "openai":
+		case p == "openai":
 			opts := []openai.Option{openai.WithAPIKey(key), openai.WithHTTPClient(client)}
 			if base != "" {
 				opts = append(opts, openai.WithBaseURL(base))
 			}
+			if len(headers) > 0 {
+				opts = append(opts, openai.WithHeaders(headers))
+			}
 			provider, err = openai.New(opts...)
-		case "anthropic":
+		case p == "anthropic":
 			opts := []anthropic.Option{anthropic.WithAPIKey(key), anthropic.WithHTTPClient(client)}
 			if base != "" {
 				opts = append(opts, anthropic.WithBaseURL(base))
 			}
+			if len(headers) > 0 {
+				opts = append(opts, anthropic.WithHeaders(headers))
+			}
 			provider, err = anthropic.New(opts...)
-		case "google":
+		case p == "google":
 			opts := []google.Option{google.WithGeminiAPIKey(key), google.WithHTTPClient(client)}
 			if base != "" {
 				// The Google SDK adds /v1beta when constructing the request path.
@@ -669,14 +789,14 @@ func DefaultFactory(creds *CredentialStore, catalog *Catalog) ModelFactory {
 			return nil, fmt.Errorf("engine: unsupported provider %q", cfg.Provider)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("engine: initialize %s provider: %w", cfg.Provider, err)
+			return nil, sanitizeProviderError(cfg.Provider, cfg.Model, fmt.Errorf("engine: initialize %s provider: %w", cfg.Provider, err))
 		}
 		if provider == nil {
 			return nil, errors.New("engine: provider initialization failed")
 		}
 		lm, err := provider.LanguageModel(ctx, cfg.Model)
 		if err != nil {
-			return nil, fmt.Errorf("engine: initialize %s model: %w", cfg.Provider, err)
+			return nil, sanitizeProviderError(cfg.Provider, cfg.Model, fmt.Errorf("engine: initialize %s model: %w", cfg.Provider, err))
 		}
 		return wrapToolCallFinishModel(lm), nil
 	}
@@ -799,6 +919,19 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 					contextMax = mi.ContextWindow
 					maxOutput = mi.MaxOutput
 					modelInfo = mi
+					break
+				}
+			}
+		}
+	}
+	if contextMax == 0 {
+		if ep, ok := EmbeddedProvider(provider); ok {
+			for _, mi := range ep.Models {
+				if mi.ID == modelName {
+					contextMax = mi.ContextWindow
+					if maxOutput == 0 {
+						maxOutput = mi.MaxOutput
+					}
 					break
 				}
 			}
@@ -1418,13 +1551,75 @@ func OpenCredentials(root string) (*CredentialStore, error) {
 	}
 	return c, nil
 }
+
+// NormalizeAPIKey trims surrounding whitespace and strips any accidental
+// "Bearer " prefix so credentials are stored and sent as raw tokens.
+func NormalizeAPIKey(key string) string {
+	k := strings.TrimSpace(key)
+	if len(k) > 7 && strings.EqualFold(k[:7], "Bearer ") {
+		k = strings.TrimSpace(k[7:])
+	}
+	return k
+}
+
+// ValidateAPIKey rejects normalized API keys that contain internal whitespace,
+// which cannot form valid HTTP Authorization or API-key headers.
+func ValidateAPIKey(key string) error {
+	if norm := NormalizeAPIKey(key); norm != "" && strings.ContainsAny(norm, " \t\r\n") {
+		return errors.New("API key must not contain spaces or line breaks")
+	}
+	return nil
+}
+
+func isAuthHeader(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "authorization", "x-api-key", "x-goog-api-key", "api-key":
+		return true
+	default:
+		return false
+	}
+}
+
+func sanitizeDefaultHeaders(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		trimmed := strings.TrimSpace(k)
+		if trimmed == "" || isAuthHeader(trimmed) {
+			continue
+		}
+		out[trimmed] = v
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func providerEnvVarNames(provider string) []string {
+	norm := strings.ToUpper(strings.NewReplacer("-", "_", ".", "_", "/", "_").Replace(strings.TrimSpace(provider)))
+	if norm == "" {
+		return nil
+	}
+	names := []string{"RLA_API_KEY_" + norm}
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "gemini", "google":
+		names = append(names, "GEMINI_API_KEY", "GOOGLE_API_KEY")
+	default:
+		names = append(names, norm+"_API_KEY")
+	}
+	return names
+}
+
 func (c *CredentialStore) Set(provider, key string) error {
 	if strings.TrimSpace(provider) == "" {
 		return errors.New("engine: empty provider")
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.values[provider] = key
+	c.values[provider] = NormalizeAPIKey(key)
 	return c.save()
 }
 func (c *CredentialStore) Delete(provider string) error {
@@ -1437,15 +1632,27 @@ func (c *CredentialStore) Secret(provider string) (string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.reloadLocked()
-	v, ok := c.values[provider]
-	if !ok {
-		// Environment credentials are an opt-in escape hatch for ephemeral
-		// deployments; they are read but never persisted or listed.
-		name := "RLA_API_KEY_" + strings.ToUpper(strings.NewReplacer("-", "_", ".", "_", "/", "_").Replace(provider))
-		v = os.Getenv(name)
-		ok = v != ""
+	if v, ok := c.values[provider]; ok {
+		if norm := NormalizeAPIKey(v); norm != "" {
+			return norm, true
+		}
+	} else {
+		for k, v := range c.values {
+			if strings.EqualFold(k, provider) {
+				if norm := NormalizeAPIKey(v); norm != "" {
+					return norm, true
+				}
+			}
+		}
 	}
-	return v, ok
+	// Environment credentials are an opt-in escape hatch for ephemeral
+	// deployments; they are read but never persisted or listed.
+	for _, name := range providerEnvVarNames(provider) {
+		if norm := NormalizeAPIKey(os.Getenv(name)); norm != "" {
+			return norm, true
+		}
+	}
+	return "", false
 }
 func (c *CredentialStore) Providers() []string {
 	c.mu.Lock()

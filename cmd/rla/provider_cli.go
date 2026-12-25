@@ -20,6 +20,21 @@ func providerCLI(root, rawURL, token string, args []string) {
 			return
 		}
 	}
+	if len(args) > 0 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
+		providerUsage(os.Stdout)
+		return
+	}
+	sub := "list"
+	if len(args) > 0 {
+		sub = args[0]
+	}
+	switch sub {
+	case "list", "refresh", "remove", "add":
+	default:
+		fmt.Fprintf(os.Stderr, "rla: unknown provider subcommand %q\n", sub)
+		providerUsage(os.Stderr)
+		os.Exit(1)
+	}
 	u, t, e := ensureDaemon(root, "", rawURL, token)
 	if e != nil {
 		fatal(e)
@@ -28,25 +43,25 @@ func providerCLI(root, rawURL, token string, args []string) {
 	if e != nil {
 		fatal(e)
 	}
-	if len(args) == 0 || args[0] == "list" {
+	if sub == "list" {
 		var out any
-		if e = x.call(context.Background(), "_rla/provider/list", nil, &out); e != nil {
+		if e = x.call(context.Background(), "rla/provider/list", nil, &out); e != nil {
 			fatal(e)
 		}
 		b, _ := json.MarshalIndent(out, "", "  ")
 		fmt.Println(string(b))
 		return
 	}
-	if args[0] == "refresh" {
+	if sub == "refresh" {
 		var out any
-		if e = x.call(context.Background(), "_rla/provider/refresh", nil, &out); e != nil {
+		if e = x.call(context.Background(), "rla/provider/refresh", nil, &out); e != nil {
 			fatal(e)
 		}
 		b, _ := json.MarshalIndent(out, "", "  ")
 		fmt.Println(string(b))
 		return
 	}
-	switch args[0] {
+	switch sub {
 	case "remove":
 		f := flag.NewFlagSet("provider remove", flag.ExitOnError)
 		id := f.String("id", "", "provider id")
@@ -54,7 +69,10 @@ func providerCLI(root, rawURL, token string, args []string) {
 		if *id == "" && f.NArg() > 0 {
 			*id = f.Arg(0)
 		}
-		if e = x.call(context.Background(), "_rla/provider/remove", map[string]string{"id": *id}, nil); e != nil {
+		if *id == "" {
+			fatal(fmt.Errorf("provider remove requires --id <provider>"))
+		}
+		if e = x.call(context.Background(), "rla/provider/remove", map[string]string{"id": *id}, nil); e != nil {
 			fatal(e)
 		}
 	case "add":
@@ -65,7 +83,10 @@ func providerCLI(root, rawURL, token string, args []string) {
 		model := f.String("model", "default", "")
 		stdin := f.Bool("key-stdin", false, "")
 		_ = f.Parse(args[1:])
-		key := os.Getenv("RLA_API_KEY")
+		if *id == "" {
+			fatal(fmt.Errorf("provider add requires --id <provider>"))
+		}
+		key := engine.NormalizeAPIKey(os.Getenv("RLA_API_KEY"))
 		if *stdin {
 			b, _ := io.ReadAll(os.Stdin)
 			key = strings.TrimSpace(string(b))
@@ -74,7 +95,7 @@ func providerCLI(root, rawURL, token string, args []string) {
 		if key != "" {
 			p["apiKey"] = key
 		}
-		if e = x.call(context.Background(), "_rla/provider/add", p, nil); e != nil {
+		if e = x.call(context.Background(), "rla/provider/add", p, nil); e != nil {
 			fatal(e)
 		}
 	}
