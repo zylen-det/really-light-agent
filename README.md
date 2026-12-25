@@ -2,11 +2,29 @@
 
 A **Really Light Agent** with built-in browser control, web search, and MCP support.
 
-Runtime as light as Codex. See the [Linux](.benchmark/codex-vs-rla-linux.md) (2026-12-24 default-vs-default, 20 idle frontends, 60s settle, PSS including backend: `rla` 371 MiB vs Codex shared daemon 1,372–1,380 MiB) and [Windows](.benchmark/codex-vs-rla-windows.md) benchmarks.
-
-Context as lean as Pi. A simple `"hello"` costs about 500 tokens (measured on the minimal built-in system + tool prompt without extra context files; actual usage varies by model and provider).
+Light by design: **322 MiB** total PSS for 20 idle frontends (including the shared daemon) and **755 tokens** for a `"hello"` request. See [Lightness benchmark](#lightness-benchmark), the [full 2026-12-25 report](.benchmark/lightness-2026-12-25.md), and earlier [Linux](.benchmark/codex-vs-rla-linux.md) and [Windows](.benchmark/codex-vs-rla-windows.md) benchmarks.
 
 ![rla command palette](artifacts/tui/current-commands.png)
+
+## Lightness benchmark
+
+Measured 2026-12-23 to 2026-12-25 on one Linux machine, default-vs-default ([full report and token breakdowns](.benchmark/lightness-2026-12-25.md)):
+
+| Agent | 20 Idle Frontends (PSS) | "hello" Tokens (`o200k_base`) | Architecture |
+| --- | ---: | ---: | --- |
+| Claude Code `2.1.318` | 2,624 MiB (8.1x) | 18,465 (24.5x) | One full process per window, no shared backend |
+| opencode `v2.4.3` | 2,234 MiB (6.9x) | 7,485 (9.9x) | 20 TUIs + shared server (285.7 MiB) |
+| pi `1.7.0` | 1,394 MiB (4.3x) | 1,274 (1.7x) | One full process per window, no shared backend |
+| Codex `0.179.0` | 1,376 MiB (range 1,372–1,380) (4.3x) | 6,667 (8.8x) | Default shared app-server, heavy frontends |
+| Crush `v0.104.0` | 727 MiB (726–728) (2.3x) | not measured | Default one full process per window |
+| **rla** `v0.4.0` | **322 MiB** (avg of 318.3 / 326.3) (1x) | **755** (1x) | One shared daemon (~26 MiB) + thin frontends (13–17 MiB each) |
+| jcode `v1.11.7` | 239 MiB (0.74x) | not directly comparable (671 core prompt only, excl. tools) | One shared daemon + thin frontends |
+
+- **Memory**: 20 idle frontends in `120x40` PTYs in an empty directory (launched 0.12s apart, settled 60s, sampled again 10s later) with isolated `HOME`/state and a local fake endpoint. PSS from `/proc/<pid>/smaps_rollup` (shared pages apportioned among processes), including backend/daemon processes and excluding the terminal emulator.
+- **Tokens**: Typed `"hello"` in the real TUI, intercepted the HTTP request, and counted system prompt + tool definitions + message with `tiktoken` `o200k_base` as a uniform yardstick (`rla`: system 0 + tools 754 + hello 1; `pi`: 559 + 714 + 1; `Claude Code`: 1,738 + 14,053 across 14 tools + 2,674 messages/env).
+- **Idle CPU (10s, single-core %)**: `rla` 0.0%, `pi` 0.0%, `Claude Code` 3.0%, `opencode` 7.6%, `Crush` 9.6%.
+- **Key caveats**: `Codex` includes 939 tokens of skills injection partly from the tester's own skills dir; `Claude Code` was tested in API-key mode (`claude-opus-5-5`, deferred tools unloaded); `pi` had no extensions; `opencode` includes its update prompt behavior; `Crush` was in default per-window mode; `jcode` measured lighter than `rla` (its semantic-memory embedding feature is reported to add ~140 MB when enabled); `rla` with the tester's real config measured 287.3 MiB (~287–326 MiB observed range, 322 MiB is the conservative isolated-config average).
+- These are idle/startup figures on one machine, not a fixed ratio everywhere — active use grows all of them. See [`.benchmark/lightness-2026-12-25.md`](.benchmark/lightness-2026-12-25.md) for full details.
 
 ## Install
 
