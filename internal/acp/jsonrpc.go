@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"really-light-agent/internal/session"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -59,6 +60,12 @@ func (f HandlerFunc) Handle(c context.Context, r Request) (any, error) { return 
 
 type MessageReader interface{ ReadMessage() ([]byte, error) }
 type MessageWriter interface{ WriteMessage([]byte) error }
+const (
+	connModeNone uint32 = 0
+	connModeRLA  uint32 = 1
+	connModeACP  uint32 = 2
+)
+
 type Conn struct {
 	read        func() ([]byte, error)
 	write       func([]byte) error
@@ -71,6 +78,7 @@ type Conn struct {
 	closeOnce   sync.Once
 	closeErr    error
 	protocol    atomic.Uint32
+	mode        atomic.Uint32
 	initialized atomic.Bool
 	standard    bool
 	touched     atomic.Bool
@@ -116,6 +124,18 @@ func (c *Conn) releaseSource(source *EventSource) {
 		c.subMu.Unlock()
 	}
 	source.Close()
+}
+
+func (c *Conn) Mode() uint32 { return c.mode.Load() }
+
+func (c *Conn) SetModeRLA(v uint32) {
+	c.mode.Store(connModeRLA)
+	c.protocol.Store(v)
+}
+
+func (c *Conn) SetModeACP() {
+	c.mode.Store(connModeACP)
+	c.standard = true
 }
 
 func (c *Conn) ProtocolVersion() uint32 {
@@ -164,8 +184,9 @@ func NewConn(r MessageReader, w MessageWriter, cl io.Closer) *Conn {
 func (c *Conn) SetHandler(h Handler) {
 	c.handler = h
 	switch h.(type) {
-	case *StandardHandler:
+	case *EditorAdapter:
 		c.standard = true
+		c.mode.Store(connModeACP)
 	}
 }
 func (c *Conn) Close() error {
@@ -231,9 +252,10 @@ func (c *Conn) Serve(ctx context.Context) error {
 			}
 			continue
 		}
-		// Session events must reach the TUI in wire order; dispatching each
-		// notification in a separate goroutine can reorder replay and live data.
-		if req.Method == "_rla/event" && len(req.ID) == 0 {
+		// Session events and ACP updates must stay in wire order; dispatching
+		// each notification in a separate goroutine can reorder deltas, resets,
+		// replay, and live state transitions.
+		if (req.Method == "rla/session/event" || req.Method == "session/update") && len(req.ID) == 0 {
 			c.dispatch(ctx, req)
 		} else {
 			go c.dispatch(ctx, req)
@@ -258,7 +280,7 @@ func (c *Conn) dispatch(ctx context.Context, r Request) {
 		c.touched.Store(true)
 	}
 	v, e := c.handler.Handle(ctx, r)
-	if r.Method == "initialize" && e == nil {
+	if (r.Method == "initialize" || r.Method == "rla/initialize") && e == nil {
 		c.initialized.Store(true)
 	}
 	if len(r.ID) == 0 {
@@ -304,7 +326,8 @@ func (c *Conn) dispatch(ctx context.Context, r Request) {
 					if !ok {
 						return
 					}
-					if c.Notify("_rla/event", map[string]any{"seq": ev.Seq, "cursor": ev.Seq, "event": ev, "subscriptionId": sub.SubscriptionID}) != nil {
+					payload := rlaEventPayload{Event: ev, SubscriptionID: sub.SubscriptionID}
+					if c.Notify("rla/session/event", payload) != nil {
 						return
 					}
 				case <-c.done:
@@ -341,6 +364,11 @@ func (c *Conn) notify(m string, p any, allowClosed bool) error {
 		}
 	}
 	return c.write(b)
+}
+
+type rlaEventPayload struct {
+	session.Event
+	SubscriptionID string `json:"subscriptionId,omitempty"`
 }
 
 func (c *Conn) notifyClosed(m string, p any) error { return c.notify(m, p, true) }

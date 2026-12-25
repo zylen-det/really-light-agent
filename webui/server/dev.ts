@@ -4,14 +4,19 @@ const env = {
   ...process.env,
   NODE_ENV: "development",
 };
-const vite = Bun.spawn(["bunx", "vite", "--host", process.env.VITE_HOST ?? "0.0.0.0", "--port", process.env.VITE_PORT ?? "5173"], {
+const host = process.env.VITE_HOST ?? "127.0.0.1";
+const port = process.env.VITE_PORT ?? "5173";
+const vite = Bun.spawn(["bunx", "vite", "--host", host, "--port", port], {
   stdin: "inherit",
   stdout: "inherit",
   stderr: "inherit",
   env,
 });
 
-console.log(`rla Web UI: http://127.0.0.1:${process.env.VITE_PORT ?? "5173"}`);
+if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
+  console.warn(`WARNING: rla Web UI dev server is exposed on ${host}:${port} (non-localhost).`);
+}
+console.log(`rla Web UI: http://${host === "0.0.0.0" ? "127.0.0.1" : host}:${port}`);
 console.log(`rla ACP daemon: ${process.env.VITE_ACP_WS_URL ?? "ws://127.0.0.1:8788"}`);
 console.log("rla Web UI connects directly to the ACP daemon; no proxy is started.");
 

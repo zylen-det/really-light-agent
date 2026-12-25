@@ -85,16 +85,8 @@ func probeDaemon(ctx context.Context, target daemonTarget, token string) (probeS
 	}
 	defer x.c.Close()
 
-	var initRes struct {
-		Info struct {
-			Name string `json:"name"`
-		} `json:"info"`
-	}
-	if err := x.call(ctx, "initialize", map[string]any{"protocolVersion": 2}, &initRes); err != nil {
-		return probeCollision, err
-	}
-	if initRes.Info.Name != "really-light-agent" {
-		return probeCollision, fmt.Errorf("unexpected server %q", initRes.Info.Name)
+	if x.infoName != "really-light-agent" {
+		return probeCollision, fmt.Errorf("unexpected server %q", x.infoName)
 	}
 	return probeReady, nil
 }

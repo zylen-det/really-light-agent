@@ -1,8 +1,8 @@
 package acp
 
-// This file contains the stdio-oriented ACP surface. ACP v2 is the primary
-// negotiated protocol, with a schema-valid v1 compatibility path for clients
-// that still use the legacy initialize and prompt shapes.
+// External ACP editors only (Zed, etc.). Own frontends (TUI, CLI, WebUI) never use this adapter.
+// ACP v2 is the primary negotiated protocol, with a schema-valid v1 compatibility path
+// for clients that still use the legacy initialize and prompt shapes.
 
 import (
 	"context"
@@ -20,10 +20,11 @@ import (
 	"really-light-agent/internal/version"
 )
 
-type StandardHandler struct {
+type EditorAdapter struct {
 	Manager       *session.Manager
 	mu            sync.Mutex
 	idem          map[string]string
+	activeTools   map[string][]string
 	closed        closeRegistry
 	ConfigOptions func(session.Snapshot) []map[string]any
 	DefaultModel  func(context.Context) string
@@ -40,8 +41,8 @@ type sessionCreateResult struct {
 	Seq       uint64 `json:"seq"`
 }
 
-func NewStandardHandler(m *session.Manager) *StandardHandler {
-	return &StandardHandler{Manager: m, idem: map[string]string{}, mcp: map[string][]*stdioMCP{}}
+func NewEditorAdapter(m *session.Manager) *EditorAdapter {
+	return &EditorAdapter{Manager: m, idem: map[string]string{}, activeTools: map[string][]string{}, mcp: map[string][]*stdioMCP{}}
 }
 
 func advertisedCommands() []map[string]any {
@@ -85,7 +86,7 @@ type initParams struct {
 	ProtocolVersion any `json:"protocolVersion"`
 }
 
-func (h *StandardHandler) Handle(ctx context.Context, r Request) (any, error) {
+func (h *EditorAdapter) Handle(ctx context.Context, r Request) (any, error) {
 	if h == nil || h.Manager == nil {
 		return nil, &Error{Code: InternalError, Message: "session manager unavailable"}
 	}
@@ -130,6 +131,9 @@ func (h *StandardHandler) Handle(ctx context.Context, r Request) (any, error) {
 			}
 		}
 		result := map[string]any{"protocolVersion": v}
+		if cwd, err := os.Getwd(); err == nil && cwd != "" {
+			result["defaultCwd"] = cwd
+		}
 		if v >= 2 {
 			// ACP v2 puts capabilities at the response root.  Capability
 			// markers are objects ({}), not legacy boolean flags.
@@ -159,6 +163,16 @@ func (h *StandardHandler) Handle(ctx context.Context, r Request) (any, error) {
 		}
 		if !filepath.IsAbs(p.CWD) {
 			return nil, &Error{Code: InvalidParams, Message: "cwd must be absolute"}
+		}
+		info, statErr := os.Stat(p.CWD)
+		if statErr != nil {
+			if os.IsNotExist(statErr) {
+				return nil, &Error{Code: InvalidParams, Message: fmt.Sprintf("working directory does not exist: %s", p.CWD)}
+			}
+			return nil, &Error{Code: InvalidParams, Message: fmt.Sprintf("invalid working directory: %v", statErr)}
+		}
+		if !info.IsDir() {
+			return nil, &Error{Code: InvalidParams, Message: fmt.Sprintf("working directory is not a directory: %s", p.CWD)}
 		}
 		if len(p.MCPServers) > 0 {
 			for _, server := range p.MCPServers {
@@ -206,6 +220,10 @@ func (h *StandardHandler) Handle(ctx context.Context, r Request) (any, error) {
 		if c := ConnFromContext(ctx); c != nil && c.ProtocolVersion() >= 2 {
 			result["availableCommands"] = advertisedCommands()
 		}
+		for _, pending := range h.Manager.PendingPermissions(p.SessionID) {
+			data, _ := json.Marshal(pending)
+			go h.requestPermission(ctx, p.SessionID, session.Event{Type: "permission", SessionID: p.SessionID, Text: pending.Description, Data: data})
+		}
 		return result, nil
 	case "session/set_config_option":
 		return h.setConfig(ctx, r.Params)
@@ -236,6 +254,10 @@ func (h *StandardHandler) Handle(ctx context.Context, r Request) (any, error) {
 		result := map[string]any{"configOptions": h.configOptionsFor(ctx, s)}
 		if c := ConnFromContext(ctx); c != nil && c.ProtocolVersion() >= 2 {
 			result["availableCommands"] = advertisedCommands()
+		}
+		for _, pending := range h.Manager.PendingPermissions(p.SessionID) {
+			data, _ := json.Marshal(pending)
+			go h.requestPermission(ctx, p.SessionID, session.Event{Type: "permission", SessionID: p.SessionID, Text: pending.Description, Data: data})
 		}
 		return result, nil
 	case "session/close":
@@ -404,7 +426,7 @@ func (h *StandardHandler) Handle(ctx context.Context, r Request) (any, error) {
 				switch spec.Type {
 				case "start":
 					after := uint64(0)
-					_, ch, closeFn, se := h.Manager.Subscribe(p.SessionID, after)
+					startSnap, ch, closeFn, se := h.Manager.Subscribe(p.SessionID, after)
 					if se != nil {
 						return nil, se
 					}
@@ -414,7 +436,7 @@ func (h *StandardHandler) Handle(ctx context.Context, r Request) (any, error) {
 					// buffered history event because replayInitial treats its after
 					// argument as the event cursor.
 					first := h.replayInitial(ctx, p.SessionID, 0, ch)
-					go func() { defer closeFn(); h.forwardFrom(ctx, p.SessionID, snap.TurnID, ch, first, true, snap.Seq) }()
+					go func() { defer closeFn(); h.forwardFrom(ctx, p.SessionID, startSnap.TurnID, ch, first, true, startSnap.Seq) }()
 				case "recent":
 					recent, ch, closeFn, se := h.Manager.SubscribeRecent(p.SessionID, spec.Limit)
 					if se != nil {
@@ -444,6 +466,10 @@ func (h *StandardHandler) Handle(ctx context.Context, r Request) (any, error) {
 		if c := ConnFromContext(ctx); c != nil && c.ProtocolVersion() >= 2 {
 			result["availableCommands"] = advertisedCommands()
 		}
+		for _, pending := range h.Manager.PendingPermissions(p.SessionID) {
+			data, _ := json.Marshal(pending)
+			go h.requestPermission(ctx, p.SessionID, session.Event{Type: "permission", SessionID: p.SessionID, Text: pending.Description, Data: data})
+		}
 		return result, nil
 	case "session/prompt":
 		return h.prompt(ctx, r)
@@ -457,48 +483,6 @@ func (h *StandardHandler) Handle(ctx context.Context, r Request) (any, error) {
 			return nil, sessionError(e, p.SessionID)
 		}
 		return map[string]any{}, nil
-	case "_rla/session/replay-before":
-		var p struct {
-			SessionID string `json:"sessionId"`
-			Before    uint64 `json:"before"`
-			Limit     int    `json:"limit"`
-		}
-		if e := json.Unmarshal(r.Params, &p); e != nil {
-			return nil, &Error{Code: InvalidParams, Message: e.Error()}
-		}
-		if p.SessionID == "" {
-			return nil, &Error{Code: InvalidParams, Message: "sessionId required"}
-		}
-		entries, e := historyPageBefore(h.Manager, p.SessionID, p.Before, p.Limit)
-		if e != nil {
-			return nil, sessionError(e, p.SessionID)
-		}
-		version := uint32(2)
-		if c := ConnFromContext(ctx); c != nil {
-			version = c.ProtocolVersion()
-		}
-		updates := make([]map[string]any, 0, len(entries))
-		var oldest, newest uint64
-		for _, entry := range entries {
-			ev := entry.Event()
-			// Historical usage snapshots must not overwrite the live context
-			// meter, and permissions are transcript records rather than prompts.
-			if ev.Type == "usage" || ev.Type == "permission" {
-				continue
-			}
-			_, update, ok := buildSessionUpdate(ev, version, true)
-			if !ok {
-				continue
-			}
-			updates = append(updates, update)
-			if oldest == 0 || ev.Seq < oldest {
-				oldest = ev.Seq
-			}
-			if ev.Seq > newest {
-				newest = ev.Seq
-			}
-		}
-		return map[string]any{"updates": updates, "oldest": oldest, "newest": newest, "count": len(updates)}, nil
 	case "session/resolve_permission", "session/permission_response":
 		var p struct {
 			SessionID, PermissionID string
@@ -523,7 +507,7 @@ func sessionError(err error, id string) error {
 	return err
 }
 
-func (h *StandardHandler) prompt(ctx context.Context, r Request) (any, error) {
+func (h *EditorAdapter) prompt(ctx context.Context, r Request) (any, error) {
 	var raw struct {
 		SessionID      string          `json:"sessionId"`
 		Prompt         json.RawMessage `json:"prompt"`
@@ -579,7 +563,7 @@ func (h *StandardHandler) prompt(ctx context.Context, r Request) (any, error) {
 	if c := ConnFromContext(ctx); c != nil && c.ProtocolVersion() >= 2 {
 		go func() {
 			time.Sleep(5 * time.Millisecond)
-			_ = c.Notify("session/update", map[string]any{"sessionId": raw.SessionID, "update": map[string]any{"sessionUpdate": "user_message_chunk", "content": map[string]any{"type": "text", "text": text}, "messageId": turn, "role": "user"}})
+			_ = c.Notify("session/update", map[string]any{"sessionId": raw.SessionID, "update": map[string]any{"sessionUpdate": "user_message_chunk", "content": map[string]any{"type": "text", "text": text}, "messageId": turn + ":user"}})
 			defer closeFn()
 			h.forward(ctx, raw.SessionID, turn, ch)
 		}()
@@ -616,10 +600,10 @@ func (h *StandardHandler) prompt(ctx context.Context, r Request) (any, error) {
 	}
 }
 
-func (h *StandardHandler) forward(ctx context.Context, id, turn string, ch <-chan session.Event) {
+func (h *EditorAdapter) forward(ctx context.Context, id, turn string, ch <-chan session.Event) {
 	h.forwardFrom(ctx, id, turn, ch, nil, false, 0)
 }
-func (h *StandardHandler) replayInitial(ctx context.Context, id string, after uint64, ch <-chan session.Event) *session.Event {
+func (h *EditorAdapter) replayInitial(ctx context.Context, id string, after uint64, ch <-chan session.Event) *session.Event {
 	var first *session.Event
 	for {
 		select {
@@ -651,7 +635,7 @@ done:
 	}
 	return first
 }
-func (h *StandardHandler) forwardFrom(ctx context.Context, id, turn string, ch <-chan session.Event, first *session.Event, replay bool, replayUntil uint64) {
+func (h *EditorAdapter) forwardFrom(ctx context.Context, id, turn string, ch <-chan session.Event, first *session.Event, replay bool, replayUntil uint64) {
 	activeSent := false
 	finishReplay := func() {
 		h.replayComplete(ctx, id, "")
@@ -777,7 +761,7 @@ func (h *StandardHandler) forwardFrom(ctx context.Context, id, turn string, ch <
 		}
 	}
 }
-func (h *StandardHandler) sendRunning(ctx context.Context, id string, sent *bool) {
+func (h *EditorAdapter) sendRunning(ctx context.Context, id string, sent *bool) {
 	if *sent {
 		return
 	}
@@ -786,7 +770,7 @@ func (h *StandardHandler) sendRunning(ctx context.Context, id string, sent *bool
 	}
 	*sent = true
 }
-func (h *StandardHandler) forwardEvent(ctx context.Context, id, turn string, ev session.Event) {
+func (h *EditorAdapter) forwardEvent(ctx context.Context, id, turn string, ev session.Event) {
 	if c := ConnFromContext(ctx); c != nil && c.IsClosed(id) {
 		return
 	}
@@ -794,26 +778,36 @@ func (h *StandardHandler) forwardEvent(ctx context.Context, id, turn string, ev 
 		return
 	}
 	if ev.Type == "permission" {
-		h.requestPermission(ctx, id, ev)
+		go h.requestPermission(ctx, id, ev)
 	} else {
 		h.notify(ctx, id, ev)
 	}
 }
-func (h *StandardHandler) replayComplete(ctx context.Context, id, turn string) {
+func (h *EditorAdapter) replayComplete(ctx context.Context, id, turn string) {
 	if c := ConnFromContext(ctx); c != nil {
 		_ = c.Notify("session/update", map[string]any{"sessionId": id, "update": map[string]any{"sessionUpdate": "replay_complete", "turnId": turn}})
 	}
 }
-func (h *StandardHandler) sessionInfo(ctx context.Context, id string, s session.Snapshot) {
+func (h *EditorAdapter) sessionInfo(ctx context.Context, id string, s session.Snapshot) {
 	if c := ConnFromContext(ctx); c != nil {
-		_ = c.Notify("session/update", map[string]any{"sessionId": id, "update": map[string]any{"sessionUpdate": "session_info_update", "sessionId": s.ID, "cwd": s.CWD, "model": s.Model, "reasoningEffort": s.Reasoning, "turnId": s.TurnID, "text": s.Text, "updatedAt": s.UpdatedAt}})
+		_ = c.Notify("session/update", map[string]any{"sessionId": id, "update": map[string]any{
+			"sessionUpdate": "session_info_update",
+			"sessionId":     s.ID,
+			"cwd":           s.CWD,
+			"updatedAt":     s.UpdatedAt,
+			"_meta": map[string]any{"rla": map[string]any{
+				"model":           s.Model,
+				"reasoningEffort": s.Reasoning,
+				"turnId":          s.TurnID,
+				"text":            s.Text,
+			}},
+		}})
 	}
 }
 
-func (h *StandardHandler) requestPermission(ctx context.Context, sessionID string, ev session.Event) {
+func (h *EditorAdapter) requestPermission(ctx context.Context, sessionID string, ev session.Event) {
 	c := ConnFromContext(ctx)
 	if c == nil {
-		_ = h.Manager.ResolvePermission(sessionID, ev.Text, false)
 		return
 	}
 	var p struct{ ID, Tool, Description string }
@@ -826,26 +820,28 @@ func (h *StandardHandler) requestPermission(ctx context.Context, sessionID strin
 	}
 	r := map[string]any{"sessionId": sessionID, "toolCall": map[string]any{"toolCallId": p.ID, "title": p.Description, "kind": "other", "rawInput": map[string]any{"tool": p.Tool}}, "options": []map[string]any{{"optionId": "allow", "name": "Allow", "kind": "allow_once"}, {"optionId": "deny", "name": "Deny", "kind": "reject_once"}}}
 	// No timeout: an approval waits for the client as long as the session
-	// itself is willing to wait. Only a disconnect (context cancellation)
-	// resolves the request.
+	// itself is willing to wait. A single frontend disconnecting (context
+	// cancellation) must NOT deny the permission; another frontend or a
+	// reconnecting client can still answer it.
 	result, err := c.Call(ctx, "session/request_permission", r)
+	if err != nil {
+		return
+	}
 	allow := false
-	if err == nil {
-		var out struct {
-			Outcome struct {
-				OptionID string `json:"optionId"`
-			} `json:"outcome"`
-		}
-		if b, e := json.Marshal(result); e == nil && json.Unmarshal(b, &out) == nil {
-			allow = out.Outcome.OptionID == "allow" || out.Outcome.OptionID == "allow_once"
-		}
+	var out struct {
+		Outcome struct {
+			OptionID string `json:"optionId"`
+		} `json:"outcome"`
+	}
+	if b, e := json.Marshal(result); e == nil && json.Unmarshal(b, &out) == nil {
+		allow = out.Outcome.OptionID == "allow" || out.Outcome.OptionID == "allow_once"
 	}
 	_ = h.Manager.ResolvePermission(sessionID, p.ID, allow)
 }
-func (h *StandardHandler) notify(ctx context.Context, id string, ev session.Event) {
+func (h *EditorAdapter) notify(ctx context.Context, id string, ev session.Event) {
 	h.notifyWith(ctx, id, ev, false, false)
 }
-func (h *StandardHandler) notifyWith(ctx context.Context, id string, ev session.Event, allowClosed, replay bool) {
+func (h *EditorAdapter) notifyWith(ctx context.Context, id string, ev session.Event, allowClosed, replay bool) {
 	c := ConnFromContext(ctx)
 	if c == nil {
 		return
@@ -857,30 +853,83 @@ func (h *StandardHandler) notifyWith(ctx context.Context, id string, ev session.
 	if allowClosed {
 		send = c.notifyClosed
 	}
+	if !replay && c.ProtocolVersion() >= 2 && (ev.Type == "tool_start" || ev.Type == "tool_input") {
+		if msgID := eventMessageID(ev); msgID != "" {
+			if tc := toolCallUpdate(ev); tc["toolCallId"] != nil {
+				if tcID, ok := tc["toolCallId"].(string); ok && tcID != "" {
+					h.trackToolCall(msgID, tcID)
+				}
+			}
+		}
+	}
 	method, update, ok := buildSessionUpdate(ev, c.ProtocolVersion(), replay)
 	if !ok {
 		return
 	}
 	_ = send(method, map[string]any{"sessionId": id, "update": update})
+	if ev.Type == "message_reset" && c.ProtocolVersion() >= 2 {
+		msgID := eventMessageID(ev)
+		_ = send("session/update", map[string]any{
+			"sessionId": id,
+			"update": map[string]any{
+				"sessionUpdate": "agent_thought",
+				"messageId":     msgID,
+				"content":       []any{},
+			},
+		})
+		for _, tcID := range h.drainTrackedTools(msgID) {
+			_ = send("session/update", map[string]any{
+				"sessionId": id,
+				"update": map[string]any{
+					"sessionUpdate": "tool_call_update",
+					"toolCallId":    tcID,
+					"status":        "failed",
+				},
+			})
+		}
+	}
 }
 
-// buildSessionUpdate translates one session event to the ACP update payload.
-// It is shared by live forwarding and bounded history replay.
+func (h *EditorAdapter) trackToolCall(msgID, tcID string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.activeTools == nil {
+		h.activeTools = map[string][]string{}
+	}
+	for _, existing := range h.activeTools[msgID] {
+		if existing == tcID {
+			return
+		}
+	}
+	h.activeTools[msgID] = append(h.activeTools[msgID], tcID)
+}
+
+func (h *EditorAdapter) drainTrackedTools(msgID string) []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	tools := h.activeTools[msgID]
+	delete(h.activeTools, msgID)
+	return tools
+}
+
+// buildSessionUpdate translates one session event to a spec-compliant ACP
+// update payload. Custom rla metadata is placed under _meta.rla rather than at
+// the root of spec types.
 func buildSessionUpdate(ev session.Event, protocolVersion uint32, replay bool) (string, map[string]any, bool) {
 	method := "session/update"
 	if ev.Type == "permission" {
 		method = "session/request_permission"
 	}
 	updateType := ev.Type
-	// During live forwarding, delta/text already streamed the assistant reply;
-	// the flushed assistant message entry is only for durable history replay.
-	if ev.Type == "reasoning_start" || ev.Type == "reasoning_usage" || ev.Type == "reasoning_end" && !replay || ev.Type == "reasoning_delta" && replay || ev.Type == "message" && ev.Role != "user" && !replay {
+	if ev.Type == "reasoning_start" || ev.Type == "reasoning_usage" {
 		return "", nil, false
 	}
 	if protocolVersion >= 2 {
 		switch ev.Type {
-		case "reasoning_delta", "reasoning_end":
+		case "reasoning_delta":
 			updateType = "agent_thought_chunk"
+		case "reasoning_end":
+			updateType = "agent_thought"
 		case "delta", "text":
 			updateType = "agent_message_chunk"
 		case "tool_start", "tool_input", "tool_end":
@@ -893,6 +942,11 @@ func buildSessionUpdate(ev session.Event, protocolVersion uint32, replay bool) (
 			}
 		case "summary":
 			updateType = "agent_message_chunk"
+		case "message_reset":
+			// Standard ACP v2 clients replace message content on agent_message.
+			updateType = "agent_message"
+		case "message_start", "message_end", "status", "error":
+			updateType = "_rla/" + ev.Type
 		case "turn_end":
 			// v2 represents completion with the idle state snapshot; the
 			// legacy agent_turn_complete discriminator is not in the v2
@@ -903,6 +957,10 @@ func buildSessionUpdate(ev session.Event, protocolVersion uint32, replay bool) (
 			updateType = "state_update"
 		case "usage":
 			updateType = "usage_update"
+		default:
+			if !strings.HasPrefix(updateType, "_") {
+				updateType = "_rla/" + updateType
+			}
 		}
 	}
 	if protocolVersion < 2 {
@@ -917,30 +975,50 @@ func buildSessionUpdate(ev session.Event, protocolVersion uint32, replay bool) (
 		}
 	}
 	update := map[string]any{"sessionUpdate": updateType}
+	rlaMeta := map[string]any{}
 	if protocolVersion >= 2 && ev.Seq > 0 {
-		// Clients use the durable event cursor to page older history.
-		update["seq"] = ev.Seq
+		rlaMeta["seq"] = ev.Seq
+	}
+	if ev.Attempt > 0 {
+		rlaMeta["attempt"] = ev.Attempt
+	}
+	if ev.Status != "" {
+		rlaMeta["status"] = ev.Status
 	}
 	if updateType == "agent_turn_complete" && protocolVersion < 2 {
 		return "", nil, false
 	}
-	if updateType == "agent_message_chunk" || updateType == "agent_thought_chunk" || updateType == "user_message_chunk" {
+	messageID := eventMessageID(ev)
+	switch updateType {
+	case "agent_message_chunk", "agent_thought_chunk", "agent_thought", "user_message_chunk":
 		update["content"] = map[string]any{"type": "text", "text": ev.Text}
-		messageID := ev.TurnID
-		if messageID == "" {
-			messageID = fmt.Sprintf("history-%d", ev.Seq)
+		if updateType == "agent_thought" {
+			update["content"] = []map[string]any{{"type": "text", "text": ev.Text}}
+		}
+		if updateType == "user_message_chunk" && !strings.HasSuffix(messageID, ":user") {
+			messageID = messageID + ":user"
 		}
 		update["messageId"] = messageID
-		if updateType == "user_message_chunk" {
-			// A turn contains two transcript messages. Keep the user entry
-			// separate from the assistant entry; sharing the turn ID makes the
-			// Web UI merge the assistant reply into the user bubble on replay.
-			update["messageId"] = messageID + ":user"
-			update["role"] = "user"
-		} else {
-			update["role"] = "assistant"
+		if updateType == "agent_thought_chunk" || updateType == "agent_thought" {
+			if partID := reasoningPartID(ev.Data); partID != "" {
+				rlaMeta["partId"] = partID
+			}
 		}
-	} else if updateType == "agent_turn_complete" {
+	case "agent_message":
+		update["messageId"] = messageID
+		if ev.Type == "message_reset" {
+			update["content"] = []any{}
+			rlaMeta["reset"] = true
+			if len(ev.Data) > 0 {
+				var data any
+				if json.Unmarshal(ev.Data, &data) == nil {
+					rlaMeta["data"] = data
+				}
+			}
+		} else {
+			update["content"] = []map[string]any{{"type": "text", "text": ev.Text}}
+		}
+	case "agent_turn_complete":
 		stop := "end_turn"
 		switch ev.Text {
 		case "cancelled":
@@ -949,7 +1027,7 @@ func buildSessionUpdate(ev session.Event, protocolVersion uint32, replay bool) (
 			stop = "error"
 		}
 		update["stopReason"] = stop
-	} else if updateType == "usage_update" {
+	case "usage_update":
 		var usage struct {
 			ContextUsed int64 `json:"context_used"`
 			ContextMax  int64 `json:"context_max"`
@@ -957,11 +1035,12 @@ func buildSessionUpdate(ev session.Event, protocolVersion uint32, replay bool) (
 		_ = json.Unmarshal(ev.Data, &usage)
 		update["used"] = usage.ContextUsed
 		update["size"] = usage.ContextMax
-	} else if updateType == "tool_call_update" {
+	case "tool_call_update":
+		rlaMeta["messageId"] = messageID
 		for key, value := range toolCallUpdate(ev) {
 			update[key] = value
 		}
-	} else if updateType == "state_update" {
+	case "state_update":
 		state := "idle"
 		if ev.Type != "turn_end" || ev.Text == "running" {
 			state = ev.Text
@@ -976,55 +1055,47 @@ func buildSessionUpdate(ev session.Event, protocolVersion uint32, replay bool) (
 			}
 			update["stopReason"] = stop
 		}
-	} else {
-		update["text"] = ev.Text
+	default:
+		if messageID != "" {
+			rlaMeta["messageId"] = messageID
+		}
+		if ev.Text != "" {
+			rlaMeta["text"] = ev.Text
+		}
 		if len(ev.Data) > 0 {
 			var data any
 			if json.Unmarshal(ev.Data, &data) == nil {
-				update["data"] = data
+				rlaMeta["data"] = data
 			}
 		}
+	}
+	if len(rlaMeta) > 0 {
+		update["_meta"] = map[string]any{"rla": rlaMeta}
 	}
 	return method, update, true
 }
 
-// historyPageBefore returns up to limit entries before the cursor, extending
-// the page backward so it starts at a turn boundary when possible. A page
-// boundary inside a turn would split assistant segments and tool call/result
-// groups across two independently rendered windows.
-func historyPageBefore(m *session.Manager, id string, before uint64, limit int) ([]session.Entry, error) {
-	entries, err := m.HistoryBefore(id, before, limit)
-	if err != nil || len(entries) == 0 {
-		return entries, err
+func eventMessageID(ev session.Event) string {
+	if ev.MessageID != "" {
+		return ev.MessageID
 	}
-	turn := entries[0].Event().TurnID
-	if turn == "" {
-		return entries, nil
+	if ev.TurnID != "" {
+		return ev.TurnID
 	}
-	pageSize := limit
-	if pageSize <= 0 || pageSize > 500 {
-		pageSize = 200
+	return fmt.Sprintf("history-%d", ev.Seq)
+}
+
+func reasoningPartID(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
 	}
-	for {
-		first := entries[0].Event()
-		prev, err := m.HistoryBefore(id, first.Seq, pageSize)
-		if err != nil || len(prev) == 0 {
-			return entries, err
-		}
-		start := len(prev)
-		for start > 0 && prev[start-1].Event().TurnID == turn {
-			start--
-		}
-		if start == len(prev) {
-			// The immediately preceding entry belongs to another turn, so the
-			// page already starts at a boundary.
-			return entries, nil
-		}
-		entries = append(append([]session.Entry(nil), prev[start:]...), entries...)
-		if start > 0 {
-			return entries, nil
-		}
+	var payload struct {
+		ID string `json:"id"`
 	}
+	if json.Unmarshal(raw, &payload) == nil {
+		return payload.ID
+	}
+	return ""
 }
 
 func toolCallUpdate(ev session.Event) map[string]any {
@@ -1136,4 +1207,4 @@ func promptText(raw json.RawMessage) string {
 	return ""
 }
 
-var _ Handler = (*StandardHandler)(nil)
+var _ Handler = (*EditorAdapter)(nil)

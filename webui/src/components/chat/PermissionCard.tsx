@@ -31,7 +31,8 @@ const resultLabel = (permission: PendingPermission) => {
 };
 
 export const PermissionCard: FC<PermissionCardProps> = ({ permission, onSelect }) => {
-  const detail = subjectDetail(permission);
+  const rawDetail = subjectDetail(permission);
+  const detail = rawDetail && rawDetail !== permission.request.title ? rawDetail : "";
 
   return (
     <div className={["permission", permission.response && "resolved"].filter(Boolean).join(" ")}>

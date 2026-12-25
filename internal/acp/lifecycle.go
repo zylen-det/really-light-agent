@@ -30,7 +30,11 @@ type sessionListResult struct {
 	NextCursor string            `json:"nextCursor,omitempty"`
 }
 
-func (h *StandardHandler) sessionList(_ context.Context, raw json.RawMessage) (any, error) {
+func (h *EditorAdapter) sessionList(_ context.Context, raw json.RawMessage) (any, error) {
+	return listSessions(h.Manager, raw)
+}
+
+func listSessions(m *session.Manager, raw json.RawMessage) (any, error) {
 	var p sessionListParams
 	if len(raw) > 0 {
 		if e := json.Unmarshal(raw, &p); e != nil {
@@ -48,7 +52,7 @@ func (h *StandardHandler) sessionList(_ context.Context, raw json.RawMessage) (a
 	if p.Limit < 0 || p.Limit > 1000 {
 		return nil, &Error{Code: InvalidParams, Message: "limit out of range"}
 	}
-	all, e := h.Manager.List(0, 0)
+	all, e := m.List(0, 0)
 	if e != nil {
 		return nil, e
 	}
@@ -87,7 +91,7 @@ func (h *StandardHandler) sessionList(_ context.Context, raw json.RawMessage) (a
 	}
 	return sessionListResult{Sessions: out, NextCursor: next}, nil
 }
-func (h *StandardHandler) sessionDelete(ctx context.Context, raw json.RawMessage) (any, error) {
+func (h *EditorAdapter) sessionDelete(ctx context.Context, raw json.RawMessage) (any, error) {
 	var p struct {
 		SessionID string `json:"sessionId"`
 	}

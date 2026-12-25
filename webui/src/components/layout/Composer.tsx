@@ -1,10 +1,12 @@
 import { useRef } from "react";
 import type { FC } from "react";
 import { ComposerPrimitive, useAui, useAuiState } from "@assistant-ui/react";
-import type { AgentState } from "../../types/acp";
+import type { AgentState, ConnectionState } from "../../types/acp";
 import { PlusIcon, SendIcon, StopIcon } from "../Icons";
 
 interface ComposerProps {
+  connection: ConnectionState;
+  modalOpen: boolean;
   agentState: AgentState;
   sessionReady: boolean;
   modeLabel: string;
@@ -18,6 +20,8 @@ interface ComposerProps {
 }
 
 export const Composer: FC<ComposerProps> = ({
+  connection,
+  modalOpen,
   agentState,
   sessionReady,
   modeLabel,
@@ -33,9 +37,20 @@ export const Composer: FC<ComposerProps> = ({
   const aui = useAui();
   const text = useAuiState((s) => s.composer.text);
 
-  const isActive = agentState !== "idle";
+  const isConnected = connection === "ready";
+  const isActive = isConnected && agentState !== "idle";
   const isEmpty = !text && !attachments.length;
-  const canSend = isActive || (sessionReady && (Boolean(text.trim()) || attachments.length > 0));
+  const interactive = isConnected && !modalOpen;
+  const canSend = interactive && (isActive || (sessionReady && (Boolean(text.trim()) || attachments.length > 0)));
+  const inputDisabled = !interactive || (!sessionReady && !isActive);
+  const placeholder =
+    connection === "disconnected"
+      ? "Daemon disconnected — auto-reconnecting…"
+      : connection === "connecting"
+        ? "Connecting to rla daemon…"
+        : sessionReady
+          ? "Message ACP Agent (or /fork, /compact, /model, /mcp, /skill, /connect)"
+          : "Resume or create a session to continue";
 
   const submit = () => {
     if (isActive) {
@@ -69,6 +84,7 @@ export const Composer: FC<ComposerProps> = ({
           type="button"
           aria-label="Attach files"
           title="Attach files"
+          disabled={!interactive || !sessionReady}
           onClick={() => fileInputRef.current?.click()}
         >
           <PlusIcon />
@@ -78,6 +94,7 @@ export const Composer: FC<ComposerProps> = ({
           type="button"
           title={modeLabel}
           aria-label={`Configuration: ${modeLabel}`}
+          disabled={!interactive}
           onClick={onOpenConfig}
         >
           <span>{modeLabel}</span>
@@ -105,9 +122,9 @@ export const Composer: FC<ComposerProps> = ({
           className="prompt"
           rows={1}
           maxRows={6}
-          placeholder={sessionReady ? "Message ACP Agent" : "Resume or create a session to continue"}
+          placeholder={placeholder}
           aria-label="Message ACP Agent"
-          disabled={!sessionReady && !isActive}
+          disabled={inputDisabled}
           submitMode="enter"
           unstable_insertNewlineOnTouchEnter
           addAttachmentOnPaste={false}

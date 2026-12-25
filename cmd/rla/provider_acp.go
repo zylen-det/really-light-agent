@@ -26,9 +26,9 @@ type providerExtension struct {
 
 func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, error) {
 	switch r.Method {
-	case "_rla/system-context/get":
+	case "rla/system-context/get":
 		return map[string]string{"content": engine.ReadGlobalSystemContext(p.root)}, nil
-	case "_rla/system-context/set":
+	case "rla/system-context/set":
 		var x struct {
 			Content string `json:"content"`
 		}
@@ -39,7 +39,7 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 			return nil, e
 		}
 		return map[string]bool{"ok": true}, nil
-	case "_rla/provider/refresh":
+	case "rla/provider/refresh":
 		if len(r.Params) > 0 && string(r.Params) != "null" && string(r.Params) != "{}" {
 			return nil, &acp.Error{Code: acp.InvalidParams, Message: "refresh takes no parameters"}
 		}
@@ -48,17 +48,22 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 			return nil, e
 		}
 		return map[string]any{"refreshed": true, "added": added, "providers": len(p.catalog.List())}, nil
-	case "_rla/provider/list":
+	case "rla/provider/list":
 		out := p.catalog.List()
+		defaults := make(map[string]engine.ProviderConfig)
+		for _, item := range engine.EmbeddedProviders() {
+			defaults[item.ID] = item
+		}
 		for i := range out {
 			out[i].Models = nil
+			out[i].Connected = isProviderConnected(out[i], p.creds, defaults)
 		}
 		return out, nil
-	case "_rla/provider/models":
+	case "rla/provider/models":
 		ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		defer cancel()
 		return map[string]any{"models": p.availableModelIDs(ctx)}, nil
-	case "_rla/provider/model-context":
+	case "rla/provider/model-context":
 		var params struct {
 			Model string `json:"model"`
 		}
@@ -68,7 +73,7 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 		ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		defer cancel()
 		return map[string]int64{"contextMax": engine.ModelContextWindow(ctx, p.catalog, p.creds, params.Model)}, nil
-	case "_rla/session/set-permission-mode":
+	case "rla/session/set-permission-mode":
 		if p.manager == nil {
 			return nil, &acp.Error{Code: acp.InternalError, Message: "session manager unavailable"}
 		}
@@ -83,7 +88,7 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 			return nil, providerSessionError(err, x.SessionID)
 		}
 		return map[string]string{"mode": x.Mode}, nil
-	case "_rla/session/reasoning-options", "_rla/session/set-reasoning":
+	case "rla/session/reasoning-options", "rla/session/set-reasoning":
 		if p.manager == nil {
 			return nil, &acp.Error{Code: acp.InternalError, Message: "session manager unavailable"}
 		}
@@ -104,7 +109,7 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 		if err != nil {
 			return nil, err
 		}
-		if r.Method == "_rla/session/set-reasoning" {
+		if r.Method == "rla/session/set-reasoning" {
 			valid := x.Value == ""
 			for _, option := range options {
 				if option == x.Value {
@@ -120,7 +125,7 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 			}
 		}
 		return map[string]any{"model": snapshot.Model, "current": snapshot.Reasoning, "options": options}, nil
-	case "_rla/provider/connect":
+	case "rla/provider/connect":
 		var x struct {
 			ID, Name, Protocol, BaseURL string
 			APIKey                      string `json:"apiKey"`
@@ -212,7 +217,7 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 			return nil, e
 		}
 		return map[string]any{"id": x.ID, "models": models}, nil
-	case "_rla/provider/add":
+	case "rla/provider/add":
 		var x struct {
 			ID, Name, Protocol, BaseURL string
 			Models                      []engine.ModelInfo
@@ -244,7 +249,7 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 			}
 		}
 		return map[string]any{"id": x.ID, "configured": true}, nil
-	case "_rla/provider/remove":
+	case "rla/provider/remove":
 		var x struct {
 			ID string `json:"id"`
 		}
@@ -261,7 +266,7 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 			}
 		}
 		return map[string]any{"removed": x.ID}, nil
-	case "_rla/session/compact":
+	case "rla/session/compact":
 		if p.manager == nil {
 			return nil, &acp.Error{Code: acp.InternalError, Message: "session manager unavailable"}
 		}
@@ -276,7 +281,7 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 			return nil, providerSessionError(e, x.SessionID)
 		}
 		return map[string]any{"sessionId": x.SessionID, "queued": queued, "message": compactMessage(queued)}, nil
-	case "_rla/ecosystem/manage":
+	case "rla/ecosystem/manage":
 		if p.toolset == nil || p.manager == nil {
 			return nil, &acp.Error{Code: acp.InternalError, Message: "ecosystem unavailable"}
 		}
@@ -307,11 +312,14 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 			return nil, &acp.Error{Code: acp.InvalidParams, Message: "explicit confirmation required"}
 		}
 		var err error
+		var warning string
 		switch x.Action {
 		case "toggle":
 			err = p.toolset.SetEcosystemEnabled(x.Kind, x.Name, x.Enabled)
 			if err == nil && x.Kind == "mcp" && x.Enabled {
-				_ = p.toolset.RefreshMCP(ctx, x.SessionID, x.Name)
+				if refreshErr := p.toolset.RefreshMCP(ctx, x.SessionID, x.Name); refreshErr != nil {
+					warning = refreshErr.Error()
+				}
 			}
 		case "install":
 			if x.Kind != "skill" {
@@ -330,7 +338,15 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 			}
 			err = p.toolset.RegisterMCP(server)
 			if err == nil {
-				_ = p.toolset.RefreshMCP(ctx, x.SessionID, x.Name)
+				if refreshErr := p.toolset.RefreshMCP(ctx, x.SessionID, x.Name); refreshErr != nil {
+					warning = refreshErr.Error()
+				}
+			}
+		case "remove":
+			if x.Kind == "mcp" {
+				err = p.toolset.RemoveMCP(x.Name)
+			} else {
+				err = p.toolset.RemoveSkill(x.Name)
 			}
 		default:
 			return nil, &acp.Error{Code: acp.InvalidParams, Message: "unknown ecosystem action"}
@@ -338,8 +354,12 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true}, nil
-	case "_rla/ecosystem/list":
+		res := map[string]any{"ok": true}
+		if warning != "" {
+			res["warning"] = warning
+		}
+		return res, nil
+	case "rla/ecosystem/list":
 		if p.toolset == nil {
 			return nil, &acp.Error{Code: acp.InternalError, Message: "tool discovery unavailable"}
 		}

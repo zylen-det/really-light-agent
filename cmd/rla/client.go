@@ -17,6 +17,7 @@ import (
 type rpcClient struct {
 	c          *acp.Conn
 	url, token string
+	infoName   string
 	mu         sync.Mutex
 	subs       map[string]chan session.Event
 	subIDs     map[string]string
@@ -29,7 +30,7 @@ func (x *rpcClient) ModelContextWindow(ctx context.Context, model string) (int64
 	var result struct {
 		ContextMax int64 `json:"contextMax"`
 	}
-	err := x.call(ctx, "_rla/provider/model-context", map[string]string{"model": model}, &result)
+	err := x.call(ctx, "rla/provider/model-context", map[string]string{"model": model}, &result)
 	return result.ContextMax, err
 }
 
@@ -40,20 +41,20 @@ func newRPCClient(ctx context.Context, url, token string) (*rpcClient, error) {
 	}
 	x := &rpcClient{c: c, url: url, token: token, subs: map[string]chan session.Event{}, subIDs: map[string]string{}}
 	c.SetHandler(acp.HandlerFunc(func(_ context.Context, r acp.Request) (any, error) {
-		if r.Method == "_rla/event" {
+		if r.Method == "rla/session/event" {
 			var p struct {
-				Event          session.Event `json:"event"`
-				SubscriptionID string        `json:"subscriptionId"`
+				session.Event
+				SubscriptionID string `json:"subscriptionId"`
 			}
 			if json.Unmarshal(r.Params, &p) == nil {
 				x.mu.Lock()
-				if ch := x.subs[p.Event.SessionID]; ch != nil && (p.SubscriptionID == "" || p.SubscriptionID == x.subIDs[p.Event.SessionID]) {
+				if ch := x.subs[p.SessionID]; ch != nil && (p.SubscriptionID == "" || p.SubscriptionID == x.subIDs[p.SessionID]) {
 					select {
 					case ch <- p.Event:
 					default:
 						close(ch)
-						delete(x.subs, p.Event.SessionID)
-						delete(x.subIDs, p.Event.SessionID)
+						delete(x.subs, p.SessionID)
+						delete(x.subIDs, p.SessionID)
 					}
 				}
 				x.mu.Unlock()
@@ -71,6 +72,23 @@ func newRPCClient(ctx context.Context, url, token string) (*rpcClient, error) {
 		}
 		x.mu.Unlock()
 	}()
+	rawInit, e := c.Call(ctx, "rla/initialize", map[string]any{
+		"protocolVersion": acp.RLAProtocolVersion,
+		"clientInfo":      map[string]string{"name": "rla-cli"},
+	})
+	if e != nil {
+		_ = c.Close()
+		return nil, e
+	}
+	var initRes struct {
+		Info struct {
+			Name string `json:"name"`
+		} `json:"info"`
+	}
+	if b, err := json.Marshal(rawInit); err == nil {
+		_ = json.Unmarshal(b, &initRes)
+	}
+	x.infoName = initRes.Info.Name
 	return x, nil
 }
 
@@ -109,7 +127,7 @@ func (x *rpcClient) SubscribeWindow(ctx context.Context, id string, width, heigh
 		Snapshot session.Snapshot `json:"snapshot"`
 		Events   []session.Event  `json:"events"`
 	}
-	err := x.call(ctx, "_rla/session/subscribe-window", map[string]any{"sessionId": id, "width": width, "height": height, "subscriptionId": subscriptionID}, &result)
+	err := x.call(ctx, "rla/session/subscribe", map[string]any{"sessionId": id, "width": width, "height": height, "subscriptionId": subscriptionID}, &result)
 	if err == nil {
 		return result.Snapshot, result.Events, ch, nil
 	}
@@ -121,14 +139,8 @@ func (x *rpcClient) SubscribeWindow(ctx context.Context, id string, width, heigh
 	}
 	x.mu.Unlock()
 	var rpcErr *acp.Error
-	if errors.As(err, &rpcErr) {
-		if rpcErr.Code == acp.MethodNotFound {
-			fallback, e := x.SubscribeRecent(ctx, id)
-			return session.Snapshot{}, nil, fallback, e
-		}
-		if rpcErr.Code == acp.ServerError && strings.Contains(rpcErr.Message, "subscription superseded") {
-			return session.Snapshot{}, nil, nil, fmt.Errorf("%w: %v", tui.ErrSubscriptionSuperseded, err)
-		}
+	if errors.As(err, &rpcErr) && rpcErr.Code == acp.ServerError && strings.Contains(rpcErr.Message, "subscription superseded") {
+		return session.Snapshot{}, nil, nil, fmt.Errorf("%w: %v", tui.ErrSubscriptionSuperseded, err)
 	}
 	return session.Snapshot{}, nil, nil, err
 }
@@ -147,19 +159,11 @@ func (x *rpcClient) subscribe(ctx context.Context, id string, after uint64, rece
 	x.subIDs[id] = subscriptionID
 	x.mu.Unlock()
 	var s session.Snapshot
-	method := "session/subscribe"
 	params := map[string]any{"sessionId": id, "after": after, "subscriptionId": subscriptionID}
 	if recent {
-		method = "_rla/session/subscribe-recent"
 		params["limit"] = 200
 	}
-	err := x.call(ctx, method, params, &s)
-	if recent && err != nil {
-		var rpcErr *acp.Error
-		if errors.As(err, &rpcErr) && rpcErr.Code == acp.MethodNotFound {
-			err = x.call(ctx, "session/subscribe", params, &s)
-		}
-	}
+	err := x.call(ctx, "rla/session/subscribe", params, &s)
 	if e := err; e != nil {
 		x.mu.Lock()
 		if x.subs[id] == ch {
@@ -181,23 +185,23 @@ func (x *rpcClient) Prompt(ctx context.Context, id, prompt string) error {
 	return e
 }
 func (x *rpcClient) PromptWithMode(ctx context.Context, id, prompt, mode string) error {
-	return x.call(ctx, "session/prompt", map[string]any{"sessionId": id, "prompt": prompt, "mode": mode}, nil)
+	return x.call(ctx, "rla/session/prompt", map[string]any{"sessionId": id, "prompt": prompt, "mode": mode}, nil)
 }
 func (x *rpcClient) PromptImages(ctx context.Context, id, prompt string, images []session.Image) error {
-	return x.call(ctx, "_rla/session/prompt-images", map[string]any{"sessionId": id, "prompt": prompt, "images": images}, nil)
+	return x.call(ctx, "rla/session/prompt", map[string]any{"sessionId": id, "prompt": prompt, "images": images}, nil)
 }
 func (x *rpcClient) PromptID(ctx context.Context, id, prompt string) (string, error) {
 	var v struct {
 		TurnID string `json:"turnId"`
 	}
-	e := x.call(ctx, "session/prompt", map[string]any{"sessionId": id, "prompt": prompt}, &v)
+	e := x.call(ctx, "rla/session/prompt", map[string]any{"sessionId": id, "prompt": prompt}, &v)
 	return v.TurnID, e
 }
 func (x *rpcClient) Cancel(ctx context.Context, id string) error {
-	return x.call(ctx, "session/cancel", map[string]string{"sessionId": id}, nil)
+	return x.call(ctx, "rla/session/cancel", map[string]string{"sessionId": id}, nil)
 }
 func (x *rpcClient) Permission(ctx context.Context, id, pid string, allow bool) error {
-	return x.call(ctx, "permission/resolve", map[string]any{"sessionId": id, "permissionId": pid, "allow": allow}, nil)
+	return x.call(ctx, "rla/permission/resolve", map[string]any{"sessionId": id, "permissionId": pid, "allow": allow}, nil)
 }
 func (x *rpcClient) Create(ctx context.Context, cwd, model, reasoning string) (session.Snapshot, error) {
 	var s session.Snapshot
@@ -209,12 +213,12 @@ func (x *rpcClient) Create(ctx context.Context, cwd, model, reasoning string) (s
 		return s, err
 	}
 	cwd = absolute
-	e := x.call(ctx, "session/new", map[string]string{"cwd": cwd, "model": model, "reasoning": reasoning}, &s)
+	e := x.call(ctx, "rla/session/new", map[string]string{"cwd": cwd, "model": model, "reasoning": reasoning}, &s)
 	return s, e
 }
 func (x *rpcClient) Get(ctx context.Context, id string) (session.Snapshot, error) {
 	var s session.Snapshot
-	err := x.call(ctx, "session/get", map[string]string{"sessionId": id}, &s)
+	err := x.call(ctx, "rla/session/get", map[string]string{"sessionId": id}, &s)
 	return s, err
 }
 func (x *rpcClient) String() string {
@@ -226,19 +230,19 @@ func (x *rpcClient) String() string {
 func (x *rpcClient) Command(ctx context.Context, id, method, arg string) error {
 	switch method {
 	case "permission":
-		return x.call(ctx, "_rla/session/set-permission-mode", map[string]string{"sessionId": id, "mode": arg}, nil)
+		return x.call(ctx, "rla/session/set-permission-mode", map[string]string{"sessionId": id, "mode": arg}, nil)
 	case "resume":
 		var s session.Snapshot
-		return x.call(ctx, "session/resume", map[string]string{"sessionId": arg}, &s)
+		return x.call(ctx, "rla/session/get", map[string]string{"sessionId": arg}, &s)
 	case "fork":
 		var s session.Snapshot
-		return x.call(ctx, "session/fork", map[string]string{"sessionId": id, "leaf": arg}, &s)
+		return x.call(ctx, "rla/session/fork", map[string]string{"sessionId": id, "leaf": arg}, &s)
 	case "tree":
-		_, e := x.c.Call(ctx, "session/history", map[string]any{"sessionId": id, "offset": 0, "limit": 100})
+		_, e := x.c.Call(ctx, "rla/session/history", map[string]any{"sessionId": id, "offset": 0, "limit": 100})
 		return e
 	case "model", "reasoning":
 		var s session.Snapshot
-		if e := x.call(ctx, "session/get", map[string]string{"sessionId": id}, &s); e != nil {
+		if e := x.call(ctx, "rla/session/get", map[string]string{"sessionId": id}, &s); e != nil {
 			return e
 		}
 		if method == "model" {
@@ -247,11 +251,13 @@ func (x *rpcClient) Command(ctx context.Context, id, method, arg string) error {
 			}
 			s.Model = arg
 		} else {
-			return x.call(ctx, "_rla/session/set-reasoning", map[string]string{"sessionId": id, "value": arg}, nil)
+			return x.call(ctx, "rla/session/set-reasoning", map[string]string{"sessionId": id, "value": arg}, nil)
 		}
-		return x.call(ctx, "session/configure", map[string]any{"sessionId": id, "model": s.Model, "reasoning": s.Reasoning}, nil)
+		return x.call(ctx, "rla/session/configure", map[string]any{"sessionId": id, "model": s.Model, "reasoning": s.Reasoning}, nil)
 	case "jumpto":
-		return x.call(ctx, "session/switch", map[string]string{"sessionId": id, "leaf": arg}, nil)
+		return x.call(ctx, "rla/session/switch", map[string]string{"sessionId": id, "leaf": arg}, nil)
+	case "queue-clear":
+		return x.call(ctx, "rla/session/clear-queue", map[string]string{"sessionId": id}, nil)
 	}
 	return fmt.Errorf("unsupported command %s", method)
 }
@@ -260,7 +266,7 @@ func (x *rpcClient) ReasoningOptions(ctx context.Context, id string) ([]string, 
 	var out struct {
 		Options []string `json:"options"`
 	}
-	err := x.call(ctx, "_rla/session/reasoning-options", map[string]string{"sessionId": id}, &out)
+	err := x.call(ctx, "rla/session/reasoning-options", map[string]string{"sessionId": id}, &out)
 	return out.Options, err
 }
 
@@ -277,7 +283,7 @@ func (x *rpcClient) ProviderConnect(ctx context.Context, cfg tui.ProviderConfig)
 	var out struct {
 		Models []string `json:"models"`
 	}
-	if err := x.call(ctx, "_rla/provider/connect", params, &out); err != nil {
+	if err := x.call(ctx, "rla/provider/connect", params, &out); err != nil {
 		var rpcErr *acp.Error
 		if errors.As(err, &rpcErr) && rpcErr.Code == acp.MethodNotFound {
 			return nil, fmt.Errorf("connected daemon does not support provider connection; restart it with the current rla binary")
@@ -289,7 +295,7 @@ func (x *rpcClient) ProviderConnect(ctx context.Context, cfg tui.ProviderConfig)
 
 func (x *rpcClient) ProviderTemplates(ctx context.Context) ([]tui.ProviderTemplate, error) {
 	var out []tui.ProviderTemplate
-	if err := x.call(ctx, "_rla/provider/list", nil, &out); err != nil {
+	if err := x.call(ctx, "rla/provider/list", nil, &out); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -299,7 +305,7 @@ func (x *rpcClient) ModelOptions(ctx context.Context, _ string) ([]string, error
 	var out struct {
 		Models []string `json:"models"`
 	}
-	if err := x.call(ctx, "_rla/provider/models", nil, &out); err != nil {
+	if err := x.call(ctx, "rla/provider/models", nil, &out); err != nil {
 		return nil, err
 	}
 	return out.Models, nil
@@ -315,7 +321,7 @@ func (x *rpcClient) ListSessions(ctx context.Context) ([]tui.SessionItem, error)
 			UpdatedAt time.Time `json:"updatedAt"`
 		} `json:"sessions"`
 	}
-	if err := x.call(ctx, "session/list", nil, &out); err != nil {
+	if err := x.call(ctx, "rla/session/list", nil, &out); err != nil {
 		return nil, err
 	}
 	items := make([]tui.SessionItem, 0, len(out.Sessions))
@@ -345,10 +351,13 @@ func (x *rpcClient) Session(ctx context.Context, id, method, arg string) (sessio
 		}
 		return x.Create(ctx, cwd, arg, "")
 	case "resume":
-		e := x.call(ctx, "session/load", map[string]string{"sessionId": arg}, &s)
+		e := x.call(ctx, "rla/session/get", map[string]string{"sessionId": arg}, &s)
 		return s, e
 	case "fork":
-		e := x.call(ctx, "session/fork", map[string]string{"sessionId": id, "leaf": arg}, &s)
+		e := x.call(ctx, "rla/session/fork", map[string]string{"sessionId": id, "leaf": arg}, &s)
+		return s, e
+	case "delete":
+		e := x.call(ctx, "rla/session/delete", map[string]string{"sessionId": id}, nil)
 		return s, e
 	default:
 		return s, fmt.Errorf("unsupported session command %s", method)
@@ -356,18 +365,18 @@ func (x *rpcClient) Session(ctx context.Context, id, method, arg string) (sessio
 }
 func (x *rpcClient) History(ctx context.Context, id string, offset, limit int) ([]session.Entry, error) {
 	var out []session.Entry
-	e := x.call(ctx, "session/history", map[string]any{"sessionId": id, "offset": offset, "limit": limit}, &out)
+	e := x.call(ctx, "rla/session/history", map[string]any{"sessionId": id, "offset": offset, "limit": limit}, &out)
 	return out, e
 }
 
 func (x *rpcClient) HistoryBefore(ctx context.Context, id string, before uint64, limit int) ([]session.Entry, error) {
 	var out []session.Entry
-	err := x.call(ctx, "_rla/session/history-before", map[string]any{"sessionId": id, "before": before, "limit": limit}, &out)
+	err := x.call(ctx, "rla/session/history-before", map[string]any{"sessionId": id, "before": before, "limit": limit}, &out)
 	return out, err
 }
 func (x *rpcClient) HistoryAfter(ctx context.Context, id string, after uint64, limit int) ([]session.Entry, error) {
 	var out []session.Entry
-	err := x.call(ctx, "_rla/session/history-after", map[string]any{"sessionId": id, "after": after, "limit": limit}, &out)
+	err := x.call(ctx, "rla/session/history-after", map[string]any{"sessionId": id, "after": after, "limit": limit}, &out)
 	return out, err
 }
 func (x *rpcClient) SearchHistory(ctx context.Context, id, query string, from uint64, backward bool) (uint64, bool, error) {
@@ -375,7 +384,7 @@ func (x *rpcClient) SearchHistory(ctx context.Context, id, query string, from ui
 		Seq     uint64 `json:"seq"`
 		Wrapped bool   `json:"wrapped"`
 	}
-	err := x.call(ctx, "_rla/session/history-search", map[string]any{"sessionId": id, "query": query, "after": from, "backward": backward}, &result)
+	err := x.call(ctx, "rla/session/history-search", map[string]any{"sessionId": id, "query": query, "after": from, "backward": backward}, &result)
 	return result.Seq, result.Wrapped, err
 }
 
@@ -393,7 +402,7 @@ func (x *rpcClient) Slash(ctx context.Context, id, method, arg string) (string, 
 			Queued  bool   `json:"queued"`
 			Message string `json:"message"`
 		}
-		if e := x.call(ctx, "_rla/session/compact", map[string]string{"sessionId": id}, &out); e != nil {
+		if e := x.call(ctx, "rla/session/compact", map[string]string{"sessionId": id}, &out); e != nil {
 			return "", e
 		}
 		if out.Message == "" {
@@ -410,7 +419,7 @@ func (x *rpcClient) Slash(ctx context.Context, id, method, arg string) (string, 
 				URI         string `json:"uri"`
 			} `json:"items"`
 		}
-		if e := x.call(ctx, "_rla/ecosystem/list", map[string]string{"sessionId": id, "kind": kind}, &out); e != nil {
+		if e := x.call(ctx, "rla/ecosystem/list", map[string]string{"sessionId": id, "kind": kind}, &out); e != nil {
 			return "", e
 		}
 		if len(out.Items) == 0 {
@@ -453,7 +462,7 @@ func (x *rpcClient) Ecosystem(ctx context.Context, id, kind, action, name, sourc
 	var out struct {
 		Items []tui.EcosystemItem `json:"items"`
 	}
-	err := x.call(ctx, "_rla/ecosystem/manage", map[string]any{"sessionId": id, "kind": kind, "action": action, "name": name, "source": source, "transport": transport, "enabled": enabled, "confirmed": confirmed}, &out)
+	err := x.call(ctx, "rla/ecosystem/manage", map[string]any{"sessionId": id, "kind": kind, "action": action, "name": name, "source": source, "transport": transport, "enabled": enabled, "confirmed": confirmed}, &out)
 	return out.Items, err
 }
 
@@ -461,10 +470,10 @@ func (x *rpcClient) GetSystemContext(ctx context.Context) (string, error) {
 	var out struct {
 		Content string `json:"content"`
 	}
-	err := x.call(ctx, "_rla/system-context/get", nil, &out)
+	err := x.call(ctx, "rla/system-context/get", nil, &out)
 	return out.Content, err
 }
 
 func (x *rpcClient) SetSystemContext(ctx context.Context, content string) error {
-	return x.call(ctx, "_rla/system-context/set", map[string]string{"content": content}, nil)
+	return x.call(ctx, "rla/system-context/set", map[string]string{"content": content}, nil)
 }

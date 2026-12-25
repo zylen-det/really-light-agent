@@ -6,7 +6,7 @@ import type {
   UsageUpdate,
 } from "../types/acp";
 
-const mockAgent = { agentId: "opencode", agentName: "Mock ACP Agent" } as const;
+const mockAgent = { agentId: "rla", agentName: "rla" } as const;
 
 export const demoSessions: SessionInfo[] = [
   {

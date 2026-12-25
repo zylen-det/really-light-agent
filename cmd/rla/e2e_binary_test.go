@@ -152,10 +152,10 @@ func TestBinaryServeConnectToolAndResumeE2E(t *testing.T) {
 	sid := sessions[0].ID
 
 	// Verify permission mode RPC works and rejects invalid mode.
-	if err := rpc.call(ctx, "_rla/session/set-permission-mode", map[string]string{"sessionId": sid, "mode": "ask"}, nil); err != nil {
+	if err := rpc.call(ctx, "rla/session/set-permission-mode", map[string]string{"sessionId": sid, "mode": "ask"}, nil); err != nil {
 		t.Fatalf("set-permission-mode(ask): %v", err)
 	}
-	if err := rpc.call(ctx, "_rla/session/set-permission-mode", map[string]string{"sessionId": sid, "mode": "invalid-mode"}, nil); err == nil {
+	if err := rpc.call(ctx, "rla/session/set-permission-mode", map[string]string{"sessionId": sid, "mode": "invalid-mode"}, nil); err == nil {
 		t.Fatal("expected invalid permission mode to fail")
 	}
 

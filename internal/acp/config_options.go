@@ -12,7 +12,7 @@ import (
 func configOptions(s session.Snapshot) []map[string]any {
 	return []map[string]any{{"configId": "model", "type": "select", "name": "Model", "currentValue": s.Model, "options": []map[string]any{{"value": s.Model, "name": s.Model}}}, {"configId": "reasoning", "type": "select", "name": "Reasoning", "currentValue": s.Reasoning, "options": []map[string]any{{"value": "", "name": "Default"}, {"value": "low", "name": "Low"}, {"value": "high", "name": "High"}}}}
 }
-func (h *StandardHandler) availableConfigOptions(s session.Snapshot) []map[string]any {
+func (h *EditorAdapter) availableConfigOptions(s session.Snapshot) []map[string]any {
 	if h.ConfigOptions != nil {
 		return h.ConfigOptions(s)
 	}
@@ -22,7 +22,7 @@ func (h *StandardHandler) availableConfigOptions(s session.Snapshot) []map[strin
 // configOptionsFor serializes the internal v2-shaped catalog using the wire
 // names expected by the negotiated protocol.  ACP v1 calls the stable option
 // identifier `id`; ACP v2 calls it `configId`.
-func (h *StandardHandler) configOptionsFor(ctx context.Context, s session.Snapshot) []map[string]any {
+func (h *EditorAdapter) configOptionsFor(ctx context.Context, s session.Snapshot) []map[string]any {
 	opts := h.availableConfigOptions(s)
 	c := ConnFromContext(ctx)
 	if c == nil || c.ProtocolVersion() >= 2 {
@@ -71,7 +71,7 @@ func (h *StandardHandler) configOptionsFor(ctx context.Context, s session.Snapsh
 // initialConfig validates and applies the optional setup-time configuration
 // entries. Unknown or inapplicable entries are intentionally ignored by ACP;
 // malformed entries and duplicate configIds are invalid params.
-func (h *StandardHandler) initialConfig(cwd, model, reasoning, permission string, entries []map[string]any) (string, string, string, error) {
+func (h *EditorAdapter) initialConfig(cwd, model, reasoning, permission string, entries []map[string]any) (string, string, string, error) {
 	if entries == nil {
 		return model, reasoning, permission, nil
 	}
@@ -159,7 +159,7 @@ func (h *StandardHandler) initialConfig(cwd, model, reasoning, permission string
 	return model, reasoning, permission, nil
 }
 
-func (h *StandardHandler) setConfig(ctx context.Context, raw json.RawMessage) (any, error) {
+func (h *EditorAdapter) setConfig(ctx context.Context, raw json.RawMessage) (any, error) {
 	var p struct {
 		SessionID string `json:"sessionId"`
 		ConfigID  string `json:"configId"`
@@ -185,17 +185,24 @@ func (h *StandardHandler) setConfig(ctx context.Context, raw json.RawMessage) (a
 		return nil, &Error{Code: InvalidParams, Message: "config value must be a string"}
 	}
 	model, reason := s.Model, s.Reasoning
-	allowed := p.ConfigID == "model" && strings.TrimSpace(v) != ""
-	if !allowed {
-		opts := h.availableConfigOptions(s)
-		for _, o := range opts {
-			if o["configId"] == p.ConfigID {
-				for _, x := range o["options"].([]map[string]any) {
-					if x["value"] == v {
-						allowed = true
-					}
+	allowed := false
+	opts := h.availableConfigOptions(s)
+	for _, o := range opts {
+		if o["configId"] == p.ConfigID {
+			for _, x := range o["options"].([]map[string]any) {
+				if x["value"] == v {
+					allowed = true
 				}
 			}
+		}
+	}
+	if !allowed && p.ConfigID == "model" {
+		trimmed := strings.TrimSpace(v)
+		slash := strings.IndexByte(trimmed, '/')
+		if trimmed == v && slash > 0 && slash < len(trimmed)-1 && !strings.ContainsAny(trimmed, " \t\r\n") {
+			allowed = true
+		} else {
+			return nil, &Error{Code: InvalidParams, Message: "invalid custom model ID: expected provider/model"}
 		}
 	}
 	if !allowed {

@@ -2,9 +2,8 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "..");
-const frontendPort = 5197;
-const daemonURL = process.env.VITE_ACP_WS_URL ?? "ws://127.0.0.1:8788";
-const cdpPort = 9397;
+const frontendPort = 5197 + (process.pid % 100);
+const cdpPort = 9397 + (process.pid % 100);
 const appUrl = `http://127.0.0.1:${frontendPort}`;
 const artifactsDir = join(root, "artifacts", "browser");
 const profileDir = `/tmp/rla-webui-browser-${process.pid}`;
@@ -182,17 +181,112 @@ function streamingFixture() {
   };
 }
 
+function seededResumeFixture() {
+  const now = Date.now();
+  const sessions = Array.from({ length: 5 }, (_, idx) => ({
+    sessionId: `seed-${idx + 1}`,
+    cwd: `/tmp/workspace-${idx + 1}`,
+    title: `Seeded session ${idx + 1}`,
+    updatedAt: new Date(now - idx * 60_000).toISOString(),
+  }));
+  const configOptions = [
+    {
+      configId: "model",
+      type: "select",
+      name: "Model",
+      currentValue: "codex/gpt-5.4",
+      options: [
+        { value: "codex/gpt-5.4", name: "codex/gpt-5.4" },
+        { value: "anthropic/claude-sonnet-4.6", name: "anthropic/claude-sonnet-4.6" },
+      ],
+    },
+    {
+      configId: "reasoning",
+      type: "select",
+      name: "Reasoning effort",
+      currentValue: "medium",
+      options: [
+        { value: "", name: "Default" },
+        { value: "low", name: "low" },
+        { value: "medium", name: "medium" },
+        { value: "high", name: "high" },
+      ],
+    },
+    {
+      configId: "permission",
+      type: "select",
+      name: "Permission",
+      currentValue: "yolo",
+      options: [
+        { value: "ask", name: "Ask before tools" },
+        { value: "yolo", name: "Allow automatically" },
+      ],
+    },
+  ];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req, srv) {
+      if (!srv.upgrade(req)) return new Response(null, { status: 400 });
+    },
+    websocket: {
+      message(ws, raw) {
+        const { method, id, params } = JSON.parse(String(raw)) as { method?: string; id?: number; params?: Record<string, unknown> };
+        const reply = (result: unknown) => ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
+        const update = (sessionId: string, upd: unknown) =>
+          ws.send(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: upd } }));
+        switch (method) {
+          case "initialize":
+            reply({ protocolVersion: 2, info: { name: "really-light-agent", version: "test" } });
+            break;
+          case "session/list":
+            reply({ sessions });
+            break;
+          case "session/load": {
+            const sid = String(params?.sessionId ?? "seed-1");
+            update(sid, { seq: 1, sessionUpdate: "user_message_chunk", messageId: `${sid}:1:user`, content: { type: "text", text: `Prompt in ${sid}` } });
+            update(sid, {
+              seq: 2,
+              sessionUpdate: "tool_call_update",
+              toolCallId: `tool-${sid}`,
+              kind: "read",
+              title: `Read file in ${sid}`,
+              status: "completed",
+              rawInput: { path: `/tmp/workspace-${sid}/README.md` },
+              content: [{ type: "content", content: { type: "text", text: "ok" } }],
+            });
+            update(sid, { seq: 3, sessionUpdate: "agent_message_chunk", messageId: `${sid}:2`, content: { type: "text", text: `Reply in ${sid}` } });
+            update(sid, { sessionUpdate: "replay_complete" });
+            reply({ sessionId: sid, configOptions });
+            break;
+          }
+          case "session/set_config_option":
+            reply({ configOptions });
+            break;
+          default:
+            reply({});
+        }
+      },
+    },
+  });
+  return {
+    url: `ws://127.0.0.1:${server.port}`,
+    close: () => server.stop(true),
+  };
+}
+
 async function main() {
   await mkdir(artifactsDir, { recursive: true });
-  const fixture = Bun.argv.includes("--streaming") ? streamingFixture() : undefined;
-  const env = { ...process.env, NODE_ENV: "development", VITE_ACP_WS_URL: fixture?.url ?? daemonURL };
+  const streaming = Bun.argv.includes("--streaming") ? streamingFixture() : undefined;
+  const seeded = streaming ? undefined : seededResumeFixture();
+  const env = { ...process.env, NODE_ENV: "development", VITE_ACP_WS_URL: streaming?.url ?? seeded!.url };
   const frontend = Bun.spawn(["bunx", "vite", "--host", "127.0.0.1", "--port", String(frontendPort)], { cwd: root, env, stdout: "ignore", stderr: "ignore" });
   let browser: { cdp: CdpClient; chromium: Bun.Subprocess } | undefined;
   try {
     await waitForHttp(appUrl);
     browser = await openBrowser();
     const { cdp } = browser;
-    if (fixture) return await fixture.check(cdp);
+    if (streaming) return await streaming.check(cdp);
 
     await waitFor("ACP connection", async () => (await cdp.evaluate<boolean>("document.body.innerText.includes('rla ACP')")));
     await cdp.evaluate("document.querySelector('button[aria-label=\\\"Sessions\\\"]')?.click()");
@@ -253,9 +347,9 @@ async function main() {
     if (!configurationSections.includes('Permission')) throw new Error(`Permission configuration is missing: ${configurationSections.join(' | ')}`);
     if (!configurationSections.some((section) => section.toLocaleLowerCase().includes('reasoning'))) throw new Error(`Reasoning configuration is missing: ${configurationSections.join(' | ')}`);
     if (await cdp.evaluate<boolean>("Boolean(document.querySelector('.command-icon, button[aria-label=\"Commands\"], .sheet .command-row'))")) throw new Error("Slash command UI is still present");
-    await cdp.evaluate("(() => { const input = document.querySelector('input[placeholder=\"Search models\"]'); if (!input) throw new Error('Model search input is missing'); input.value = 'codex/'; input.dispatchEvent(new Event('input', { bubbles: true })); })()");
+    await cdp.evaluate("(() => { const input = document.querySelector('input[placeholder*=\"Search models\"]'); if (!input) throw new Error('Model search input is missing'); const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; setter.call(input, 'codex/'); input.dispatchEvent(new Event('input', { bubbles: true })); })()");
     await waitFor("model search results", async () => (await cdp.evaluate<boolean>("[...document.querySelectorAll('.sheet .option-row')].length > 0 && [...document.querySelectorAll('.sheet .option-row')].every((row) => (row.textContent ?? '').includes('codex/'))")));
-    await cdp.evaluate("(() => { const input = document.querySelector('input[placeholder=\"Search models\"]'); if (input) { input.value = ''; input.dispatchEvent(new Event('input', { bubbles: true })); } })()");
+    await cdp.evaluate("(() => { const input = document.querySelector('input[placeholder*=\"Search models\"]'); if (input) { const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; setter.call(input, ''); input.dispatchEvent(new Event('input', { bubbles: true })); } })()");
     const configurationScreenshot = join(artifactsDir, "configuration-open.png");
     await cdp.screenshot(configurationScreenshot);
     await cdp.evaluate("document.querySelector('.sheet')?.scrollTo({ top: document.querySelector('.sheet')?.scrollHeight ?? 0, behavior: 'auto' })");
@@ -280,7 +374,8 @@ async function main() {
       configurationSettingsScreenshot,
     }));
   } finally {
-    fixture?.close();
+    streaming?.close();
+    seeded?.close();
     browser?.cdp.close();
     browser?.chromium.kill();
     frontend.kill();

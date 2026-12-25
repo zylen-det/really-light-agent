@@ -59,6 +59,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.ToLower(r.Header.Get("Upgrade")) != "websocket" {
+		if h := s.WebUI; h != nil {
+			h.ServeHTTP(w, r)
+			return
+		}
 		http.Error(w, "websocket required", 400)
 		return
 	}
@@ -85,15 +89,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// DefaultWebUI, when non-nil, is served for non-WebSocket HTTP requests
+// (such as the embedded Web UI assets).
+var DefaultWebUI http.Handler
+
 type Server struct {
 	Handler  Handler
 	Auth     Auth
+	WebUI    http.Handler
 	active   atomic.Int64
 	activity chan struct{}
 }
 
 func NewServer(h Handler, auth Auth) *Server {
-	return &Server{Handler: h, Auth: auth, activity: make(chan struct{}, 1)}
+	return &Server{Handler: h, Auth: auth, WebUI: DefaultWebUI, activity: make(chan struct{}, 1)}
 }
 func (s *Server) Connections() int64 { return s.active.Load() }
 

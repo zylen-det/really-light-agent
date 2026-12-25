@@ -6,7 +6,14 @@ import {
 } from "@assistant-ui/react";
 import type { AppendMessage, ThreadMessageLike } from "@assistant-ui/react";
 import { createClientId } from "./lib/client-id";
-import { MessageSegments } from "./lib/message-segments";
+import {
+  clearTimelineKeysForMessage,
+  finishMessagesById,
+  isUiMessageForDaemonId,
+  uiMessageKey,
+  upsertChatMessage,
+  upsertTrackedToolCall,
+} from "./lib/message-state";
 import { UserEchoes } from "./lib/user-echo";
 import { configSummary } from "./lib/config-label";
 import { requestIdKey } from "./types/acp";
@@ -22,17 +29,17 @@ import type {
   ContentBlock,
   ConversationItem,
   CreateElicitationResponse,
+  EcosystemManagedItem,
   InitializeResponse,
   PendingElicitation,
   PendingPermission,
-  PlanEntry,
   PlanView,
+  ProviderSummary,
   SessionConfigOption,
+  SessionEvent,
   SessionInfo,
-  SessionUpdate,
   TerminalView,
-  ToolCallContent,
-  ToolCallUpdate,
+  TrackedToolCall,
   UsageUpdate,
 } from "./types/acp";
 import { Conversation } from "./components/chat/Conversation";
@@ -47,14 +54,33 @@ interface AppProps {
   client: AcpClient;
 }
 
-type MessageUpdate = { messageId: string; content?: ContentBlock[] | null };
-type MessageChunk = { messageId: string; content: ContentBlock };
-type PlanItemsUpdate = { plan: { type: "items"; planId: string; entries: PlanEntry[] } };
-type ToolContentChunk = { toolCallId: string; content: ToolCallContent };
+type MessageUpdate = { messageId: string; partId?: string; content?: ContentBlock[] | null };
+type MessageChunk = { messageId: string; partId?: string; content: ContentBlock };
 
-const decodeBase64 = (value: string) => {
-  const binary = window.atob(value);
-  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+const toolKindOf = (name: string): string => {
+  switch (name.trim().toLowerCase()) {
+    case "read":
+      return "read";
+    case "edit":
+    case "write":
+    case "patch":
+      return "edit";
+    case "grep":
+    case "glob":
+    case "find":
+    case "search":
+    case "web_search":
+    case "web_search_exa":
+      return "search";
+    case "command":
+    case "bash":
+    case "shell":
+    case "execute":
+    case "run":
+      return "execute";
+    default:
+      return "other";
+  }
 };
 
 const recentReplayLimit = 40;
@@ -131,12 +157,17 @@ export const App: FC<AppProps> = ({ client }) => {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sheet, setSheet] = useState<SheetKind>(null);
   const [sheetToolId, setSheetToolId] = useState<string | null>(null);
+  const [createError, setCreateError] = useState("");
+  const [creatingSession, setCreatingSession] = useState(false);
+  const [providers, setProviders] = useState<ProviderSummary[]>([]);
+  const [ecosystemTab, setEcosystemTab] = useState<"mcp" | "skill">("mcp");
+  const [ecosystemItems, setEcosystemItems] = useState<EcosystemManagedItem[]>([]);
   const [attachments, setAttachments] = useState<File[]>([]);
   const [timeline, setTimeline] = useState<ConversationItem[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [errors, setErrors] = useState<AgentError[]>([]);
   const [plans, setPlans] = useState<PlanView[]>([]);
-  const [toolCalls, setToolCalls] = useState<ToolCallUpdate[]>([]);
+  const [toolCalls, setToolCalls] = useState<TrackedToolCall[]>([]);
   const [terminals, setTerminals] = useState<TerminalView[]>([]);
   const [permissions, setPermissions] = useState<PendingPermission[]>([]);
   const [elicitations, setElicitations] = useState<PendingElicitation[]>([]);
@@ -149,8 +180,7 @@ export const App: FC<AppProps> = ({ client }) => {
 
   const terminalDecodersRef = useRef(new Map<string, TextDecoder>());
   const timelineKeysRef = useRef(new Set<string>());
-  const messageSegmentsRef = useRef(new MessageSegments());
-  const historyMessageSegmentsRef = useRef(new MessageSegments());
+  const toolMessageIdsRef = useRef(new Map<string, string>());
   const userEchoesRef = useRef(new UserEchoes());
   const currentSessionIdRef = useRef("");
   const sessionOperationGenerationRef = useRef(0);
@@ -159,7 +189,7 @@ export const App: FC<AppProps> = ({ client }) => {
   const historyLoadingRef = useRef(false);
   const historyExhaustedRef = useRef(false);
   const replayingRef = useRef(false);
-  const replayQueueRef = useRef<SessionUpdate[]>([]);
+  const replayQueueRef = useRef<SessionEvent[]>([]);
   const prependTimelineRef = useRef<ConversationItem[] | null>(null);
   const prependTimelineKeysRef = useRef<Set<string> | null>(null);
   const conversationScrollerRef = useRef<ConversationScroller | undefined>(undefined);
@@ -204,6 +234,7 @@ export const App: FC<AppProps> = ({ client }) => {
     setVisibleTailCount(initialVisibleItems);
     terminalDecodersRef.current.clear();
     timelineKeysRef.current.clear();
+    toolMessageIdsRef.current.clear();
     oldestLoadedSeqRef.current = 0;
     historyReadyRef.current = false;
     historyLoadingRef.current = false;
@@ -212,8 +243,6 @@ export const App: FC<AppProps> = ({ client }) => {
     replayQueueRef.current = [];
     prependTimelineRef.current = null;
     prependTimelineKeysRef.current = null;
-    messageSegmentsRef.current.reset();
-    historyMessageSegmentsRef.current.reset();
     userEchoesRef.current.reset();
   }, []);
 
@@ -233,308 +262,247 @@ export const App: FC<AppProps> = ({ client }) => {
     }
   }, []);
 
-  const activeMessageSegments = () =>
-    prependTimelineRef.current ? historyMessageSegmentsRef.current : messageSegmentsRef.current;
-
   const upsertMessage = useCallback(
     (role: ChatMessage["role"], update: MessageUpdate | MessageChunk, append: boolean) => {
       // React may run the updater after the history page has finished applying.
       const historical = prependTimelineRef.current !== null;
       const streaming = append && !historical && !replayingRef.current;
-      const messageId = activeMessageSegments().message(role, update.messageId);
+      const messageId = uiMessageKey(role, update.messageId, update.partId);
       addTimelineItem("message", messageId);
-      setMessages((current) => {
-        const index = current.findIndex((message) => message.id === messageId);
-        const existing = index >= 0 ? current[index] : { id: messageId, role, content: [] };
-        let content: ContentBlock[];
-        if (!append) {
-          content =
-            (update as MessageUpdate).content === undefined
-              ? existing.content
-              : (update as MessageUpdate).content ?? [];
-        } else {
-          const chunk = (update as MessageChunk).content;
-          const chunks = Array.isArray(chunk)
-            ? (chunk as ContentBlock[])
-            : [chunk as ContentBlock];
-          content = [...existing.content];
-          for (const block of chunks) {
-            const isText =
-              block?.type === "text" && typeof (block as { text?: unknown }).text === "string";
-            const last = content.at(-1);
-            const lastIsText =
-              last?.type === "text" && typeof (last as { text?: unknown }).text === "string";
-            if (isText && lastIsText) {
-              content[content.length - 1] = {
-                ...(last as ContentBlock),
-                text:
-                  String((last as { text: string }).text) +
-                  String((block as { text: string }).text),
-              } as ContentBlock;
-            } else {
-              content.push(block);
-            }
-          }
-        }
-        const next = {
-          ...existing,
-          role,
-          content,
-          streaming,
-        };
-        if (index < 0) {
-          const settled = !historical && current.some((message) => message.streaming)
-            ? current.map((message) => (message.streaming ? { ...message, streaming: false } : message))
-            : current;
-          return [...settled, next];
-        }
-        return current.map((message, position) => (position === index ? next : message));
-      });
+      setMessages((current) =>
+        upsertChatMessage(current, role, update, append, streaming, !historical).messages,
+      );
     },
-    [addTimelineItem, finishMessageStreaming],
+    [addTimelineItem],
   );
 
   const upsertToolCall = useCallback(
-    (patch: ToolCallUpdate) => {
-      activeMessageSegments().tool(patch.toolCallId);
+    (patch: TrackedToolCall) => {
+      if (patch.messageId) {
+        toolMessageIdsRef.current.set(patch.toolCallId, patch.messageId);
+      }
       addTimelineItem("tool", patch.toolCallId);
       if (!prependTimelineRef.current) finishMessageStreaming();
-      setToolCalls((current) => {
-        const existing = current.find((toolCall) => toolCall.toolCallId === patch.toolCallId) ?? {
-          toolCallId: patch.toolCallId,
-        };
-        const next: ToolCallUpdate = {
-          ...existing,
-          ...patch,
-          rawInput:
-            (patch as { rawInput?: unknown }).rawInput ??
-            (existing as { rawInput?: unknown }).rawInput,
-          title: patch.title === null ? undefined : patch.title ?? existing.title,
-          kind: patch.kind === null ? undefined : patch.kind ?? existing.kind,
-          status: patch.status === null ? undefined : patch.status ?? existing.status,
-          content: patch.content === null ? [] : patch.content ?? existing.content,
-          locations: patch.locations === null ? [] : patch.locations ?? existing.locations,
-        };
-        return current.some((toolCall) => toolCall.toolCallId === patch.toolCallId)
-          ? current.map((toolCall) => (toolCall.toolCallId === patch.toolCallId ? next : toolCall))
-          : [...current, next];
-      });
+      setToolCalls((current) => upsertTrackedToolCall(current, patch));
     },
     [addTimelineItem, finishMessageStreaming],
   );
 
-  const appendToolContent = useCallback(
-    (chunk: ToolContentChunk) => {
-      activeMessageSegments().tool(chunk.toolCallId);
-      addTimelineItem("tool", chunk.toolCallId);
-      setToolCalls((current) =>
-        current.some((toolCall) => toolCall.toolCallId === chunk.toolCallId)
-          ? current.map((toolCall) =>
-              toolCall.toolCallId === chunk.toolCallId
-                ? { ...toolCall, content: [...(toolCall.content ?? []), chunk.content] }
-                : toolCall,
-            )
-          : [{ toolCallId: chunk.toolCallId, content: [chunk.content] }, ...current],
-      );
-    },
-    [addTimelineItem, finishMessageStreaming],
-  );
-
-  const applySessionUpdate = useCallback(
-    (sessionId: string, update: SessionUpdate) => {
+  const applySessionEvent = useCallback(
+    (sessionId: string, ev: SessionEvent) => {
       if (prependTimelineRef.current) {
-        switch (update.sessionUpdate) {
-          case "session_info_update":
-          case "state_update":
-          case "config_option_update":
-          case "replay_complete":
-            return;
+        if (ev.type === "status" || ev.type === "turn_end" || ev.type === "usage") {
+          return;
         }
-      }
-      if (update.sessionUpdate === "session_info_update") {
-        const patch = update as { title?: string | null; updatedAt?: string | null };
-        setSessions((current) =>
-          current.map((session) =>
-            session.sessionId === sessionId
-              ? {
-                  ...session,
-                  title: patch.title === undefined ? session.title : patch.title,
-                  updatedAt: patch.updatedAt === undefined ? session.updatedAt : patch.updatedAt,
-                }
-              : session,
-          ),
-        );
       }
       if (sessionId !== currentSessionIdRef.current) return;
 
       if (replayingRef.current) {
-        if (update.sessionUpdate === "replay_complete") {
-          replayingRef.current = false;
-          const queued = replayQueueRef.current;
-          replayQueueRef.current = [];
-          for (const item of queued) applySessionUpdate(sessionId, item);
-          historyReadyRef.current = true;
-          finishMessageStreaming();
-          setVisibleTailCount(initialVisibleItems);
-          setSnapToken((token) => token + 1);
-          return;
-        }
-        replayQueueRef.current.push(update);
+        replayQueueRef.current.push(ev);
         return;
       }
 
-      const seq = (update as { seq?: unknown }).seq;
       if (
-        typeof seq === "number" &&
-        seq > 0 &&
-        (oldestLoadedSeqRef.current === 0 || seq < oldestLoadedSeqRef.current)
+        typeof ev.seq === "number" &&
+        ev.seq > 0 &&
+        (oldestLoadedSeqRef.current === 0 || ev.seq < oldestLoadedSeqRef.current)
       ) {
-        oldestLoadedSeqRef.current = seq;
+        oldestLoadedSeqRef.current = ev.seq;
       }
 
-      if (update.sessionUpdate === "replay_complete") {
-        historyReadyRef.current = true;
-        finishMessageStreaming();
-        setSnapToken((token) => token + 1);
-        return;
-      }
-
-      switch (update.sessionUpdate) {
-        case "user_message": {
-          const message = update as MessageUpdate;
-          if (!userEchoesRef.current.suppress(message.messageId, textOfContent(message.content ?? []))) {
-            upsertMessage("user", message, false);
+      const messageId = ev.messageId || ev.turnId || `history-${ev.seq}`;
+      switch (ev.type) {
+        case "message": {
+          if (ev.role === "user") {
+            const userMsgId = ev.messageId || (ev.turnId ? `${ev.turnId}:user` : `history-${ev.seq}:user`);
+            const text = ev.text ?? "";
+            if (!userEchoesRef.current.suppress(userMsgId, text)) {
+              upsertMessage("user", { messageId: userMsgId, content: [{ type: "text", text }] }, false);
+            }
+          } else {
+            upsertMessage("assistant", { messageId, content: [{ type: "text", text: ev.text ?? "" }] }, true);
           }
           break;
         }
-        case "agent_message":
-          upsertMessage("assistant", update as MessageUpdate, false);
+        case "delta":
+        case "text":
+        case "summary":
+          upsertMessage("assistant", { messageId, content: { type: "text", text: ev.text ?? "" } }, true);
           break;
-        case "agent_thought":
-          upsertMessage("thought", update as MessageUpdate, false);
-          break;
-        case "user_message_chunk": {
-          const chunk = update as MessageChunk;
-          const content = Array.isArray(chunk.content) ? chunk.content : [chunk.content];
-          if (!userEchoesRef.current.suppress(chunk.messageId, textOfContent(content))) {
-            upsertMessage("user", chunk, true);
-          }
+        case "reasoning_delta": {
+          const partId = typeof (ev.data as { id?: unknown } | undefined)?.id === "string"
+            ? String((ev.data as { id: string }).id)
+            : undefined;
+          upsertMessage("thought", { messageId, partId, content: { type: "text", text: ev.text ?? "" } }, true);
           break;
         }
-        case "agent_message_chunk":
-          upsertMessage("assistant", update as MessageChunk, true);
-          break;
-        case "agent_thought_chunk":
-          upsertMessage("thought", update as MessageChunk, true);
-          break;
-        case "state_update": {
-          const state = (update as { state: string }).state;
-          if (state === "idle" || state === "running" || state === "requires_action") {
-            setAgentState(state);
-          }
-          if (state === "idle") {
-            setMessages((current) => current.map((message) => ({ ...message, streaming: false })));
-          }
+        case "reasoning_end": {
+          const partId = typeof (ev.data as { id?: unknown } | undefined)?.id === "string"
+            ? String((ev.data as { id: string }).id)
+            : undefined;
+          upsertMessage("thought", { messageId, partId, content: [{ type: "text", text: ev.text ?? "" }] }, false);
           break;
         }
-        case "plan_update": {
-          const plan = (update as PlanItemsUpdate).plan;
-          if (plan.type === "items") {
-            addTimelineItem("plan", plan.planId);
-            setPlans((current) =>
-              current.some((candidate) => candidate.planId === plan.planId)
-                ? current.map((candidate) =>
-                    candidate.planId === plan.planId
-                      ? { planId: plan.planId, entries: plan.entries }
-                      : candidate,
-                  )
-                : [...current, { planId: plan.planId, entries: plan.entries }],
+        case "message_start":
+          finishMessageStreaming();
+          if (!prependTimelineRef.current) setAgentState("running");
+          break;
+        case "message_reset": {
+          const resetId = ev.messageId ?? "";
+          if (resetId !== "") {
+            const removedTools = clearTimelineKeysForMessage(
+              timelineKeysRef.current,
+              toolMessageIdsRef.current,
+              resetId,
+            );
+            setMessages((current) =>
+              current.filter(
+                (message) =>
+                  message.messageId !== resetId && !isUiMessageForDaemonId(message.id, resetId),
+              ),
+            );
+            setToolCalls((current) =>
+              current.filter(
+                (toolCall) => toolCall.messageId !== resetId && !removedTools.has(toolCall.toolCallId),
+              ),
+            );
+            setTimeline((current) =>
+              current.filter((item) => {
+                if (item.kind === "message" && isUiMessageForDaemonId(item.id, resetId)) {
+                  return false;
+                }
+                if (item.kind === "tool" && removedTools.has(item.id)) {
+                  return false;
+                }
+                return true;
+              }),
             );
           }
           break;
         }
-        case "tool_call_update":
-          upsertToolCall(update as ToolCallUpdate);
+        case "message_end":
+          if (ev.messageId) {
+            setMessages((current) => finishMessagesById(current, ev.messageId!));
+          }
           break;
-        case "tool_call_content_chunk":
-          appendToolContent(update as ToolContentChunk);
+        case "status": {
+          const text = (ev.text ?? "").trim();
+          if (text !== "") showToast(text);
           break;
-        case "terminal_update": {
-          const patch = update as {
-            terminalId: string;
-            command?: string | null;
-            cwd?: string | null;
-            output?: { data: string } | null;
-            exitStatus?: { exitCode?: number | null; signal?: string | null } | null;
+        }
+        case "turn_end":
+          setAgentState("idle");
+          setMessages((current) => current.map((message) => ({ ...message, streaming: false })));
+          break;
+        case "error": {
+          const info = (ev.data ?? {}) as {
+            category?: string;
+            message?: string;
+            nextStep?: string;
+            statusCode?: number;
+            retryable?: boolean;
           };
-          setTerminals((current) => {
-            const existing = current.find(
-              (terminal) => terminal.terminalId === patch.terminalId,
-            ) ?? { terminalId: patch.terminalId, output: "" };
-            const streamFinished = patch.exitStatus !== undefined && patch.exitStatus !== null;
-            let output = patch.output === null ? "" : existing.output;
-            if (patch.output === null) terminalDecodersRef.current.delete(patch.terminalId);
-            if (patch.output) {
-              const decoder = new TextDecoder();
-              output = decoder.decode(decodeBase64(patch.output.data), { stream: !streamFinished });
-              if (streamFinished) terminalDecodersRef.current.delete(patch.terminalId);
-              else terminalDecodersRef.current.set(patch.terminalId, decoder);
-            } else if (streamFinished) {
-              output += terminalDecodersRef.current.get(patch.terminalId)?.decode() ?? "";
-              terminalDecodersRef.current.delete(patch.terminalId);
+          const rawMessage =
+            typeof ev.text === "string" && ev.text.trim() !== ""
+              ? ev.text
+              : info.message
+                ? info.nextStep
+                  ? `${info.message} ${info.nextStep}`
+                  : info.message
+                : "Agent turn failed";
+          const category = info.category ?? "";
+          const kind: AgentError["kind"] =
+            category === "auth"
+              ? "authentication"
+              : category === "network"
+                ? "connection"
+                : category === "rate_limit"
+                  ? "rate_limit"
+                  : category === "quota" || category === "model" || category === "provider"
+                    ? "provider"
+                    : category === "internal"
+                      ? "internal"
+                      : "unknown";
+          const errorId =
+            typeof ev.seq === "number" && ev.seq > 0
+              ? `seq:${ev.seq}`
+              : `err:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+          const agentError: AgentError = {
+            errorId,
+            sessionId,
+            source: "rla",
+            phase: "prompt",
+            kind,
+            message: rawMessage,
+            statusCode: info.statusCode,
+            retryable: info.retryable,
+            timestamp: new Date().toISOString(),
+          };
+          addTimelineItem("error", errorId);
+          setErrors((current) =>
+            current.some((candidate) => candidate.errorId === errorId)
+              ? current
+              : [...current, agentError],
+          );
+          break;
+        }
+        case "tool_start":
+        case "tool_input": {
+          const call = (ev.data ?? {}) as { id?: string; name?: string; input?: string };
+          if (call.id) {
+            let rawInput: unknown = call.input;
+            if (typeof call.input === "string" && call.input !== "") {
+              try {
+                rawInput = JSON.parse(call.input);
+              } catch {
+                rawInput = call.input;
+              }
             }
-            const next: TerminalView = {
-              ...existing,
-              command: patch.command === null ? undefined : patch.command ?? existing.command,
-              cwd: patch.cwd === null ? undefined : patch.cwd ?? existing.cwd,
-              output,
-              exitCode:
-                patch.exitStatus === null
-                  ? undefined
-                  : patch.exitStatus?.exitCode ?? existing.exitCode,
-              signal:
-                patch.exitStatus === null
-                  ? undefined
-                  : patch.exitStatus?.signal ?? existing.signal,
+            upsertToolCall({
+              toolCallId: call.id,
+              messageId,
+              title: call.name,
+              kind: call.name ? toolKindOf(call.name) : undefined,
+              status: "in_progress",
+              rawInput,
+            });
+          }
+          break;
+        }
+        case "tool_end": {
+          const payload = (ev.data ?? {}) as {
+            data?: {
+              tool_call_id?: string;
+              tool_name?: string;
+              result?: { type?: string; data?: { text?: string; error?: string } };
             };
-            return current.some((terminal) => terminal.terminalId === patch.terminalId)
-              ? current.map((terminal) =>
-                  terminal.terminalId === patch.terminalId ? next : terminal,
-                )
-              : [...current, next];
-          });
+          };
+          const d = payload.data;
+          if (d?.tool_call_id) {
+            const isErr = d.result?.type === "error";
+            const text = isErr ? (d.result?.data?.error || d.result?.data?.text || "") : (d.result?.data?.text || "");
+            upsertToolCall({
+              toolCallId: d.tool_call_id,
+              messageId,
+              title: d.tool_name,
+              kind: d.tool_name ? toolKindOf(d.tool_name) : undefined,
+              status: isErr ? "failed" : "completed",
+              content: text ? [{ type: "content", content: { type: "text", text } }] : undefined,
+            });
+          }
           break;
         }
-        case "terminal_output_chunk": {
-          const chunk = update as { terminalId: string; data: string };
-          const decoder = terminalDecodersRef.current.get(chunk.terminalId) ?? new TextDecoder();
-          terminalDecodersRef.current.set(chunk.terminalId, decoder);
-          const text = decoder.decode(decodeBase64(chunk.data), { stream: true });
-          setTerminals((current) =>
-            current.some((terminal) => terminal.terminalId === chunk.terminalId)
-              ? current.map((terminal) =>
-                  terminal.terminalId === chunk.terminalId
-                    ? { ...terminal, output: terminal.output + text }
-                    : terminal,
-                )
-              : [...current, { terminalId: chunk.terminalId, output: text }],
-          );
+        case "usage": {
+          const u = (ev.data ?? {}) as { context_used?: number; context_max?: number };
+          setUsage({ used: u.context_used ?? 0, size: u.context_max ?? 0 });
           break;
         }
-        case "config_option_update":
-          setConfigOptions(
-            (update as { configOptions: SessionConfigOption[] }).configOptions,
-          );
-          break;
-        case "usage_update":
-          setUsage(update as UsageUpdate);
-          break;
       }
     },
     [
       addTimelineItem,
-      appendToolContent,
       finishMessageStreaming,
+      showToast,
       upsertMessage,
       upsertToolCall,
     ],
@@ -549,8 +517,27 @@ export const App: FC<AppProps> = ({ client }) => {
         case "sessions.changed":
           setSessions(event.response.sessions);
           break;
-        case "session.update":
-          applySessionUpdate(event.notification.sessionId, event.notification.update);
+        case "session.snapshot": {
+          const snap = event.snapshot;
+          if (snap.id === currentSessionIdRef.current) {
+            setAgentState(snap.active ? "running" : "idle");
+            if (snap.contextUsageKnown && snap.contextUsage) {
+              setUsage({ used: snap.contextUsage.context_used ?? 0, size: snap.contextUsage.context_max ?? 0 });
+            }
+          }
+          setSessions((current) =>
+            current.map((s) =>
+              s.sessionId === snap.id
+                ? { ...s, title: snap.title || s.title, updatedAt: snap.updatedAt || s.updatedAt }
+                : s,
+            ),
+          );
+          break;
+        }
+        case "session.event":
+          if (event.event.sessionId) {
+            applySessionEvent(event.event.sessionId, event.event);
+          }
           break;
         case "agent.error":
           if (event.error.sessionId === currentSessionIdRef.current) {
@@ -560,8 +547,9 @@ export const App: FC<AppProps> = ({ client }) => {
                 ? current
                 : [...current, event.error],
             );
+          } else {
+            showToast(event.error.message);
           }
-          showToast(event.error.message);
           break;
         case "permission.requested":
           if (event.request.sessionId === currentSessionIdRef.current) {
@@ -617,15 +605,14 @@ export const App: FC<AppProps> = ({ client }) => {
           break;
       }
     },
-    [addTimelineItem, applySessionUpdate, showToast],
+    [addTimelineItem, applySessionEvent, showToast],
   );
 
   const initializeBackend = useCallback(
     async (operationGeneration: number) => {
       const initialized = await client.initialize({
-        protocolVersion: 2,
-        info: { name: "rla-webui", title: "Really Light Agent Web UI", version: "0.1.0" },
-        capabilities: { elicitation: { form: {} } },
+        protocolVersion: 1,
+        clientInfo: { name: "rla-webui", version: "0.1.0" },
       });
       if (operationGeneration !== sessionOperationGenerationRef.current) return;
       setInitialization(initialized);
@@ -649,7 +636,6 @@ export const App: FC<AppProps> = ({ client }) => {
         sessionId: first.sessionId,
         agentId: first.agentId,
         cwd: first.cwd,
-        additionalDirectories: first.additionalDirectories,
         replayFrom: { type: "recent", limit: recentReplayLimit },
       });
       if (
@@ -662,7 +648,7 @@ export const App: FC<AppProps> = ({ client }) => {
         replayingRef.current = false;
         const queued = replayQueueRef.current;
         replayQueueRef.current = [];
-        for (const item of queued) applySessionUpdate(first.sessionId, item);
+        for (const item of queued) applySessionEvent(first.sessionId, item);
         historyReadyRef.current = true;
         finishMessageStreaming();
         if (queued.length > 0) {
@@ -673,7 +659,7 @@ export const App: FC<AppProps> = ({ client }) => {
       setConfigOptions(resumed.configOptions ?? []);
       setSessionReady(true);
     },
-    [applySessionUpdate, client, finishMessageStreaming],
+    [applySessionEvent, client, finishMessageStreaming],
   );
 
   useEffect(() => {
@@ -760,8 +746,49 @@ export const App: FC<AppProps> = ({ client }) => {
     });
   }, [sessionSearch, sessions]);
 
+  const knownCwds = useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const s of sessions) {
+      if (s.cwd && !seen.has(s.cwd)) {
+        seen.add(s.cwd);
+        out.push(s.cwd);
+      }
+    }
+    return out;
+  }, [sessions]);
+
   const activeSession = sessions.find((session) => session.sessionId === activeSessionId);
   const modeLabel = configSummary(configOptions);
+
+  const refreshProviders = useCallback(async () => {
+    if (typeof client.listProviders !== "function") return;
+    try {
+      setProviders(await client.listProviders());
+    } catch (error: unknown) {
+      showToast(error instanceof Error ? error.message : "Unable to load providers");
+    }
+  }, [client, showToast]);
+
+  const refreshEcosystem = useCallback(
+    async (kind: "mcp" | "skill") => {
+      if (typeof client.listEcosystem !== "function" || !activeSessionIdRef.current) {
+        setEcosystemItems([]);
+        return;
+      }
+      try {
+        setEcosystemItems(await client.listEcosystem(activeSessionIdRef.current, kind));
+      } catch (error: unknown) {
+        showToast(error instanceof Error ? error.message : "Unable to load ecosystem items");
+      }
+    },
+    [client, showToast],
+  );
+
+  useEffect(() => {
+    if (sheet === "providers") void refreshProviders();
+    if (sheet === "ecosystem") void refreshEcosystem(ecosystemTab);
+  }, [ecosystemTab, refreshEcosystem, refreshProviders, sheet]);
 
   const loadOlderMessages = useCallback(async () => {
     if (!historyReadyRef.current || historyLoadingRef.current) return;
@@ -785,7 +812,7 @@ export const App: FC<AppProps> = ({ client }) => {
         historyPageLimit,
       );
       if (sessionId !== currentSessionIdRef.current) return;
-      if (!page || !Array.isArray(page.updates) || page.updates.length === 0 || !page.oldest) {
+      if (!page || !Array.isArray(page.events) || page.events.length === 0 || !page.oldest) {
         historyExhaustedRef.current = true;
         return;
       }
@@ -793,7 +820,7 @@ export const App: FC<AppProps> = ({ client }) => {
       prependTimelineRef.current = items;
       prependTimelineKeysRef.current = new Set<string>();
       try {
-        for (const update of page.updates) applySessionUpdate(sessionId, update);
+        for (const ev of page.events) applySessionEvent(sessionId, ev);
       } finally {
         prependTimelineRef.current = null;
         prependTimelineKeysRef.current = null;
@@ -816,7 +843,7 @@ export const App: FC<AppProps> = ({ client }) => {
     } finally {
       if (sessionId === currentSessionIdRef.current) historyLoadingRef.current = false;
     }
-  }, [applySessionUpdate, client, showToast, timeline.length, visibleTailCount]);
+  }, [applySessionEvent, client, showToast, timeline.length, visibleTailCount]);
 
   const selectSession = useCallback(
     (session: SessionInfo) => {
@@ -844,7 +871,6 @@ export const App: FC<AppProps> = ({ client }) => {
           sessionId: session.sessionId,
           agentId: session.agentId,
           cwd: session.cwd,
-          additionalDirectories: session.additionalDirectories,
           replayFrom: { type: "recent", limit: recentReplayLimit },
         })
         .then((response) => {
@@ -858,7 +884,7 @@ export const App: FC<AppProps> = ({ client }) => {
             replayingRef.current = false;
             const queued = replayQueueRef.current;
             replayQueueRef.current = [];
-            for (const item of queued) applySessionUpdate(session.sessionId, item);
+            for (const item of queued) applySessionEvent(session.sessionId, item);
             historyReadyRef.current = true;
             finishMessageStreaming();
             if (queued.length > 0) {
@@ -883,7 +909,7 @@ export const App: FC<AppProps> = ({ client }) => {
     },
     [
       addTimelineItem,
-      applySessionUpdate,
+      applySessionEvent,
       client,
       elicitations,
       finishMessageStreaming,
@@ -894,13 +920,15 @@ export const App: FC<AppProps> = ({ client }) => {
 
   const createSession = (cwd: string, agentId: AgentId) => {
     const operationGeneration = ++sessionOperationGenerationRef.current;
-    setSheet(null);
-    setSidebarOpen(false);
-    setSessionReady(false);
+    setCreateError("");
+    setCreatingSession(true);
     void client
       .createSession({ cwd, agentId })
       .then((response) => {
         if (operationGeneration !== sessionOperationGenerationRef.current) return;
+        setCreatingSession(false);
+        setSheet(null);
+        setSidebarOpen(false);
         currentSessionIdRef.current = response.sessionId;
         setActiveSessionId(response.sessionId);
         resetSessionView();
@@ -922,10 +950,51 @@ export const App: FC<AppProps> = ({ client }) => {
         setConfigOptions(response.configOptions ?? []);
         setSessionReady(true);
       })
-      .catch((error: unknown) =>
-        showToast(error instanceof Error ? error.message : "Unable to create session"),
-      );
+      .catch((error: unknown) => {
+        if (operationGeneration !== sessionOperationGenerationRef.current) return;
+        setCreatingSession(false);
+        const msg = error instanceof Error ? error.message : "Unable to create session";
+        setCreateError(msg);
+        showToast(msg);
+      });
   };
+
+  const forkActiveSession = useCallback(async () => {
+    const sessionId = activeSessionIdRef.current;
+    const cwd = sessions.find((s) => s.sessionId === sessionId)?.cwd ?? "";
+    if (!sessionId || !cwd || typeof client.forkSession !== "function") {
+      showToast("Fork is unavailable on this backend");
+      return;
+    }
+    try {
+      const forked = await client.forkSession(sessionId, cwd);
+      setSheet(null);
+      const listed = await client.listSessions();
+      setSessions(listed.sessions);
+      const next = listed.sessions.find((s) => s.sessionId === forked.sessionId);
+      if (next) {
+        selectSession(next);
+      }
+      showToast("Forked session");
+    } catch (error: unknown) {
+      showToast(error instanceof Error ? error.message : "Unable to fork session");
+    }
+  }, [client, selectSession, showToast]);
+
+  const compactActiveSession = useCallback(async () => {
+    const sessionId = activeSessionIdRef.current;
+    if (!sessionId || typeof client.compactSession !== "function") {
+      showToast("Compact is unavailable on this backend");
+      return;
+    }
+    try {
+      const res = await client.compactSession(sessionId);
+      setSheet(null);
+      showToast(res.message || "Compaction started");
+    } catch (error: unknown) {
+      showToast(error instanceof Error ? error.message : "Unable to compact context");
+    }
+  }, [client, showToast]);
 
   const submitPromptText = useCallback(
     async (rawDraft: string) => {
@@ -933,6 +1002,62 @@ export const App: FC<AppProps> = ({ client }) => {
       const files = attachmentsRef.current;
       const originalSessionId = activeSessionIdRef.current;
       if ((!draft && !files.length) || !sessionReadyRef.current) return;
+
+      if (!files.length) {
+        const slashMatch = /^\/([a-zA-Z][a-zA-Z0-9_-]*)(?:\s+(.*))?$/.exec(draft);
+        if (slashMatch) {
+          const cmd = slashMatch[1].toLocaleLowerCase();
+          const arg = (slashMatch[2] ?? "").trim();
+          switch (cmd) {
+            case "fork":
+              await forkActiveSession();
+              return;
+            case "compact":
+              await compactActiveSession();
+              return;
+            case "model":
+              if (arg) {
+                try {
+                  const res = await client.setConfigOption({
+                    sessionId: originalSessionId,
+                    configId: "model",
+                    type: "id",
+                    value: arg,
+                  });
+                  setConfigOptions(res.configOptions ?? []);
+                  showToast(`Model set to ${arg}`);
+                } catch (error: unknown) {
+                  showToast(error instanceof Error ? error.message : "Invalid model");
+                }
+              } else {
+                setSheet("config");
+              }
+              return;
+            case "mcp":
+              setEcosystemTab("mcp");
+              setSheet("ecosystem");
+              return;
+            case "skill":
+            case "skills":
+              setEcosystemTab("skill");
+              setSheet("ecosystem");
+              return;
+            case "connect":
+              setSheet("providers");
+              return;
+            case "new":
+              setCreateError("");
+              setSheet("create");
+              return;
+            case "help":
+              showToast("Commands: /fork, /compact, /model [id], /mcp, /skill, /connect, /new");
+              return;
+            default:
+              showToast(`Unknown command /${cmd}. Try /fork, /compact, /model, /mcp, /skill, /connect, /new`);
+              return;
+          }
+        }
+      }
 
       let text: string;
       let images: ContentBlock[];
@@ -988,6 +1113,16 @@ export const App: FC<AppProps> = ({ client }) => {
       const optimisticId = createClientId();
       userEchoesRef.current.add(text);
       upsertMessage("user", { messageId: optimisticId, content: [{ type: "text", text }, ...images] }, false);
+      const titleCandidate = draft.replace(/\s+/g, " ").trim().slice(0, 60);
+      if (titleCandidate) {
+        setSessions((current) =>
+          current.map((s) =>
+            s.sessionId === sessionId && (!s.title || s.title === "Untitled session")
+              ? { ...s, title: titleCandidate, updatedAt: new Date().toISOString() }
+              : s,
+          ),
+        );
+      }
       setAgentState("running");
       setAttachments([]);
       void client
@@ -1052,10 +1187,7 @@ export const App: FC<AppProps> = ({ client }) => {
   };
 
   const deleteActiveSession = () => {
-    if (
-      !activeSession ||
-      !window.confirm(`Delete “${activeSession.title ?? "Untitled session"}”? This cannot be undone.`)
-    ) {
+    if (!activeSession) {
       return;
     }
     sessionOperationGenerationRef.current += 1;
@@ -1087,7 +1219,12 @@ export const App: FC<AppProps> = ({ client }) => {
           ? client.setConfigOption({ sessionId: activeSessionId, configId, type, value })
           : undefined;
     void request
-      ?.then((response) => setConfigOptions(response.configOptions))
+      ?.then((response) => {
+        setConfigOptions(response.configOptions ?? []);
+        if (configId === "model" && typeof value === "string") {
+          showToast(`Model set to ${value}`);
+        }
+      })
       .catch((error: unknown) =>
         showToast(error instanceof Error ? error.message : "Unable to update configuration"),
       );
@@ -1224,6 +1361,7 @@ export const App: FC<AppProps> = ({ client }) => {
           onSearch={setSessionSearch}
           onCreate={() => {
             setSidebarOpen(false);
+            setCreateError("");
             setSheet("create");
           }}
           onSelect={selectSession}
@@ -1234,15 +1372,37 @@ export const App: FC<AppProps> = ({ client }) => {
         />
         <main className="main-surface">
           <Topbar
+            connection={connection}
+            hasSession={Boolean(activeSession)}
             agentState={agentState}
             agentName={activeSession?.agentName ?? "Agent"}
             sessionTitle={activeSession?.title ?? "Untitled session"}
-            workspace={workspaceName(activeSession?.cwd)}
+            workspace={activeSession ? workspaceName(activeSession.cwd) : ""}
             usage={usage}
             onOpenSessions={() => setSidebarOpen((open) => !open)}
+            onNewSession={() => {
+              setCreateError("");
+              setSheet("create");
+            }}
             onOpenUsage={() => setSheet("usage")}
             onOpenSettings={() => setSheet("session")}
           />
+          {connection !== "ready" && (
+            <div className={`connection-banner ${connection}`} role="status">
+              <span>
+                {connection === "connecting"
+                  ? `Connecting to rla daemon (${endpoint})…`
+                  : `Daemon disconnected (${endpoint}) — auto-reconnecting…`}
+              </span>
+              <button
+                type="button"
+                className="sheet-link-btn"
+                onClick={() => setSheet("connection")}
+              >
+                Endpoint
+              </button>
+            </div>
+          )}
           <Conversation
             agentState={agentState}
             snapToken={snapToken}
@@ -1263,6 +1423,8 @@ export const App: FC<AppProps> = ({ client }) => {
             onRespondElicitation={respondElicitation}
           />
           <Composer
+            connection={connection}
+            modalOpen={sheet !== null}
             agentState={agentState}
             sessionReady={sessionReady}
             modeLabel={modeLabel}
@@ -1315,8 +1477,13 @@ export const App: FC<AppProps> = ({ client }) => {
           usage={usage}
           toolCall={sheetTool}
           terminals={terminals}
-          defaultCwd={activeSession?.cwd ?? ""}
+          defaultCwd={activeSession?.cwd ?? knownCwds[0] ?? (initialization as { defaultCwd?: string } | null)?.defaultCwd ?? ""}
+          knownCwds={knownCwds}
+          createError={createError}
+          creatingSession={creatingSession}
           defaultAgentId={activeSession?.agentId ?? agents[0]?.id ?? "rla"}
+          hasActiveSession={Boolean(activeSession)}
+          activeSessionTitle={activeSession?.title ?? "Untitled session"}
           clientSupportsFormElicitation
           endpoint={endpoint}
           onConnectEndpoint={typeof client.setEndpoint === "function" ? changeEndpoint : undefined}
@@ -1324,10 +1491,68 @@ export const App: FC<AppProps> = ({ client }) => {
             setSheet(null);
             setSheetToolId(null);
           }}
+          onOpenSheet={(nextKind) => setSheet(nextKind)}
           onConfigChange={updateConfig}
           onCreateSession={createSession}
           onDeleteSession={deleteActiveSession}
           onCloseSession={closeActiveSession}
+          onForkSession={() => void forkActiveSession()}
+          onCompactSession={() => void compactActiveSession()}
+          providers={providers}
+          onConnectProvider={async (params) => {
+            if (typeof client.connectProvider !== "function") return;
+            await client.connectProvider(params);
+            await refreshProviders();
+            showToast(`Connected ${params.id}`);
+          }}
+          onRemoveProvider={async (id) => {
+            if (typeof client.removeProvider !== "function") return;
+            await client.removeProvider(id);
+            await refreshProviders();
+            showToast(`Removed ${id}`);
+          }}
+          ecosystemTab={ecosystemTab}
+          onChangeEcosystemTab={setEcosystemTab}
+          ecosystemItems={ecosystemItems}
+          onToggleEcosystem={async (item) => {
+            if (typeof client.manageEcosystem !== "function" || !activeSessionId) return;
+            const res = await client.manageEcosystem({
+              sessionId: activeSessionId,
+              kind: item.kind,
+              action: "toggle",
+              name: item.name,
+              enabled: !item.enabled,
+              confirmed: true,
+            });
+            if (res.warning) showToast(res.warning);
+            await refreshEcosystem(ecosystemTab);
+          }}
+          onRemoveEcosystem={async (item) => {
+            if (typeof client.manageEcosystem !== "function" || !activeSessionId) return;
+            await client.manageEcosystem({
+              sessionId: activeSessionId,
+              kind: item.kind,
+              action: "remove",
+              name: item.name,
+              confirmed: true,
+            });
+            await refreshEcosystem(ecosystemTab);
+            showToast(`Deleted ${item.name}`);
+          }}
+          onAddEcosystem={async (params) => {
+            if (typeof client.manageEcosystem !== "function" || !activeSessionId) return;
+            const res = await client.manageEcosystem({
+              sessionId: activeSessionId,
+              kind: params.kind,
+              action: params.kind === "mcp" ? "connect" : "install",
+              name: params.name,
+              transport: params.transport,
+              source: params.source,
+              confirmed: true,
+            });
+            if (res.warning) showToast(res.warning);
+            await refreshEcosystem(ecosystemTab);
+          }}
         />
         <div className={["toast", toastVisible && "show"].filter(Boolean).join(" ")} role="status">
           {toast}

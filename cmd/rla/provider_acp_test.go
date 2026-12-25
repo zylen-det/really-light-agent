@@ -28,14 +28,14 @@ func TestProviderAddAndCredentialRevoke(t *testing.T) {
 		t.Fatal(e)
 	}
 	p := &providerExtension{catalog: cat, creds: creds}
-	_, e = p.Handle(context.Background(), acp.Request{Method: "_rla/provider/add", Params: json.RawMessage(`{"id":"x","apiKey":"secret"}`)})
+	_, e = p.Handle(context.Background(), acp.Request{Method: "rla/provider/add", Params: json.RawMessage(`{"id":"x","apiKey":"secret"}`)})
 	if e != nil {
 		t.Fatal(e)
 	}
 	if e = creds.Set("x", "secret"); e != nil {
 		t.Fatal(e)
 	}
-	_, e = p.Handle(context.Background(), acp.Request{Method: "_rla/provider/remove", Params: json.RawMessage(`{"id":"x"}`)})
+	_, e = p.Handle(context.Background(), acp.Request{Method: "rla/provider/remove", Params: json.RawMessage(`{"id":"x"}`)})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -71,7 +71,7 @@ func TestProviderConnectListsModelsAndStoresCredential(t *testing.T) {
 		"baseURL":  srv.URL + "/v1",
 		"apiKey":   "secret",
 	})
-	v, e := p.Handle(context.Background(), acp.Request{Method: "_rla/provider/connect", Params: params})
+	v, e := p.Handle(context.Background(), acp.Request{Method: "rla/provider/connect", Params: params})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -90,7 +90,7 @@ func TestProviderConnectListsModelsAndStoresCredential(t *testing.T) {
 	if key, ok := creds.Secret("local"); !ok || key != "secret" {
 		t.Fatal("provider credential was not stored")
 	}
-	v, e = p.Handle(context.Background(), acp.Request{Method: "_rla/provider/models"})
+	v, e = p.Handle(context.Background(), acp.Request{Method: "rla/provider/models"})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -236,7 +236,7 @@ func TestSlashBackendCommands(t *testing.T) {
 		if want {
 			message = "context compaction scheduled for the next turn"
 		}
-		v, e := p.Handle(context.Background(), acp.Request{Method: "_rla/session/compact", Params: json.RawMessage(`{"sessionId":"` + s.ID + `"}`)})
+		v, e := p.Handle(context.Background(), acp.Request{Method: "rla/session/compact", Params: json.RawMessage(`{"sessionId":"` + s.ID + `"}`)})
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -245,7 +245,7 @@ func TestSlashBackendCommands(t *testing.T) {
 			t.Fatalf("compact result=%#v, want queued=%v", v, want)
 		}
 	}
-	v, e := p.Handle(context.Background(), acp.Request{Method: "_rla/ecosystem/list", Params: json.RawMessage(`{"sessionId":"` + s.ID + `","kind":"skill"}`)})
+	v, e := p.Handle(context.Background(), acp.Request{Method: "rla/ecosystem/list", Params: json.RawMessage(`{"sessionId":"` + s.ID + `","kind":"skill"}`)})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -262,24 +262,24 @@ func TestSlashBackendSessionValidationAndErrorMapping(t *testing.T) {
 	defer m.Close()
 	p := &providerExtension{manager: m, toolset: tools.New(t.TempDir())}
 
-	_, e = p.Handle(context.Background(), acp.Request{Method: "_rla/session/compact", Params: json.RawMessage(`{"sessionId":"missing"}`)})
+	_, e = p.Handle(context.Background(), acp.Request{Method: "rla/session/compact", Params: json.RawMessage(`{"sessionId":"missing"}`)})
 	var rpcErr *acp.Error
 	if !errors.As(e, &rpcErr) || rpcErr.Code != -32002 {
 		t.Fatalf("compact missing session error=%v", e)
 	}
 
-	_, e = p.Handle(context.Background(), acp.Request{Method: "_rla/ecosystem/list", Params: json.RawMessage(`{}`)})
+	_, e = p.Handle(context.Background(), acp.Request{Method: "rla/ecosystem/list", Params: json.RawMessage(`{}`)})
 	if !errors.As(e, &rpcErr) || rpcErr.Code != acp.InvalidParams {
 		t.Fatalf("list missing session error=%v", e)
 	}
 
-	_, e = p.Handle(context.Background(), acp.Request{Method: "_rla/ecosystem/list", Params: json.RawMessage(`{"sessionId":"missing"}`)})
+	_, e = p.Handle(context.Background(), acp.Request{Method: "rla/ecosystem/list", Params: json.RawMessage(`{"sessionId":"missing"}`)})
 	if !errors.As(e, &rpcErr) || rpcErr.Code != -32002 {
 		t.Fatalf("list missing session error=%v", e)
 	}
 
 	p.toolset = nil
-	_, e = p.Handle(context.Background(), acp.Request{Method: "_rla/ecosystem/list", Params: json.RawMessage(`{"sessionId":"missing"}`)})
+	_, e = p.Handle(context.Background(), acp.Request{Method: "rla/ecosystem/list", Params: json.RawMessage(`{"sessionId":"missing"}`)})
 	if !errors.As(e, &rpcErr) || rpcErr.Code != acp.InternalError {
 		t.Fatalf("nil toolset error=%v", e)
 	}
@@ -375,7 +375,7 @@ func TestReasoningOptionsAndValidatedSelection(t *testing.T) {
 	}
 	p := &providerExtension{catalog: cat, manager: mgr}
 	params, _ := json.Marshal(map[string]string{"sessionId": s.ID})
-	value, err := p.Handle(context.Background(), acp.Request{Method: "_rla/session/reasoning-options", Params: params})
+	value, err := p.Handle(context.Background(), acp.Request{Method: "rla/session/reasoning-options", Params: params})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -384,7 +384,7 @@ func TestReasoningOptionsAndValidatedSelection(t *testing.T) {
 		t.Fatalf("options=%v", options)
 	}
 	params, _ = json.Marshal(map[string]string{"sessionId": s.ID, "value": "high"})
-	if _, err = p.Handle(context.Background(), acp.Request{Method: "_rla/session/set-reasoning", Params: params}); err != nil {
+	if _, err = p.Handle(context.Background(), acp.Request{Method: "rla/session/set-reasoning", Params: params}); err != nil {
 		t.Fatal(err)
 	}
 	snap, _ := mgr.Get(s.ID)
@@ -392,7 +392,7 @@ func TestReasoningOptionsAndValidatedSelection(t *testing.T) {
 		t.Fatalf("reasoning=%q", snap.Reasoning)
 	}
 	params, _ = json.Marshal(map[string]string{"sessionId": s.ID, "value": "unsupported"})
-	if _, err = p.Handle(context.Background(), acp.Request{Method: "_rla/session/set-reasoning", Params: params}); err == nil {
+	if _, err = p.Handle(context.Background(), acp.Request{Method: "rla/session/set-reasoning", Params: params}); err == nil {
 		t.Fatal("unsupported level accepted")
 	}
 	snap, _ = mgr.Get(s.ID)
@@ -403,7 +403,7 @@ func TestReasoningOptionsAndValidatedSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	params, _ = json.Marshal(map[string]string{"sessionId": s.ID})
-	value, err = p.Handle(context.Background(), acp.Request{Method: "_rla/session/reasoning-options", Params: params})
+	value, err = p.Handle(context.Background(), acp.Request{Method: "rla/session/reasoning-options", Params: params})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -412,7 +412,7 @@ func TestReasoningOptionsAndValidatedSelection(t *testing.T) {
 		t.Fatalf("default options %v", got)
 	}
 	params, _ = json.Marshal(map[string]string{"sessionId": s.ID, "value": "medium"})
-	if _, err = p.Handle(context.Background(), acp.Request{Method: "_rla/session/set-reasoning", Params: params}); err != nil {
+	if _, err = p.Handle(context.Background(), acp.Request{Method: "rla/session/set-reasoning", Params: params}); err != nil {
 		t.Fatal(err)
 	}
 	if snap, _ := mgr.Get(s.ID); snap.Reasoning != "medium" {
@@ -501,4 +501,56 @@ func configOption(options []map[string]any, id string) map[string]any {
 		}
 	}
 	return nil
+}
+
+func TestProviderConnectOpenRouterPreservesDefaultHeadersAndTrimsKey(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer sk-or-connect-key" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.Header.Get("HTTP-Referer") == "" || r.Header.Get("X-Title") == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"google/gemma-4-26b-a4b-it:free"}]}`))
+	}))
+	defer srv.Close()
+
+	root := t.TempDir()
+	cat, e := engine.OpenCatalog(root)
+	if e != nil {
+		t.Fatal(e)
+	}
+	creds, e := engine.OpenCredentials(root)
+	if e != nil {
+		t.Fatal(e)
+	}
+	p := &providerExtension{catalog: cat, creds: creds}
+	params, _ := json.Marshal(map[string]string{
+		"id":      "openrouter",
+		"baseURL": srv.URL,
+		"apiKey":  "  Bearer sk-or-connect-key\n",
+	})
+	if _, e = p.Handle(context.Background(), acp.Request{Method: "rla/provider/connect", Params: params}); e != nil {
+		t.Fatalf("connect failed: %v", e)
+	}
+	key, ok := creds.Secret("openrouter")
+	if !ok || key != "sk-or-connect-key" {
+		t.Fatalf("stored key=%q ok=%v, want sk-or-connect-key", key, ok)
+	}
+	stored, ok := cat.Get("openrouter")
+	if !ok || stored.DefaultHeaders["HTTP-Referer"] == "" || stored.DefaultHeaders["X-Title"] == "" {
+		t.Fatalf("DefaultHeaders not preserved on connect: %+v", stored.DefaultHeaders)
+	}
+
+	badParams, _ := json.Marshal(map[string]string{
+		"id":      "openrouter",
+		"baseURL": srv.URL,
+		"apiKey":  "sk-or-bad key",
+	})
+	if _, e = p.Handle(context.Background(), acp.Request{Method: "rla/provider/connect", Params: badParams}); e == nil {
+		t.Fatal("expected connect to reject API key containing internal whitespace")
+	}
 }

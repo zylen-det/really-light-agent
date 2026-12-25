@@ -510,7 +510,7 @@ export const Sidebar: FC<SidebarProps> = ({
               )}
             </SidebarSection>
             {workspaceGroups.length > 0 && (
-              <SidebarSection title="Workspace(cwd)" count={workspaceGroups.length}>
+              <SidebarSection title="By workspace" count={workspaceGroups.length} initiallyOpen={false}>
                 {workspaceGroups.map((workspace) => (
                   <WorkspaceGroup
                     key={workspace.cwd}

@@ -256,13 +256,11 @@ func main() {
 	p := &providerExtension{catalog: cat, creds: creds, root: *root, manager: m, toolset: ts}
 	h := acp.NewHandler(m, p)
 	rh := h.(*acp.RuntimeHandler)
-	defer rh.Standard.Close()
-	rh.Standard.ConfigOptions = catalogConfigOptions(p)
-	rh.Standard.DefaultModel = p.defaultModel
+	defer rh.Close()
+	rh.DefaultModel = p.defaultModel
+	rh.Editor.ConfigOptions = catalogConfigOptions(p)
+	rh.Editor.DefaultModel = p.defaultModel
 	if *stdio {
-		// Serve the full runtime handler: the standard handler alone drops
-		// every _rla/* extension method (ecosystem, providers) with
-		// "not implemented" over stdio.
 		if e := acp.ServeStdio(context.Background(), os.Stdin, os.Stdout, h); e != nil {
 			fatal(e)
 		}

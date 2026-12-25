@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"really-light-agent/internal/version"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -41,7 +42,7 @@ func validateUniqueMCPNames(servers []map[string]any) error {
 	return nil
 }
 
-func (h *StandardHandler) startMCP(ctx context.Context, sessionID, cwd string, servers []map[string]any) error {
+func (h *EditorAdapter) startMCP(ctx context.Context, sessionID, cwd string, servers []map[string]any) error {
 	for _, server := range servers {
 		proc, err := launchStdioMCP(ctx, cwd, server)
 		if err != nil {
@@ -109,7 +110,7 @@ func launchStdioMCP(ctx context.Context, cwd string, server map[string]any) (*st
 		"params": map[string]any{
 			"protocolVersion": "2025-06-18",
 			"capabilities":    map[string]any{},
-			"clientInfo":      map[string]any{"name": "really-light-agent", "version": "0.1.0"},
+			"clientInfo":      map[string]any{"name": "really-light-agent", "version": version.Get()},
 		},
 	}
 	b, err := json.Marshal(init)
@@ -193,7 +194,7 @@ func (p *stdioMCP) close() {
 	})
 }
 
-func (h *StandardHandler) stopMCP(sessionID string) {
+func (h *EditorAdapter) stopMCP(sessionID string) {
 	h.mcpMu.Lock()
 	procs := h.mcp[sessionID]
 	delete(h.mcp, sessionID)
@@ -206,7 +207,7 @@ func (h *StandardHandler) stopMCP(sessionID string) {
 // Close releases all MCP children owned by this adapter.  ServeStdio calls
 // this through the optional closer interface; long-lived WebSocket servers can
 // call it during their normal shutdown path as well.
-func (h *StandardHandler) Close() error {
+func (h *EditorAdapter) Close() error {
 	h.mcpMu.Lock()
 	ids := make([]string, 0, len(h.mcp))
 	for id := range h.mcp {

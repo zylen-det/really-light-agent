@@ -2,7 +2,7 @@ import type { SessionConfigOption } from "../types/acp";
 
 export function permissionLabel(value: string, fallback: string): string {
   if (value.toLowerCase() === "ask") return "ask";
-  if (value.toLowerCase() === "yolo") return "yolo";
+  if (value.toLowerCase() === "yolo") return "YOLO";
   return fallback;
 }
 
