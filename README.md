@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="rla logo" width="240" />
+</p>
+
 # rla
 
 A **Really Light Agent** with built-in browser control, web search, and MCP support.
