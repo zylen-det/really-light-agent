@@ -15,6 +15,7 @@ import (
 const (
 	connectURLFocus = iota
 	connectTokenFocus
+	defaultConnectURL = "ws://127.0.0.1:8788"
 )
 
 // connectDialog is a frontend-only modal. It owns text editing and validation;
@@ -31,7 +32,7 @@ type connectDialog struct {
 func newConnectDialog() connectDialog {
 	u := textinput.New()
 	u.Prompt = ""
-	u.Placeholder = "ws://127.0.0.1:4317"
+	u.Placeholder = defaultConnectURL
 	u.CharLimit = 2048
 	u.SetWidth(48)
 	u.SetVirtualCursor(true)
@@ -62,8 +63,10 @@ func (d *connectDialog) close() {
 	d.open = false
 	d.connecting = false
 	d.err = ""
+	d.focus = connectURLFocus
 	d.url.Blur()
 	d.token.Blur()
+	d.token.SetValue("")
 }
 
 func (d *connectDialog) setFocus(focus int) tea.Cmd {
@@ -98,7 +101,11 @@ func (d *connectDialog) paste(content string) tea.Cmd {
 }
 
 func (d *connectDialog) values() (string, string) {
-	return strings.TrimSpace(d.url.Value()), d.token.Value()
+	rawURL := strings.TrimSpace(d.url.Value())
+	if rawURL == "" {
+		rawURL = defaultConnectURL
+	}
+	return rawURL, d.token.Value()
 }
 
 func (d *connectDialog) validate() error {
@@ -188,22 +195,30 @@ func (d *connectDialog) lines(width int) []string {
 	}
 	urlLine := urlLabel + d.url.View()
 	tokenLine := tokenLabel + d.token.View()
-	status := mutedStyle.Render(hint)
-	if d.connecting {
-		status = accentStyle.Render("connecting…")
-	}
-	if d.err != "" {
-		status = errorStyle.Render("! " + clipText(d.err, inner-2))
-	}
-	return []string{
+	out := []string{
 		top,
 		line(urlLine),
 		line(tokenLine),
-		line(status),
-		line(""),
-		line(mutedStyle.Render("WebSocket backends only")),
-		"╰" + strings.Repeat("─", boxWidth-2) + "╯",
 	}
+	if d.err != "" {
+		for i, part := range wrapCodeLine(d.err, maxInt(8, inner-2)) {
+			prefix := "  "
+			if i == 0 {
+				prefix = "! "
+			}
+			out = append(out, line(errorStyle.Render(prefix+part)))
+		}
+	} else if d.connecting {
+		out = append(out, line(accentStyle.Render("connecting…")))
+	} else {
+		out = append(out, line(mutedStyle.Render(hint)))
+	}
+	out = append(out,
+		line(""),
+		line(mutedStyle.Render("WebSocket backends only · empty URL uses "+defaultConnectURL)),
+		"╰"+strings.Repeat("─", boxWidth-2)+"╯",
+	)
+	return out
 }
 
 func maxInt(a, b int) int {

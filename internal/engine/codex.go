@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"really-light-agent/internal/process"
+	"really-light-agent/internal/version"
 	"strings"
 )
 
@@ -82,7 +83,7 @@ func startCodex(ctx context.Context) (*codexClient, error) {
 	sc := bufio.NewScanner(out)
 	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
 	c := &codexClient{cmd: cmd, input: in, scanner: sc}
-	if err = c.call("initialize", map[string]any{"clientInfo": map[string]any{"name": "rla", "version": "0.1.0"}}, nil); err != nil {
+	if err = c.call("initialize", map[string]any{"clientInfo": map[string]any{"name": "rla", "version": version.Get()}}, nil); err != nil {
 		c.close()
 		return nil, err
 	}

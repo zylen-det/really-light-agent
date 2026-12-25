@@ -21,6 +21,39 @@ import (
 // a tool permission request (e.g. ctrl+n in TUI, reject_once in ACP, Deny in Web UI).
 var ErrPermissionDenied = errors.New("User denied permission for this tool call. Stop what you are doing and wait for the user's instructions; do not retry or work around this with another tool.")
 
+// ErrorInfo is the structured, frontend-ready error payload carried in
+// session error events and ACP error updates.
+type ErrorInfo struct {
+	Category   string `json:"category,omitempty"`
+	Message    string `json:"message"`
+	NextStep   string `json:"nextStep,omitempty"`
+	StatusCode int    `json:"statusCode,omitempty"`
+	Retryable  bool   `json:"retryable,omitempty"`
+}
+
+// CategorizedError pairs a human-readable ErrorInfo with an underlying error.
+type CategorizedError struct {
+	Info ErrorInfo
+	Err  error
+}
+
+func (e *CategorizedError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Info.NextStep != "" {
+		return strings.TrimSpace(e.Info.Message) + " " + strings.TrimSpace(e.Info.NextStep)
+	}
+	return e.Info.Message
+}
+
+func (e *CategorizedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
 type Message struct {
 	Role, Text                  string
 	ToolID, ToolName, ToolInput string
@@ -674,11 +707,37 @@ func (m *Manager) SubmitImages(id, requestID, prompt, mode string, images []Imag
 		}
 		if len(s.queue) != oldQueue {
 			s.publishQueueLocked()
+		} else if strings.EqualFold(mode, "steer") {
+			s.publishLocked(Event{Type: "steer_queued", SessionID: s.id, TurnID: s.turnID, Text: prompt})
 		}
 		return tid, nil
 	}
 	s.startLocked(tid, prompt, images)
 	return tid, nil
+}
+
+// ClearQueue removes all pending queued follow-up messages for the session.
+func (m *Manager) ClearQueue(id string) error {
+	s, err := m.state(id)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureWritableLocked(); err != nil {
+		return err
+	}
+	if len(s.queue) == 0 {
+		return nil
+	}
+	old := s.queue
+	s.queue = nil
+	if err := s.saveMeta(); err != nil {
+		s.queue = old
+		return err
+	}
+	s.publishQueueLocked()
+	return nil
 }
 
 // Compact toggles manual compaction for the next turn and returns the new state.
@@ -1326,6 +1385,23 @@ func (m *Manager) ForkAt(id, leaf, cwd string) (Snapshot, error) {
 	}
 	return m.Get(n.ID)
 }
+func (m *Manager) PendingPermissions(id string) []Permission {
+	s, e := m.state(id)
+	if e != nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.pending) == 0 {
+		return nil
+	}
+	out := make([]Permission, 0, len(s.pending))
+	for _, w := range s.pending {
+		out = append(out, w.p)
+	}
+	return out
+}
+
 func (m *Manager) ResolvePermission(id, permissionID string, allow bool) error {
 	s, e := m.state(id)
 	if e != nil {

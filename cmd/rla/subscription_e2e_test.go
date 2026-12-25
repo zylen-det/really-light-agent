@@ -249,7 +249,8 @@ func TestSubscriptionBackendReconnectAndTreeRewindE2E(t *testing.T) {
 	}); !ok {
 		t.Fatalf("/tree dialog did not open:\n%s", view)
 	}
-	// Index 0 is user "hello one"; press Enter to rewind to it.
+	// /tree opens on the current leaf ("answer-1"); press Up to select user "hello one", then Enter to rewind.
+	h.send(tea.KeyPressMsg(tea.Key{Code: tea.KeyUp}))
 	h.send(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
 
 	if view, ok := h.waitFor(3*time.Second, func(v string) bool {

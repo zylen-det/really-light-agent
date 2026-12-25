@@ -11,6 +11,10 @@ type EcosystemItem struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
 	Enabled     bool   `json:"enabled"`
+	Health      string `json:"health,omitempty"`
+	Error       string `json:"error,omitempty"`
+	ToolCount   int    `json:"toolCount,omitempty"`
+	Removable   bool   `json:"removable,omitempty"`
 }
 type EcosystemControls interface {
 	Ecosystem(context.Context, string, string, string, string, string, string, bool, bool) ([]EcosystemItem, error)
@@ -114,11 +118,18 @@ func (m *Model) ecosystemCommand(kind, arg string) tea.Cmd {
 		transport = fields[2]
 		source = strings.Join(fields[3:], " ")
 	}
+	if (action == "remove" || action == "delete") && len(fields) == 2 {
+		return m.confirmEcosystem(ecosystemPending{kind: kind, action: "remove", name: fields[1]})
+	}
 	if source == "" && len(fields) == 1 && ((kind == "skill" && action == "install") || (kind == "mcp" && action == "connect")) {
 		return m.openEcosystemForm(kind)
 	}
 	if source == "" {
-		m.recordError(fmt.Errorf("usage: /skill install ABSOLUTE_PATH [NAME] or /mcp connect NAME stdio|http SOURCE"))
+		if kind == "mcp" {
+			m.recordError(fmt.Errorf("usage: /mcp [list | connect NAME stdio|http SOURCE | remove NAME]"))
+		} else {
+			m.recordError(fmt.Errorf("usage: /skill [list | install ABSOLUTE_PATH [NAME] | remove NAME]"))
+		}
 		return nil
 	}
 	return m.confirmEcosystem(ecosystemPending{kind: kind, action: action, name: name, source: source, transport: transport})

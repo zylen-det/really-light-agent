@@ -256,22 +256,30 @@ func (d *modelDialog) lines(width int) []string {
 	} else if d.err != "" {
 		lines = append(lines, line(errorStyle.Render("! "+clipText(d.err, inner-2))))
 	} else {
-		items := d.displayOptions()
+		allItems := d.displayOptions()
 		const maxItems = 8
 		start := 0
-		if len(items) > maxItems {
+		if len(allItems) > maxItems {
 			start = d.selected - maxItems + 1
 			if start < 0 {
 				start = 0
 			}
-			if start+maxItems > len(items) {
-				start = len(items) - maxItems
+			if start+maxItems > len(allItems) {
+				start = len(allItems) - maxItems
 			}
-			items = items[start : start+maxItems]
 		}
+		end := min(len(allItems), start+maxItems)
+		items := allItems[start:end]
 		if len(items) == 0 {
-			lines = append(lines, line(mutedStyle.Render("no connected or matching models")))
+			if len(d.items) == 0 && strings.TrimSpace(d.query.Value()) == "" {
+				lines = append(lines, line(mutedStyle.Render("no models available · run /connect to add a provider")))
+			} else {
+				lines = append(lines, line(mutedStyle.Render("no matching models")))
+			}
 		} else {
+			if start > 0 {
+				lines = append(lines, line(mutedStyle.Render(fmt.Sprintf("  ↑ %d above", start))))
+			}
 			for i, item := range items {
 				prefix := "  "
 				if start+i == d.selected {
@@ -286,6 +294,9 @@ func (d *modelDialog) lines(width int) []string {
 				} else {
 					lines = append(lines, line(label))
 				}
+			}
+			if end < len(allItems) {
+				lines = append(lines, line(mutedStyle.Render(fmt.Sprintf("  ↓ %d more", len(allItems)-end))))
 			}
 		}
 	}

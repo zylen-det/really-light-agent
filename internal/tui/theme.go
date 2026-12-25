@@ -62,15 +62,36 @@ var activeThemeName = "default"
 func init() {
 	if name := strings.TrimSpace(os.Getenv("RLA_THEME")); name != "" {
 		_ = applyTheme(name)
+		return
+	}
+	if b, err := os.ReadFile(persistedThemePath()); err == nil {
+		if name := strings.TrimSpace(string(b)); name != "" {
+			_ = applyTheme(name)
+		}
+	}
+}
+
+func configDir() string {
+	if x := os.Getenv("XDG_CONFIG_HOME"); x != "" {
+		return filepath.Join(x, "rla")
+	}
+	h, _ := os.UserHomeDir()
+	return filepath.Join(h, ".config", "rla")
+}
+
+func persistedThemePath() string {
+	return filepath.Join(configDir(), "theme")
+}
+
+func savePersistedTheme(name string) {
+	dir := configDir()
+	if os.MkdirAll(dir, 0700) == nil {
+		_ = os.WriteFile(persistedThemePath(), []byte(name+"\n"), 0600)
 	}
 }
 
 func themeDir() string {
-	if x := os.Getenv("XDG_CONFIG_HOME"); x != "" {
-		return filepath.Join(x, "rla", "themes")
-	}
-	h, _ := os.UserHomeDir()
-	return filepath.Join(h, ".config", "rla", "themes")
+	return filepath.Join(configDir(), "themes")
 }
 
 func availableThemes() []string {
@@ -314,6 +335,7 @@ func (m *Model) selectTheme(name string) tea.Cmd {
 		m.jumptoDialog.err = err.Error()
 		return nil
 	}
+	savePersistedTheme(activeThemeName)
 	m.markTranscriptDirty()
 	m.jumptoDialog.close()
 	epoch := m.epoch
@@ -354,6 +376,7 @@ func (m *Model) themeCommand(arg string, epoch uint64) tea.Cmd {
 		m.recordError(err)
 		return nil
 	}
+	savePersistedTheme(activeThemeName)
 	m.markTranscriptDirty()
 	return func() tea.Msg {
 		return eventsMsg{events: []session.Event{{Type: "command", Text: "Theme: " + activeThemeName}}, epoch: epoch}

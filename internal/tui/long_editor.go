@@ -7,7 +7,10 @@ import (
 	tea "charm.land/bubbletea/v2"
 )
 
-type longTextEditor struct{ textarea textarea.Model }
+type longTextEditor struct {
+	title    string
+	textarea textarea.Model
+}
 
 func newLongTextEditor(value string, cursor, width, height int) *longTextEditor {
 	e := &longTextEditor{textarea: textarea.New()}
@@ -51,7 +54,11 @@ func (e *longTextEditor) cursorPos() int {
 }
 
 func (e *longTextEditor) view(width int) tea.View {
-	title := mutedStyle.Render(clipText("Edit prompt · Ctrl+S save · Esc cancel", width))
+	heading := e.title
+	if heading == "" {
+		heading = "Edit prompt"
+	}
+	title := mutedStyle.Render(clipText(heading+" · Ctrl+S save · Esc cancel", width))
 	view := tea.NewView(title + "\n" + e.textarea.View() + "\n" + mutedStyle.Render(clipText("Enter inserts a new line", width)))
 	view.AltScreen = true
 	view.Cursor = e.textarea.Cursor()

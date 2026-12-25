@@ -38,7 +38,7 @@ func (m *Model) browseKey(k tea.Key) tea.Cmd {
 	}
 	m.vimG = false
 	switch {
-	case text == "i" || text == "a" || k.Code == tea.KeyEnter:
+	case k.Code == tea.KeyEscape || text == "i" || text == "a" || k.Code == tea.KeyEnter:
 		if m.pastLoading {
 			m.pastSeq++
 			m.pastLoading = false
@@ -48,6 +48,7 @@ func (m *Model) browseKey(k tea.Key) tea.Cmd {
 	case text == "G":
 		m.resetPast()
 		m.scrolled = false
+		m.hasUnreadOutput = false
 		m.searchNotice = ""
 	case text == "j" || k.Code == tea.KeyDown:
 		return m.scroll(1)
@@ -67,6 +68,9 @@ func (m *Model) browseKey(k tea.Key) tea.Cmd {
 		m.searchNotice = ""
 	case text == "n" || text == "N":
 		if m.searchQuery != "" {
+			if m.searchLocal(m.searchQuery, text == "N", false) {
+				return nil
+			}
 			return m.searchHistory(m.searchQuery, m.searchPos, text == "N")
 		}
 	}
@@ -107,6 +111,9 @@ func (m *Model) searchKey(k tea.Key) tea.Cmd {
 		}
 		if query != "" {
 			m.searchQuery = query
+			if m.searchLocal(query, false, true) {
+				return nil
+			}
 			m.searchPos = m.visibleSearchAnchor()
 			return m.searchHistory(query, m.searchPos, false)
 		}
@@ -133,6 +140,88 @@ func (m *Model) visibleSearchAnchor() uint64 {
 		}
 	}
 	return m.oldestVisibleEvent()
+}
+
+func (m *Model) searchLocal(query string, backward, initial bool) bool {
+	source := m
+	if m.past != nil {
+		source = m.past
+	}
+	rows := source.transcriptRows(m.contentWidth())
+	if len(rows) == 0 {
+		return false
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return false
+	}
+	cur := m.viewOffset
+	if !m.scrolled && m.past == nil {
+		// At bottom of live transcript: start from the end when searching.
+		cur = len(rows) - 1
+	}
+	if cur < 0 {
+		cur = 0
+	}
+	if cur >= len(rows) {
+		cur = len(rows) - 1
+	}
+	matchAt := func(i int) bool {
+		return strings.Contains(strings.ToLower(stripANSI(rows[i])), q)
+	}
+	found := -1
+	if initial {
+		for i := 0; i < len(rows); i++ {
+			if matchAt(i) {
+				found = i
+				break
+			}
+		}
+	} else if backward {
+		for i := cur - 1; i >= 0; i-- {
+			if matchAt(i) {
+				found = i
+				break
+			}
+		}
+	} else {
+		for i := cur + 1; i < len(rows); i++ {
+			if matchAt(i) {
+				found = i
+				break
+			}
+		}
+	}
+	if found < 0 && initial {
+		return false
+	}
+	if found < 0 {
+		// If backend history search is unavailable, wrap within the loaded transcript.
+		if _, ok := m.client.(HistorySearchControls); !ok {
+			if backward {
+				for i := len(rows) - 1; i >= 0; i-- {
+					if matchAt(i) {
+						found = i
+						break
+					}
+				}
+			} else {
+				for i := 0; i < len(rows); i++ {
+					if matchAt(i) {
+						found = i
+						break
+					}
+				}
+			}
+		}
+	}
+	if found < 0 {
+		return false
+	}
+	m.scrolled = true
+	m.viewOffset = found
+	m.searchNotice = "/" + query
+	return true
 }
 
 func (m *Model) searchHistory(query string, from uint64, backward bool) tea.Cmd {

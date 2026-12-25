@@ -58,7 +58,7 @@ func newProviderDialog() providerDialog {
 		id:             providerInput("openai", 128),
 		protocol:       providerInput("openai-compatible", 128),
 		baseURL:        providerInput("https://api.openai.com/v1", 2048),
-		apiKey:         providerInput("optional API key", 4096),
+		apiKey:         providerInput("API key (optional for local)", 4096),
 	}
 	d.protocol.SetValue("openai-compatible")
 	d.apiKey.EchoMode = textinput.EchoPassword
@@ -135,14 +135,6 @@ func normalizeProviderTemplates(templates []ProviderTemplate) []ProviderTemplate
 func chooseProviderTemplate(templates []ProviderTemplate, id string) int {
 	for i, item := range templates {
 		if id != "" && item.ID == id {
-			return i
-		}
-	}
-	if id != "" {
-		return 0
-	}
-	for i, item := range templates {
-		if item.ID == "openai" {
 			return i
 		}
 	}
@@ -276,7 +268,7 @@ func (d *providerDialog) values() ProviderConfig {
 		ID:       strings.TrimSpace(d.id.Value()),
 		Protocol: strings.TrimSpace(d.protocol.Value()),
 		BaseURL:  strings.TrimSpace(d.baseURL.Value()),
-		APIKey:   d.apiKey.Value(),
+		APIKey:   strings.TrimSpace(d.apiKey.Value()),
 	}
 }
 
@@ -307,6 +299,14 @@ func (d *providerDialog) validate() error {
 	if u.Scheme == "http" && !isLoopbackProviderHost(u.Hostname()) {
 		return fmt.Errorf("plain HTTP provider URLs must use localhost")
 	}
+	if apiKey := cfg.APIKey; apiKey != "" {
+		if len(apiKey) > 7 && strings.EqualFold(apiKey[:7], "Bearer ") {
+			apiKey = strings.TrimSpace(apiKey[7:])
+		}
+		if strings.ContainsAny(apiKey, " \t\r\n") {
+			return fmt.Errorf("API key must not contain spaces or line breaks")
+		}
+	}
 	return nil
 }
 
@@ -322,13 +322,6 @@ func (d *providerDialog) update(msg tea.KeyPressMsg) (cmd tea.Cmd, consumed, sub
 	}
 	k := msg.Key()
 	if k.Code == tea.KeyEscape {
-		if d.focus == providerTemplateFocus && d.templateSearch.Value() != "" {
-			currentID := d.id.Value()
-			d.templateSearch.SetValue("")
-			d.templateSelected = chooseProviderTemplate(d.templates, currentID)
-			d.applyTemplate()
-			return nil, true, false, false, ProviderConfig{}
-		}
 		d.close()
 		return nil, true, false, true, ProviderConfig{}
 	}
@@ -374,6 +367,9 @@ func (d *providerDialog) update(msg tea.KeyPressMsg) (cmd tea.Cmd, consumed, sub
 		}
 	}
 	if k.Code == tea.KeyTab {
+		if d.focus == providerTemplateFocus && !d.templatesLoading && len(d.matchingTemplates()) == 0 {
+			return nil, true, false, false, ProviderConfig{}
+		}
 		next := d.focus + 1
 		if k.Mod&tea.ModShift != 0 {
 			next = d.focus - 1
@@ -434,8 +430,6 @@ func (d *providerDialog) lines(width, height int) []string {
 		status = "listing models…"
 	} else if d.success {
 		status = fmt.Sprintf("connected · %d models", d.modelCount)
-	} else if d.err != "" {
-		status = "! failed: " + clipText(d.err, inner-10)
 	}
 	hint := "Tab switch · Enter connect · Esc cancel"
 	if d.success {
@@ -451,7 +445,7 @@ func (d *providerDialog) lines(width, height int) []string {
 		if d.templateErr != "" {
 			maxTemplates--
 		}
-		if status != "" {
+		if status != "" || d.err != "" {
 			maxTemplates--
 		}
 		if maxTemplates < 1 {
@@ -484,6 +478,9 @@ func (d *providerDialog) lines(width, height int) []string {
 			if item.ID != "" && item.ID != item.Name {
 				label += "  " + item.ID
 			}
+			if item.Connected {
+				label += "  ✓ connected"
+			}
 			if start+i == d.templateSelected {
 				lines = append(lines, line(paletteSelectedStyle.Render(label)))
 			} else {
@@ -494,17 +491,23 @@ func (d *providerDialog) lines(width, height int) []string {
 			lines = append(lines, line(mutedStyle.Render("template list unavailable; custom is still available")))
 		}
 	}
-	lines = append(lines,
-		line(accentStyle.Render("Provider ")+d.id.View()),
-		line(accentStyle.Render("Protocol ")+d.protocol.View()),
-		line(accentStyle.Render("Base URL ")+d.baseURL.View()),
-		line(accentStyle.Render("API key  ")+d.apiKey.View()))
-	if status != "" {
-		if d.err != "" {
-			lines = append(lines, line(errorStyle.Render(status)))
-		} else {
-			lines = append(lines, line(accentStyle.Render(status)))
+	if d.templatesLoading || len(d.matchingTemplates()) > 0 {
+		lines = append(lines,
+			line(accentStyle.Render("Provider ")+d.id.View()),
+			line(accentStyle.Render("Protocol ")+d.protocol.View()),
+			line(accentStyle.Render("Base URL ")+d.baseURL.View()),
+			line(accentStyle.Render("API key  ")+d.apiKey.View()))
+	}
+	if d.err != "" {
+		for i, part := range wrapCodeLine(d.err, maxInt(8, inner-10)) {
+			prefix := "          "
+			if i == 0 {
+				prefix = "! failed: "
+			}
+			lines = append(lines, line(errorStyle.Render(prefix+part)))
 		}
+	} else if status != "" {
+		lines = append(lines, line(accentStyle.Render(status)))
 	}
 	lines = append(lines, line(mutedStyle.Render(hint)), "╰"+strings.Repeat("─", boxWidth-2)+"╯")
 	return lines

@@ -584,9 +584,6 @@ func (c *compactor) prepare(ctx context.Context, lm fantasy.LanguageModel, raw, 
 		used = c.usage(view)
 	}
 	limit := c.maxChars
-	if c.window == 0 && limit <= 0 {
-		limit = 120000
-	}
 	if (c.window > 0 && used >= contextInputBudget(c.window, c.maxOutput)) || (limit > 0 && used*4 > int64(limit)) {
 		compacted, err := c.compact(ctx, lm, raw, emit)
 		if err != nil {

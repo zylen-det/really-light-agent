@@ -264,6 +264,26 @@ func clipText(s string, width int) string {
 // editComposer delegates standard text editing and word navigation to the
 // Bubble Tea textarea. The surrounding TUI retains its own layout and shortcuts.
 func (m *Model) editComposer(msg tea.KeyPressMsg) tea.Cmd {
+	if msg.Key().Code == tea.KeyBackspace && msg.Key().Mod == 0 && len(m.images) > 0 {
+		runes := []rune(m.input)
+		pos := m.cursorPos()
+		before := string(runes[:pos])
+		for marker := range m.images {
+			delLen := 0
+			if strings.HasSuffix(before, marker+" ") {
+				delLen = len([]rune(marker)) + 1
+			} else if strings.HasSuffix(before, marker) {
+				delLen = len([]rune(marker))
+			}
+			if delLen > 0 {
+				nextRunes := append(append([]rune(nil), runes[:pos-delLen]...), runes[pos:]...)
+				m.input = string(nextRunes)
+				m.inputCursor = pos - delLen
+				delete(m.images, marker)
+				return nil
+			}
+		}
+	}
 	editor := textarea.New()
 	editor.CharLimit = 0
 	editor.MaxHeight = 0

@@ -20,6 +20,7 @@ type resumeDialog struct {
 	open, loading       bool
 	cwdOnly             bool
 	currentCWD          string
+	currentSessionID    string
 	seq                 uint64
 	items               []SessionItem
 	selected            int
@@ -38,16 +39,33 @@ func (d *resumeDialog) matches() []SessionItem {
 				continue
 			}
 		}
-		if searchRank(q, []string{item.Title}, []string{item.ID, item.CWD}) >= 0 {
+		if d.matchRank(q, item) >= 0 {
 			out = append(out, item)
 		}
 	}
 	if q != "" {
 		sort.SliceStable(out, func(i, j int) bool {
-			return searchRank(q, []string{out[i].Title}, []string{out[i].ID, out[i].CWD}) < searchRank(q, []string{out[j].Title}, []string{out[j].ID, out[j].CWD})
+			return d.matchRank(q, out[i]) < d.matchRank(q, out[j])
 		})
 	}
 	return out
+}
+
+func (d *resumeDialog) matchRank(q string, item SessionItem) int {
+	if q == "" {
+		return 0
+	}
+	var descs []string
+	if !d.cwdOnly && item.CWD != "" {
+		descs = append(descs, item.CWD)
+	}
+	if rank := searchRank(q, []string{item.Title}, descs); rank >= 0 {
+		return rank
+	}
+	if strings.HasPrefix(strings.ToLower(item.ID), q) {
+		return 2
+	}
+	return -1
 }
 func relativeTime(t, now time.Time) string {
 	if t.IsZero() {
@@ -115,6 +133,7 @@ func (m *Model) openResumeDialog() tea.Cmd {
 	d.selected = 0
 	d.err = ""
 	d.currentCWD = m.sessionCWD
+	d.currentSessionID = m.sessionID
 	d.cwdOnly = m.sessionCWD != ""
 	if d.currentCWD == "" {
 		if wd, err := os.Getwd(); err == nil {
@@ -156,7 +175,13 @@ func (d *resumeDialog) lines(width, height int) []string {
 	case d.err != "":
 		lines = append(lines, line("Error: "+sanitize(d.err)))
 	case len(d.matches()) == 0:
-		lines = append(lines, line("No sessions found"))
+		if d.cwdOnly && d.currentCWD != "" && strings.TrimSpace(d.query.Value()) == "" {
+			lines = append(lines, line("No sessions in this directory · press Tab for [all]"))
+		} else if strings.TrimSpace(d.query.Value()) == "" {
+			lines = append(lines, line("No sessions found · send a prompt to start one"))
+		} else {
+			lines = append(lines, line("No sessions found"))
+		}
 	default:
 		count := height - 12
 		if count < 1 {
@@ -187,6 +212,9 @@ func (d *resumeDialog) lines(width, height int) []string {
 				title = "(New conversation)"
 			}
 			title = strings.Join(strings.Fields(sanitize(title)), " ")
+			if d.currentSessionID != "" && item.ID == d.currentSessionID {
+				title = "● " + title
+			}
 			path := strings.Join(strings.Fields(sanitize(item.CWD)), " ")
 			when := relativeTime(item.UpdatedAt, now)
 			if i == d.selected {

@@ -55,6 +55,7 @@ type Manager struct {
 	mu        sync.Mutex
 	clients   map[string]*mcp.ClientSession
 	toolCache map[string][]*mcp.Tool
+	mcpErrors map[string]string
 }
 
 func New(root string) *Manager {
@@ -64,7 +65,21 @@ func New(root string) *Manager {
 		home:      home,
 		clients:   make(map[string]*mcp.ClientSession),
 		toolCache: make(map[string][]*mcp.Tool),
+		mcpErrors: make(map[string]string),
 	}
+}
+
+func (m *Manager) setMCPError(server string, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.mcpErrors == nil {
+		m.mcpErrors = make(map[string]string)
+	}
+	if err == nil {
+		delete(m.mcpErrors, server)
+		return
+	}
+	m.mcpErrors[server] = err.Error()
 }
 
 // SetHome overrides the home directory used for the implicit ~/.agents/skills
@@ -242,11 +257,13 @@ func (m *Manager) ensureMCP(ctx context.Context, sessionID, server string, cfg *
 		var err error
 		cs, err = m.connectMCP(ctx, cfg)
 		if err != nil {
+			m.setMCPError(server, err)
 			return nil, nil, err
 		}
 		tools, err = listAllTools(ctx, cs)
 		if err != nil {
 			_ = cs.Close()
+			m.setMCPError(server, err)
 			return nil, nil, err
 		}
 		m.mu.Lock()
@@ -262,15 +279,18 @@ func (m *Manager) ensureMCP(ctx context.Context, sessionID, server string, cfg *
 		m.clients[key] = cs
 		m.toolCache[key] = tools
 		m.mu.Unlock()
+		m.setMCPError(server, nil)
 		return cs, tools, nil
 	}
 	tools, err := listAllTools(ctx, cs)
 	if err != nil {
+		m.setMCPError(server, err)
 		return nil, nil, err
 	}
 	m.mu.Lock()
 	m.toolCache[key] = tools
 	m.mu.Unlock()
+	m.setMCPError(server, nil)
 	return cs, tools, nil
 }
 

@@ -143,7 +143,9 @@ func (s *Set) SetHome(home string) {
 	}
 }
 func (s *Set) InstallSkill(source, name string) error       { return s.eco.InstallSkill(source, name) }
+func (s *Set) RemoveSkill(name string) error               { return s.eco.RemoveSkill(name) }
 func (s *Set) RegisterMCP(server ecosystem.MCPServer) error { return s.eco.RegisterMCP(server) }
+func (s *Set) RemoveMCP(name string) error                 { return s.eco.RemoveMCP(name) }
 func (s *Set) RefreshMCP(ctx context.Context, sessionID, name string) error {
 	if s == nil || s.eco == nil {
 		return nil

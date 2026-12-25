@@ -118,6 +118,7 @@ func (m *Model) switchTree(leaf string) tea.Cmd {
 		return nil
 	}
 	m.jumptoDialog.close()
+	m.switchingTree = true
 	return func() tea.Msg {
 		err := c.Command(context.Background(), id, "jumpto", leaf)
 		if err != nil {

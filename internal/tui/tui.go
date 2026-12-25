@@ -99,10 +99,11 @@ type ProviderConfig struct {
 }
 
 type ProviderTemplate struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Protocol string `json:"protocol"`
-	BaseURL  string `json:"base_url"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Protocol  string `json:"protocol"`
+	BaseURL   string `json:"base_url"`
+	Connected bool   `json:"connected,omitempty"`
 }
 
 // ProviderControls is optional so lightweight clients can keep using the TUI
@@ -123,12 +124,13 @@ type SystemContextControls interface {
 }
 
 type Options struct {
-	Client     Client
-	SessionID  string
-	Model      string
-	ContextMax int64
-	FPS        int
-	Herdr      *herdrReporter
+	Client        Client
+	SessionID     string
+	Model         string
+	ContextMax    int64
+	FPS           int
+	Herdr         *herdrReporter
+	InitialNotice string
 }
 type Model struct {
 	client                Client
@@ -138,6 +140,10 @@ type Model struct {
 	sessionCWD            string
 	sessionLeaf           string
 	pendingForkNotice     string
+	initialNotice         string
+	exitMessage           string
+	hasUnreadOutput       bool
+	activeStartedAt       time.Time
 	events                []session.Event
 	input                 string
 	longEditor            *longTextEditor
@@ -168,6 +174,7 @@ type Model struct {
 	err                   error
 	errorSequence         uint64
 	networkErrorRecorded  bool
+	disconnected          bool
 	contextMax            int64
 	compactCount          int
 	modelContextSeq       uint64
@@ -222,6 +229,7 @@ type Model struct {
 	permissionMode        string
 	browsing              bool
 	vimG                  bool
+	switchingTree         bool
 	searchEditing         bool
 	searchInput           string
 	searchQuery           string
@@ -366,7 +374,7 @@ func New(o Options) *Model {
 	if herdr == nil {
 		herdr = newHerdrReporterFromEnv()
 	}
-	m := &Model{client: o.Client, sessionID: o.SessionID, model: strings.TrimSpace(o.Model), permissionMode: "yolo", contextMax: o.ContextMax, width: 80, height: 24, epoch: 1, frame: time.Second / time.Duration(fps), historyIndex: -1, inputCursor: -1, connectDialog: newConnectDialog(), providerDialog: newProviderDialog(), modelDialog: newModelDialog(), resumeDialog: newResumeDialog(), jumptoDialog: newJumptoDialog(), ecoForm: newEcosystemForm(), herdr: herdr}
+	m := &Model{client: o.Client, sessionID: o.SessionID, model: strings.TrimSpace(o.Model), permissionMode: "yolo", contextMax: o.ContextMax, width: 80, height: 24, epoch: 1, frame: time.Second / time.Duration(fps), historyIndex: -1, inputCursor: -1, initialNotice: o.InitialNotice, connectDialog: newConnectDialog(), providerDialog: newProviderDialog(), modelDialog: newModelDialog(), resumeDialog: newResumeDialog(), jumptoDialog: newJumptoDialog(), ecoForm: newEcosystemForm(), herdr: herdr}
 	if o.ContextMax > 0 {
 		m.metrics.max, m.metrics.maxKnown = o.ContextMax, true
 	}
@@ -531,6 +539,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case modelContextMsg:
 		if v.epoch == m.epoch && v.seq == m.modelContextSeq && v.model == m.model && v.err == nil && v.max > 0 {
+			m.contextMax = v.max
 			m.metrics.max, m.metrics.maxKnown = v.max, true
 		}
 		return m, nil
@@ -564,6 +573,20 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.systemContextEditor = newLongTextEditor(v.content, len([]rune(v.content)), m.width, m.height)
+		m.systemContextEditor.title = "Edit system context"
+		return m, nil
+	case settingsReasoningMsg:
+		d := &m.jumptoDialog
+		if v.epoch != m.epoch || !d.open || !d.settings || v.seq != d.seq {
+			return m, nil
+		}
+		if v.err == nil && len(v.options) == 0 && strings.TrimSpace(m.reasoning) == "" {
+			for i := range d.items {
+				if d.items[i].id == "reasoning" {
+					d.items[i].text = "not supported by model"
+				}
+			}
+		}
 		return m, nil
 	case systemContextSavedMsg:
 		if v.epoch != m.epoch {
@@ -663,7 +686,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if v.err != nil {
 			if v.seq != 0 {
 				m.reasoningDialog.loading = false
-				m.reasoningDialog.err = v.err.Error()
+				m.reasoningDialog.err = humanError(v.err)
 			} else {
 				m.recordError(v.err)
 			}
@@ -688,7 +711,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		d.loading = false
 		if v.err != nil {
-			d.err = v.err.Error()
+			d.err = humanError(v.err)
 			return m, nil
 		}
 		if len(v.options) > 0 {
@@ -718,8 +741,9 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if isSupersededError(v.err) {
 			return m, m.startListen()
 		}
+		m.disconnected = true
 		if !m.networkErrorRecorded {
-			m.recordError(v.err)
+			m.recordError(formatConnectionError(v.err))
 			m.networkErrorRecorded = true
 		}
 		return m, tea.Tick(time.Second*2, func(time.Time) tea.Msg { return retryListenMsg{epoch: v.epoch, listenGen: m.listenGen} })
@@ -743,8 +767,9 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if v.err != nil {
+			m.disconnected = true
 			if !m.networkErrorRecorded {
-				m.recordError(v.err)
+				m.recordError(formatConnectionError(v.err))
 				m.networkErrorRecorded = true
 			}
 			return m, tea.Tick(2*time.Second, func(time.Time) tea.Msg { return retryListenMsg{epoch: v.epoch, listenGen: m.listenGen} })
@@ -761,6 +786,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.listenGen++
 		m.err = nil
 		m.networkErrorRecorded = false
+		m.disconnected = false
 		if c, ok := old.(ConnectionControls); ok {
 			_ = c.Disconnect(context.Background())
 		}
@@ -779,9 +805,6 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if m.input == "" {
 				m.input = v.prompt
-				m.inputCursor = len([]rune(m.input))
-			} else {
-				m.input = v.prompt + "\n" + m.input
 				m.inputCursor = len([]rune(m.input))
 			}
 		} else {
@@ -910,7 +933,13 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case btwMsg:
 		if v.seq != m.btw.seq {
+			if v.forkedID != "" {
+				cleanupBTWSession(m.client, v.forkedID)
+			}
 			return m, nil
+		}
+		if v.forkedID != "" {
+			m.btw.forkedID = v.forkedID
 		}
 		if v.err != nil {
 			m.btw.err = v.err.Error()
@@ -919,6 +948,8 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.btw.cancel()
 				m.btw.cancel = nil
 			}
+			cleanupBTWSession(m.client, m.btw.forkedID)
+			m.btw.forkedID = ""
 			return m, nil
 		}
 		for _, ev := range v.events {
@@ -942,11 +973,26 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.btw.active && v.ch != nil {
 			return m, listenBTWCmd(v.seq, v.ch)
 		}
+		if m.btw.active {
+			m.btw.active = false
+			if m.btw.answer == "" && m.btw.err == "" {
+				m.btw.err = "stream ended without response"
+			}
+			if m.btw.cancel != nil {
+				m.btw.cancel()
+				m.btw.cancel = nil
+			}
+		}
+		if m.btw.forkedID != "" {
+			cleanupBTWSession(m.client, m.btw.forkedID)
+			m.btw.forkedID = ""
+		}
 		return m, nil
 	case eventsMsg:
 		if v.epoch != 0 && v.epoch != m.epoch {
 			return m, nil
 		}
+		m.switchingTree = false
 		if v.listenGen != 0 && v.listenGen != m.listenGen {
 			return m, nil
 		}
@@ -956,6 +1002,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.mu.Unlock()
 		}
 		if v.err != nil {
+			m.switchingTree = false
 			if !isSupersededError(v.err) {
 				m.recordError(v.err)
 			}
@@ -967,6 +1014,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(v.events) > 0 {
 			m.err = nil
 			m.networkErrorRecorded = false
+			m.disconnected = false
 		}
 		m.mu.Lock()
 		if v.replace {
@@ -985,11 +1033,18 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if e.Seq > m.after {
 				m.after = e.Seq
 			}
+			if !v.replace && m.scrolled && (e.Type == "delta" || e.Type == "text" || e.Type == "message" || e.Type == "tool_start" || e.Type == "error") {
+				m.hasUnreadOutput = true
+			}
 			m.applyEvent(e)
 		}
 		if v.replace && m.pendingForkNotice != "" {
 			m.appendSystemBlock(blockSystem, "fork-notice", m.pendingForkNotice, "")
 			m.pendingForkNotice = ""
+		}
+		if v.replace && m.initialNotice != "" {
+			m.appendSystemBlock(blockSystem, "resume-notice", m.initialNotice, "")
+			m.initialNotice = ""
 		}
 		if snapshot := v.snapshot; snapshot != nil {
 			m.compactCount = snapshot.CompactCount
@@ -1003,11 +1058,13 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.after = snapshot.Seq
 			}
 			m.active = snapshot.Active
+			if m.active && m.activeStartedAt.IsZero() {
+				m.activeStartedAt = time.Now()
+			} else if !m.active {
+				m.activeStartedAt = time.Time{}
+			}
 			if len(v.events) > 0 {
 				m.windowOldest = v.events[0].Seq
-			}
-			if snapshot.Active && snapshot.Text != "" {
-				m.applyEvent(session.Event{Type: "delta", TurnID: snapshot.TurnID, Text: snapshot.Text})
 			}
 			m.pending, m.pendingName = "", ""
 			m.queuedMessages = append([]string(nil), snapshot.QueuedMessages...)
@@ -1064,7 +1121,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		d.loading = false
 		if v.err != nil {
-			d.err = v.err.Error()
+			d.err = humanError(v.err)
 			return m, nil
 		}
 		d.ecosystem = v.kind
@@ -1076,7 +1133,21 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if item.Enabled {
 				state = "on"
 			}
-			d.items = append(d.items, jumptoMessage{id: item.Name, parent: state, role: "[" + state + "]", text: item.Name + " " + item.Description, description: item.Description})
+			role := "[" + state + "]"
+			desc := item.Description
+			if item.Health != "" {
+				switch item.Health {
+				case "error":
+					role = "[err]"
+					if item.Error != "" {
+						desc = item.Error
+					}
+				case "healthy":
+					role = fmt.Sprintf("[on·%d]", item.ToolCount)
+				}
+			}
+			text := strings.TrimSpace(item.Name + " " + desc)
+			d.items = append(d.items, jumptoMessage{id: item.Name, parent: state, role: role, text: text, description: desc})
 		}
 		return m, nil
 	case jumptoListMsg:
@@ -1096,8 +1167,17 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.jumptoDialog.err = "no messages in this session yet"
 		}
 		m.jumptoDialog.selected = 0
+		if m.jumptoDialog.tree {
+			for i, item := range m.jumptoDialog.items {
+				if item.active {
+					m.jumptoDialog.selected = i
+					break
+				}
+			}
+		}
 		return m, nil
 	case sessionMsg:
+		m.switchingTree = false
 		if v.epoch != 0 && v.epoch != m.epoch {
 			return m, nil
 		}
@@ -1180,10 +1260,11 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if v.err != nil {
 			if v.popup {
 				m.connectDialog.connecting = false
-				m.connectDialog.err = v.err.Error()
+				m.connectDialog.err = humanError(v.err)
 				m.connectDialog.open = true
+			} else {
+				m.recordError(v.err)
 			}
-			m.recordError(v.err)
 			return m, nil
 		}
 		if v.client == nil {
@@ -1191,13 +1272,12 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.connectDialog.connecting = false
 				m.connectDialog.err = "connection returned no client"
 				m.connectDialog.open = true
+			} else {
+				m.recordError(fmt.Errorf("connection returned no client"))
 			}
-			m.recordError(fmt.Errorf("connection returned no client"))
 			return m, nil
 		}
-		if v.popup {
-			m.connectDialog.close()
-		}
+		m.connectDialog.close()
 		m.mu.Lock()
 		old := m.client
 		m.promptHistory = nil
@@ -1256,7 +1336,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if v.err != nil {
 			m.providerDialog.templatesLoading = false
-			m.providerDialog.templateErr = v.err.Error()
+			m.providerDialog.templateErr = humanError(v.err)
 			return m, nil
 		}
 		m.providerDialog.setTemplates(v.templates)
@@ -1270,7 +1350,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if v.err != nil {
 			m.providerDialog.connecting = false
-			m.providerDialog.err = v.err.Error()
+			m.providerDialog.err = humanError(v.err)
 			return m, nil
 		}
 		m.providerDialog.connecting = false
@@ -1323,7 +1403,9 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.settingsParent {
 			m.returnToSettings()
 		}
-		return m, m.loadModelContext()
+		return m, tea.Batch(m.loadModelContext(), func() tea.Msg {
+			return eventsMsg{events: []session.Event{{Type: "command", Text: "Model: " + v.model}}, epoch: v.epoch}
+		})
 	case imagePasteMsg:
 		m.attachImage(v.image)
 		return m, nil
@@ -1459,6 +1541,9 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if k.Code == tea.KeyEscape {
 				m.systemContextEditor = nil
+				if m.settingsParent {
+					return m, m.returnToSettings()
+				}
 				return m, nil
 			}
 			if isPasteKey(k) {
@@ -1543,6 +1628,8 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case tea.KeyEnter:
 				if value, err := d.selectOption(d.selected); err == nil {
 					return m, m.applyReasoning(value)
+				} else if !d.loading && len(d.options) == 0 && d.err == "" {
+					d.err = "Reasoning effort is not supported by this model; use /model to switch"
 				}
 			}
 			return m, nil
@@ -1563,6 +1650,10 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.btw.cancel()
 				m.btw.cancel = nil
 			}
+			if m.btw.forkedID != "" {
+				cleanupBTWSession(m.client, m.btw.forkedID)
+				m.btw.forkedID = ""
+			}
 			return m, nil
 		}
 		if m.resumeDialog.open {
@@ -1571,8 +1662,20 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case tea.KeyEscape:
 				d.close()
 			case tea.KeyTab:
+				var prevID string
+				if matches := d.matches(); d.selected >= 0 && d.selected < len(matches) {
+					prevID = matches[d.selected].ID
+				}
 				d.cwdOnly = !d.cwdOnly
 				d.selected = 0
+				if prevID != "" {
+					for i, item := range d.matches() {
+						if item.ID == prevID {
+							d.selected = i
+							break
+						}
+					}
+				}
 			case tea.KeyUp:
 				if d.selected > 0 {
 					d.selected--
@@ -1605,7 +1708,18 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			d := &m.jumptoDialog
 			switch k.Code {
 			case tea.KeyEscape:
+				wasSkillPick := d.skillpick
 				d.close()
+				if wasSkillPick {
+					runes := []rune(m.input)
+					pos := m.cursorPos()
+					if pos > 0 && runes[pos-1] == '@' {
+						m.input = string(append(append([]rune(nil), runes[:pos-1]...), runes[pos:]...))
+						m.inputCursor = pos - 1
+					} else {
+						m.input = strings.TrimSuffix(m.input, "@")
+					}
+				}
 			case tea.KeyUp:
 				if d.selected > 0 {
 					d.selected--
@@ -1623,6 +1737,14 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, m.loadTreePage(d.offset + 200)
 				}
 			case tea.KeyEnter:
+				if d.err != "" {
+					if d.ecosystem == "confirm" {
+						d.err = ""
+						return m, m.ecosystemList(m.ecoPending.kind)
+					}
+					d.err = ""
+					return m, nil
+				}
 				if !d.loading && len(d.matches()) > 0 {
 					item := d.matches()[d.selected]
 					if d.tree {
@@ -1720,10 +1842,20 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		switch k.Code {
 		case tea.KeyEscape:
+			if m.historyIndex >= 0 && m.historyIndex < len(m.promptHistory) && m.input == m.promptHistory[m.historyIndex] {
+				m.input = ""
+				m.inputCursor = -1
+				m.historyIndex = -1
+				return m, nil
+			}
 			m.browsing = true
 			m.vimG = false
 			return m, nil
 		case tea.KeyEnter:
+			if m.switchingTree {
+				m.recordError(fmt.Errorf("switching branch, please wait"))
+				return m, nil
+			}
 			draft := m.input
 			p := strings.TrimSpace(m.expandPastes(m.input))
 			if strings.HasPrefix(p, "/") {
@@ -1759,6 +1891,11 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				m.images = nil
 				m.addPromptHistory(p)
+				m.mu.Lock()
+				m.resetPast()
+				m.scrolled = false
+				m.hasUnreadOutput = false
+				m.mu.Unlock()
 				return m, func() tea.Msg {
 					var e error
 					if len(images) > 0 {
@@ -1809,10 +1946,14 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if k.Text == "@" {
-				// "@" opens the skill picker; choosing a skill replaces the
-				// "@" with an @name reference the engine expands at turn time.
-				m.insertInput("@")
-				return m, m.skillPicker()
+				runes := []rune(m.input)
+				pos := m.cursorPos()
+				if pos == 0 || unicode.IsSpace(runes[pos-1]) {
+					// "@" opens the skill picker; choosing a skill replaces the
+					// "@" with an @name reference the engine expands at turn time.
+					m.insertInput("@")
+					return m, m.skillPicker()
+				}
 			}
 			m.historyIndex = -1
 			return m, m.editComposer(v)
@@ -1828,7 +1969,7 @@ func (m *Model) attachImage(image session.Image) {
 	m.imageCounter++
 	marker := fmt.Sprintf("[Image #%d]", m.imageCounter)
 	m.images[marker] = image
-	m.insertInput(marker)
+	m.insertInput(marker + " ")
 }
 
 func (m *Model) commandInput() tea.Cmd {
@@ -1955,8 +2096,25 @@ func (m *Model) runSlashCommand(p string) tea.Cmd {
 		return m.startBTW(arg)
 	case "steer", "queue":
 		arg := strings.TrimSpace(strings.TrimPrefix(p, parts[0]))
+		if method == "queue" && (arg == "clear" || arg == "cancel") {
+			c, ok := client.(Controls)
+			if !ok {
+				m.recordError(fmt.Errorf("/queue clear requires a connected backend"))
+				return nil
+			}
+			return func() tea.Msg {
+				if e := c.Command(context.Background(), sessionID, "queue-clear", ""); e != nil {
+					return eventsMsg{err: e, epoch: epoch}
+				}
+				return eventsMsg{events: []session.Event{{Type: "command", Text: "Cleared queued messages"}}, epoch: epoch}
+			}
+		}
 		if arg == "" {
 			m.recordError(fmt.Errorf("usage: /%s <message>", method))
+			return nil
+		}
+		if !m.active {
+			m.recordError(fmt.Errorf("/%s requires an active turn", method))
 			return nil
 		}
 		pm, ok := client.(PromptModeClient)
@@ -1988,6 +2146,8 @@ func (m *Model) runSlashCommand(p string) tea.Cmd {
 			return eventsMsg{err: fmt.Errorf("/%s requires a connected backend", method)}
 		}
 	case "disconnect":
+		m.exitMessage = fmt.Sprintf("Detached from session %s (daemon keeps running). Reattach with: rla --resume %s", m.sessionID, m.sessionID)
+		m.appendSystemBlock(blockSystem, "disconnect-notice", "Detached from daemon (session keeps running).", "")
 		if cc, ok := client.(ConnectionControls); ok {
 			// Invalidate any backend connection command that is still dialing. If it
 			// completes after disconnect, connectionMsg will close that client
@@ -2016,6 +2176,12 @@ func (m *Model) runSlashCommand(p string) tea.Cmd {
 	}
 	c, ok := client.(Controls)
 	if !ok {
+		switch method {
+		case "new", "jumpto", "tree", "resume", "fork", "model", "reasoning":
+			m.recordError(fmt.Errorf("/%s requires a connected backend", method))
+		default:
+			m.recordError(unknownSlashError(method))
+		}
 		return nil
 	}
 	parts = strings.Fields(p)
@@ -2027,6 +2193,7 @@ func (m *Model) runSlashCommand(p string) tea.Cmd {
 	switch method {
 	case "new", "jumpto", "tree", "resume", "fork", "model", "reasoning":
 	default:
+		m.recordError(unknownSlashError(method))
 		return nil
 	}
 	if method == "tree" {
@@ -2052,8 +2219,16 @@ func (m *Model) runSlashCommand(p string) tea.Cmd {
 				}
 				m.mu.Unlock()
 			}
+			prevMode := m.permissionMode
 			return func() tea.Msg {
 				s, e := sc.Session(context.Background(), sessionID, method, arg)
+				if e == nil && method == "new" && prevMode == "ask" && normalizePermissionMode(s.PermissionMode) != "ask" {
+					if c, ok := client.(Controls); ok {
+						if err := c.Command(context.Background(), s.ID, "permission", "ask"); err == nil {
+							s.PermissionMode = "ask"
+						}
+					}
+				}
 				return sessionMsg{
 					snapshot:        s,
 					err:             e,
@@ -2180,6 +2355,7 @@ func (m *Model) scroll(delta int) tea.Cmd {
 		if m.pastConnectLive {
 			m.resetPast()
 			m.scrolled = false
+			m.hasUnreadOutput = false
 			return nil
 		}
 		return m.loadHistoryBefore(m.pastNewest, 1)
@@ -2207,6 +2383,7 @@ func (m *Model) scroll(delta int) tea.Cmd {
 	if delta > 0 && m.viewOffset >= max {
 		if m.past == nil {
 			m.scrolled = false
+			m.hasUnreadOutput = false
 		}
 	}
 	return nil
@@ -2239,6 +2416,28 @@ func (m *Model) transcriptWithPermission() []string {
 	}
 	if m.past == nil || m.pastConnectLive {
 		appendSource(m, false)
+	}
+	if len(rows) == 0 && m.pending == "" && m.past == nil && !m.pastLoading {
+		width := maxInt(16, m.contentWidth())
+		var hints []string
+		if strings.TrimSpace(m.model) == "" {
+			hints = append(hints, "No model configured · run /connect to add a provider (or codex login for codex/default)")
+		} else if strings.HasPrefix(m.model, "codex/") {
+			hints = append(hints, fmt.Sprintf("Model: %s · uses your local Codex CLI login quota", m.model))
+		} else {
+			hints = append(hints, fmt.Sprintf("Model: %s", m.model))
+		}
+		if normalizePermissionMode(m.permissionMode) == "ask" {
+			hints = append(hints, "Permission: ASK · tool calls pause for approval (/permission or /settings)")
+		} else {
+			hints = append(hints, "Permission: YOLO · tool calls auto-approve without asking (/permission or /settings)")
+		}
+		hints = append(hints, "Next: type a prompt, /help for commands, or /connect to add a provider")
+		for _, h := range hints {
+			for _, part := range wrapCodeLine(h, width) {
+				rows = append(rows, mutedStyle.Render(part))
+			}
+		}
 	}
 	if m.pending == "" {
 		return rows
@@ -2299,7 +2498,9 @@ func (m *Model) View() tea.View {
 		contextStatus += " · " + rate
 	}
 	status := contextStatus
-	if m.permissionMode == "yolo" {
+	if m.permissionMode == "ask" {
+		status = "ASK · " + contextStatus
+	} else {
 		status = "YOLO · " + contextStatus
 	}
 	if m.pastLoading {
@@ -2308,7 +2509,7 @@ func (m *Model) View() tea.View {
 		status = m.pastError
 	}
 	if m.browsing {
-		status = "NORMAL · " + status
+		status = "NORMAL (i/Esc insert · j/k scroll · / search) · " + status
 	} else if m.model != "" {
 		model := strings.Join(strings.Fields(sanitize(m.model)), " ")
 		if reasoning := strings.Join(strings.Fields(sanitize(m.reasoning)), " "); reasoning != "" {
@@ -2325,6 +2526,12 @@ func (m *Model) View() tea.View {
 	if m.interrupting {
 		status = "Interrupting…"
 	}
+	if m.scrolled && (m.hasUnreadOutput || m.active) {
+		status = "↓ new output (G to bottom) · " + status
+	}
+	if m.disconnected {
+		status = "DISCONNECTED (reconnecting…) · " + status
+	}
 	statusLines := statusBarLines(status, sessionLabel(m.sessionTitle, m.sessionCWD), m.width)
 	footer := make([]string, 0, len(inputLines)+2+len(statusLines)+len(m.queuedMessages))
 	activityRows := 0
@@ -2333,8 +2540,28 @@ func (m *Model) View() tea.View {
 		footer = append(footer, qLines...)
 		activityRows += len(qLines)
 	}
+	if len(m.images) > 0 && m.height >= 6 {
+		for i := uint64(1); i <= m.imageCounter; i++ {
+			marker := fmt.Sprintf("[Image #%d]", i)
+			if img, ok := m.images[marker]; ok && strings.Contains(m.input, marker) {
+				name := img.Name
+				if name == "" {
+					name = "image"
+				}
+				info := fmt.Sprintf("  %s %s (%s)", marker, name, formatByteSize(len(img.Data)))
+				footer = append(footer, mutedStyle.Render(clipText(info, m.width)))
+				activityRows++
+			}
+		}
+	}
 	if m.active && m.height >= 6 {
-		footer = append(footer, mutedStyle.Render(clipText(turbineFrames[m.animationFrame], m.width)))
+		spinner := turbineFrames[m.animationFrame]
+		if !m.activeStartedAt.IsZero() {
+			if sec := int(time.Since(m.activeStartedAt).Seconds()); sec >= 1 {
+				spinner += fmt.Sprintf(" %ds", sec)
+			}
+		}
+		footer = append(footer, mutedStyle.Render(clipText(spinner, m.width)))
 		activityRows++
 	}
 	if topPadding > 0 {
@@ -2727,15 +2954,32 @@ type btwState struct {
 	question string
 	answer   string
 	err      string
+	forkedID string
 	seq      uint64
 	cancel   context.CancelFunc
 }
 
 type btwMsg struct {
-	seq    uint64
-	events []session.Event
-	ch     <-chan session.Event
-	err    error
+	seq      uint64
+	forkedID string
+	events   []session.Event
+	ch       <-chan session.Event
+	err      error
+}
+
+func cleanupBTWSession(client Client, forkedID string) {
+	if client == nil || forkedID == "" {
+		return
+	}
+	sc, ok := client.(SessionControls)
+	if !ok {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = sc.Session(ctx, forkedID, "delete", "")
+	}()
 }
 
 func (m *Model) startBTW(question string) tea.Cmd {
@@ -2747,6 +2991,9 @@ func (m *Model) startBTW(question string) tea.Cmd {
 	}
 	if m.btw.cancel != nil {
 		m.btw.cancel()
+	}
+	if m.btw.forkedID != "" {
+		cleanupBTWSession(client, m.btw.forkedID)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m.btw = btwState{
@@ -2766,13 +3013,20 @@ func (m *Model) startBTW(question string) tea.Cmd {
 		ch, err := client.Subscribe(ctx, forked.ID, forked.Seq)
 		if err != nil {
 			cancel()
+			cleanupBTWSession(client, forked.ID)
 			return btwMsg{seq: seq, err: err}
 		}
 		if err := client.Prompt(ctx, forked.ID, question); err != nil {
 			cancel()
+			cleanupBTWSession(client, forked.ID)
 			return btwMsg{seq: seq, err: err}
 		}
-		return listenBTWCmd(seq, ch)()
+		msg := listenBTWCmd(seq, ch)()
+		if bm, ok := msg.(btwMsg); ok {
+			bm.forkedID = forked.ID
+			return bm
+		}
+		return msg
 	}
 }
 
@@ -2838,7 +3092,7 @@ func (m *Model) queuedLines(width int) []string {
 		return nil
 	}
 	out := make([]string, 0, min(len(m.queuedMessages), 3)+1)
-	out = append(out, mutedStyle.Render(clipText(fmt.Sprintf("Queued (%d):", len(m.queuedMessages)), width)))
+	out = append(out, mutedStyle.Render(clipText(fmt.Sprintf("Queued (%d): (/queue clear to cancel)", len(m.queuedMessages)), width)))
 	limit := min(len(m.queuedMessages), 3)
 	for i := 0; i < limit; i++ {
 		item := fmt.Sprintf("  %d. %s", i+1, strings.Join(strings.Fields(sanitize(m.queuedMessages[i])), " "))
@@ -2848,4 +3102,98 @@ func (m *Model) queuedLines(width int) []string {
 		out = append(out, mutedStyle.Render(clipText(fmt.Sprintf("  +%d more", len(m.queuedMessages)-limit), width)))
 	}
 	return out
+}
+
+func humanError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	const prefix = "json-rpc error "
+	if idx := strings.Index(msg, prefix); idx >= 0 {
+		rest := msg[idx+len(prefix):]
+		if colon := strings.Index(rest, ": "); colon >= 0 {
+			return msg[:idx] + rest[colon+2:]
+		}
+	}
+	return msg
+}
+
+func (m *Model) ExitMessage() string {
+	return m.exitMessage
+}
+
+func formatByteSize(n int) string {
+	switch {
+	case n >= 1024*1024:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1024*1024))
+	case n >= 1024:
+		return fmt.Sprintf("%.1f KB", float64(n)/1024)
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}
+
+func formatConnectionError(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	if msg == "EOF" || strings.Contains(lower, "eof") || strings.Contains(lower, "closed network connection") || strings.Contains(lower, "connection reset") {
+		return fmt.Errorf("backend connection lost (reconnecting…)")
+	}
+	return err
+}
+
+func unknownSlashError(method string) error {
+	candidates := make([]string, 0, len(paletteItems)+2)
+	for _, item := range paletteItems {
+		candidates = append(candidates, item.name)
+	}
+	candidates = append(candidates, "backend", "connect-backend")
+	best := ""
+	bestDist := 3
+	lower := strings.ToLower(method)
+	for _, c := range candidates {
+		if strings.HasPrefix(c, lower) && len(lower) >= 2 {
+			best = c
+			break
+		}
+		if d := levenshtein(lower, c); d < bestDist {
+			bestDist = d
+			best = c
+		}
+	}
+	if best != "" {
+		return fmt.Errorf("unknown command /%s — did you mean /%s? (try /help)", method, best)
+	}
+	return fmt.Errorf("unknown command /%s (try /help)", method)
+}
+
+func levenshtein(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	if len(ra) == 0 {
+		return len(rb)
+	}
+	if len(rb) == 0 {
+		return len(ra)
+	}
+	prev := make([]int, len(rb)+1)
+	curr := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ra); i++ {
+		curr[0] = i
+		for j := 1; j <= len(rb); j++ {
+			cost := 1
+			if ra[i-1] == rb[j-1] {
+				cost = 0
+			}
+			curr[j] = min(prev[j]+1, min(curr[j-1]+1, prev[j-1]+cost))
+		}
+		prev, curr = curr, prev
+	}
+	return prev[len(rb)]
 }

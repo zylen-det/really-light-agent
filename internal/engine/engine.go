@@ -772,12 +772,18 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 	}
 	modelID := req.Model
 	if strings.TrimSpace(modelID) == "" {
-		return errors.New("engine: no model selected; connect a provider and select a model")
+		return &session.CategorizedError{
+			Info: session.ErrorInfo{
+				Category: "model",
+				Message:  "no model selected",
+				NextStep: "Run /connect to configure a provider and /model to select a model.",
+			},
+		}
 	}
 	provider, modelName := splitModel(modelID)
 	lm, err := r.factory(ctx, ModelConfig{Provider: provider, Model: modelName, Reasoning: req.Reasoning, SessionID: req.SessionID})
 	if err != nil {
-		return fmt.Errorf("engine: create model: %w", err)
+		return sanitizeProviderError(provider, modelName, err)
 	}
 	contextMax := int64(0)
 	maxOutput := int64(0)
@@ -903,9 +909,69 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 			return e
 		}
 		agent := fantasy.NewAgent(lm, fantasy.WithTools(ts...))
-		return r.stream(ctx, agent, proto, req, msgs, compaction, contextMax, policy, providerOptions, revisions, discoverContext, emit)
+		return sanitizeProviderError(provider, modelName, r.stream(ctx, agent, proto, req, msgs, compaction, contextMax, policy, providerOptions, revisions, discoverContext, emit))
 	}
-	return r.stream(ctx, fantasy.NewAgent(lm), proto, req, msgs, compaction, contextMax, policy, providerOptions, revisions, discoverContext, emit)
+	return sanitizeProviderError(provider, modelName, r.stream(ctx, fantasy.NewAgent(lm), proto, req, msgs, compaction, contextMax, policy, providerOptions, revisions, discoverContext, emit))
+}
+
+var (
+	goStructDumpRe = regexp.MustCompile(`&[A-Za-z0-9_.]+\{[^}]*\}`)
+	goPtrRe        = regexp.MustCompile(`\(\*?[A-Za-z0-9_.]+\)\(0x[0-9a-fA-F]+\)`)
+)
+
+// sanitizeProviderError normalizes raw SDK/HTTP errors at the engine boundary
+// into categorized human messages with actionable next steps, stripping any
+// Go struct dumps or pointer addresses.
+func sanitizeProviderError(provider, modelName string, err error) error {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return err
+	}
+	var ce *session.CategorizedError
+	if errors.As(err, &ce) && ce != nil {
+		return err
+	}
+	msg := strings.TrimSpace(err.Error())
+	msg = goStructDumpRe.ReplaceAllString(msg, "")
+	msg = goPtrRe.ReplaceAllString(msg, "")
+	msg = strings.Join(strings.Fields(msg), " ")
+	msg = strings.TrimRight(msg, ":")
+	if msg == "" {
+		msg = fmt.Sprintf("provider %q request failed", provider)
+	}
+	lower := strings.ToLower(msg)
+	info := session.ErrorInfo{
+		Category: "provider",
+		Message:  msg,
+	}
+	switch {
+	case strings.Contains(lower, "api key") || strings.Contains(lower, "unauthorized") || strings.Contains(lower, "invalid_api_key") || strings.Contains(lower, "authentication") || strings.Contains(lower, "401"):
+		info.Category = "auth"
+		if strings.Contains(lower, "missing") || strings.Contains(lower, "empty") || strings.Contains(lower, "required") {
+			info.Message = fmt.Sprintf("missing or invalid API key for provider %q", provider)
+		}
+		info.NextStep = fmt.Sprintf("Run /connect %s to update your API key.", provider)
+	case strings.Contains(lower, "payment required") || strings.Contains(lower, "quota") || strings.Contains(lower, "billing") || strings.Contains(lower, "credits are depleted") || strings.Contains(lower, "402"):
+		info.Category = "quota"
+		info.StatusCode = 402
+		info.NextStep = "Check your provider billing or switch models with /model."
+	case strings.Contains(lower, "rate limit") || strings.Contains(lower, "too many requests") || strings.Contains(lower, "429"):
+		info.Category = "rate_limit"
+		info.StatusCode = 429
+		info.Retryable = true
+		info.NextStep = "Wait a moment and retry, or switch models with /model."
+	case strings.Contains(lower, "model") && (strings.Contains(lower, "not found") || strings.Contains(lower, "does not exist") || strings.Contains(lower, "unknown") || strings.Contains(lower, "404")):
+		info.Category = "model"
+		info.StatusCode = 404
+		if modelName != "" {
+			info.Message = fmt.Sprintf("model %q not found for provider %q", modelName, provider)
+		}
+		info.NextStep = "Run /model to select an available model."
+	case strings.Contains(lower, "connection refused") || strings.Contains(lower, "no such host") || strings.Contains(lower, "deadline exceeded") || strings.Contains(lower, "timeout") || strings.Contains(lower, "eof"):
+		info.Category = "network"
+		info.Retryable = true
+		info.NextStep = "Check your network connection or provider base URL."
+	}
+	return &session.CategorizedError{Info: info, Err: err}
 }
 
 // skillRefRe matches @skill references: "@" followed by a name that is safe

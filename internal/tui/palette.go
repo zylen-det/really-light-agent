@@ -37,12 +37,11 @@ var paletteItems = []paletteItem{
 	{name: "permission", description: "choose ask or yolo"},
 	{name: "compact", description: "toggle compaction for the next turn"},
 	{name: "image", description: "attach an image file"},
-	{name: "mcp", description: "manage MCP servers"},
-	{name: "skill", description: "manage skills"},
-	{name: "skills", description: "manage skills"},
+	{name: "mcp", description: "manage global MCP servers"},
+	{name: "skill", description: "manage global skills (/skills alias)"},
 	{name: "connect", description: "connect a model provider"},
 	{name: "backend", description: "connect to another ACP backend"},
-	{name: "disconnect", description: "disconnect this frontend"},
+	{name: "disconnect", description: "detach from daemon (session keeps running)"},
 	{name: "settings", description: "show session settings"},
 	{name: "theme", description: "manage color themes"},
 	{name: "help", description: "show keyboard shortcuts and commands"},
@@ -68,6 +67,7 @@ func helpText() string {
 		{"Ctrl+E", "edit a long prompt"},
 		{"Shift+Enter", "insert a newline"},
 		{"Ctrl+C", "interrupt the active turn"},
+		{"@skill", "insert an enabled skill reference (skills only)"},
 		{"Esc", "enter Vim mode"},
 	} {
 		lines = append(lines, fmt.Sprintf("  %-16s %s", item.name, item.description))
@@ -80,6 +80,14 @@ func helpText() string {
 		{"gg / G", "scroll to top / bottom"},
 		{"/", "search transcript"},
 		{"n / N", "next / previous search result"},
+	} {
+		lines = append(lines, fmt.Sprintf("  %-16s %s", item.name, item.description))
+	}
+	lines = append(lines, "", "Status bar")
+	for _, item := range []paletteItem{
+		{"ctx used/max", "context window tokens used / model limit"},
+		{"Cache XX%", "cumulative session prompt-cache hit rate"},
+		{"YOLO / ASK", "permission mode (auto-allow vs ask)"},
 	} {
 		lines = append(lines, fmt.Sprintf("  %-16s %s", item.name, item.description))
 	}
@@ -289,7 +297,11 @@ func (m *Model) paletteLines() []string {
 	}
 	lines := []string{fmt.Sprintf("╭─ Commands  /%s%s", prefix, m.paletteQuery())}
 	if len(items) == 0 {
-		lines = append(lines, "│  no matching commands")
+		if m.palette.parent == "theme" && m.paletteQuery() != "" {
+			lines = append(lines, "│  press enter to apply theme "+m.paletteQuery())
+		} else {
+			lines = append(lines, "│  no matching commands")
+		}
 	} else {
 		for i, item := range items {
 			marker := "│  "

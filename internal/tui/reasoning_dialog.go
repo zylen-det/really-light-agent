@@ -75,9 +75,28 @@ func (d *reasoningDialog) lines(width int) []string {
 	case d.loading:
 		lines = append(lines, line(mutedStyle.Render("loading…")))
 	case d.err != "" && len(d.options) == 0:
-		lines = append(lines, line(errorStyle.Render("! "+d.err)))
+		for i, part := range wrapCodeLine(d.err, maxInt(8, inner-2)) {
+			prefix := "  "
+			if i == 0 {
+				prefix = "! "
+			}
+			lines = append(lines, line(errorStyle.Render(prefix+part)))
+		}
 	case len(d.options) == 0:
-		lines = append(lines, line(mutedStyle.Render("not supported by this model")))
+		msg := "not supported by this model"
+		if d.model != "" {
+			msg = "not supported by " + d.model
+		}
+		lines = append(lines, line(mutedStyle.Render(msg)))
+		if d.err != "" {
+			for i, part := range wrapCodeLine(d.err, maxInt(8, inner-2)) {
+				prefix := "  "
+				if i == 0 {
+					prefix = "! "
+				}
+				lines = append(lines, line(errorStyle.Render(prefix+part)))
+			}
+		}
 	default:
 		for i, value := range d.options {
 			label := value
@@ -97,7 +116,11 @@ func (d *reasoningDialog) lines(width int) []string {
 			lines = append(lines, line(errorStyle.Render("! "+d.err)))
 		}
 	}
-	return append(lines, line(mutedStyle.Render("↑/↓ choose · enter apply · esc cancel")), "╰"+strings.Repeat("─", w-2)+"╯")
+	footer := "↑/↓ choose · enter apply · esc cancel"
+	if d.loading || len(d.options) == 0 {
+		footer = "esc close"
+	}
+	return append(lines, line(mutedStyle.Render(footer)), "╰"+strings.Repeat("─", w-2)+"╯")
 }
 func (m *Model) applyReasoning(value string) tea.Cmd {
 	client, id, epoch := m.current()

@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"really-light-agent/internal/session"
+	"really-light-agent/internal/version"
 )
 
 type StandardHandler struct {
@@ -138,14 +139,14 @@ func (h *StandardHandler) Handle(ctx context.Context, r Request) (any, error) {
 				"fork":    map[string]any{},
 				"mcp":     map[string]any{"stdio": map[string]any{}},
 			}}
-			result["info"] = map[string]any{"name": "really-light-agent", "version": "0.1.0"}
+			result["info"] = map[string]any{"name": "really-light-agent", "version": version.Get()}
 			// These are the only optional session methods implemented by the
 			// standard handler. Advertising them makes capability-gated clients
 			// use the methods instead of treating a successful response as a
 			// protocol violation.
 		} else {
 			result["agentCapabilities"] = map[string]any{"promptCapabilities": map[string]any{"image": false, "audio": false, "embeddedContext": false}}
-			result["agentInfo"] = map[string]any{"name": "really-light-agent", "version": "0.1.0"}
+			result["agentInfo"] = map[string]any{"name": "really-light-agent", "version": version.Get()}
 		}
 		return result, nil
 	case "session/new":

@@ -154,4 +154,34 @@ func TestMCPRegistrationRequiresValidURLSchemeOrCommand(t *testing.T) {
 	if err != nil || len(items) != 1 || items[0].Enabled {
 		t.Fatalf("items=%+v err=%v", items, err)
 	}
+
+	// Broken MCP server reports error health and can be removed.
+	if err := m.RegisterMCP(MCPServer{Name: "broken", Transport: "stdio", Command: "/nonexistent/mcp-binary-xyz"}); err != nil {
+		t.Fatal(err)
+	}
+	items, err = m.ManagedList(context.Background(), "mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foundBroken *ManagedItem
+	for i := range items {
+		if items[i].Name == "broken" {
+			foundBroken = &items[i]
+		}
+	}
+	if foundBroken == nil || foundBroken.Health != "error" || foundBroken.Error == "" || !foundBroken.Removable {
+		t.Fatalf("expected broken MCP with Health=error and Removable=true, got %+v", foundBroken)
+	}
+	if err := m.RemoveMCP("broken"); err != nil {
+		t.Fatal(err)
+	}
+	items, err = m.ManagedList(context.Background(), "mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range items {
+		if it.Name == "broken" {
+			t.Fatalf("broken MCP still present after RemoveMCP: %+v", it)
+		}
+	}
 }

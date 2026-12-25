@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -22,21 +23,41 @@ func (m *Model) openSettingsDialog() tea.Cmd {
 		}
 		return s
 	}
+	reasoningValue := value(m.reasoning)
+	if m.reasoning == "" && strings.TrimSpace(m.model) == "" {
+		reasoningValue = "unavailable (no model)"
+	}
 	d.items = []jumptoMessage{
 		{id: "cwd", role: "Working directory", text: value(m.sessionCWD) + " (read-only)"},
 		{id: "model", role: "Model", text: value(m.model)},
-		{id: "reasoning", role: "Reasoning", text: value(m.reasoning)},
+		{id: "reasoning", role: "Reasoning", text: reasoningValue},
 		{id: "permission", role: "Permission", text: value(normalizePermissionMode(m.permissionMode))},
 		{id: "system-context", role: "System context", text: "global (editable)"},
 	}
+	client, id, epoch := m.current()
+	if c, ok := client.(ReasoningOptionsControls); ok && strings.TrimSpace(m.model) != "" && m.reasoning == "" {
+		seq := d.seq
+		return func() tea.Msg {
+			options, err := c.ReasoningOptions(context.Background(), id)
+			return settingsReasoningMsg{options: options, err: err, epoch: epoch, seq: seq}
+		}
+	}
 	return nil
 }
+
+type settingsReasoningMsg struct {
+	options    []string
+	err        error
+	epoch, seq uint64
+}
+
 func (m *Model) editSetting(id string) tea.Cmd {
 	if id != "cwd" {
 		m.settingsParent = true
 	}
 	switch id {
 	case "cwd":
+		m.jumptoDialog.err = "Working directory is fixed per session and cannot be edited"
 		return nil
 	case "model":
 		m.jumptoDialog.close()
@@ -59,6 +80,7 @@ func (m *Model) openSystemContextEditor() tea.Cmd {
 	client, _, epoch := m.current()
 	sc, ok := client.(SystemContextControls)
 	if !ok || client == nil {
+		m.recordError(fmt.Errorf("system context editing is unavailable on this backend"))
 		return nil
 	}
 	return func() tea.Msg {

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"really-light-agent/internal/session"
 	"strings"
+	"time"
 )
 
 type ManagedItem struct {
@@ -16,6 +17,10 @@ type ManagedItem struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 	Enabled     bool   `json:"enabled"`
+	Health      string `json:"health,omitempty"`
+	Error       string `json:"error,omitempty"`
+	ToolCount   int    `json:"toolCount,omitempty"`
+	Removable   bool   `json:"removable,omitempty"`
 }
 type managedConfig struct {
 	Disabled map[string]bool `json:"disabled"`
@@ -76,13 +81,72 @@ func (m *Manager) ManagedList(ctx context.Context, kind string) ([]ManagedItem, 
 	if err != nil {
 		return nil, err
 	}
+	managedMCP := make(map[string]MCPServer, len(c.MCP))
+	for _, srv := range c.MCP {
+		managedMCP[srv.Name] = srv
+	}
 	var out []ManagedItem
 	for _, i := range items {
-		if i.Kind == kind {
-			out = append(out, ManagedItem{Kind: i.Kind, Name: i.Name, Description: i.Description, Enabled: !c.Disabled[i.Kind+":"+i.Name]})
+		if i.Kind != kind {
+			continue
 		}
+		enabled := !c.Disabled[i.Kind+":"+i.Name]
+		item := ManagedItem{
+			Kind:        i.Kind,
+			Name:        i.Name,
+			Description: i.Description,
+			Enabled:     enabled,
+		}
+		if kind == "mcp" {
+			_, item.Removable = managedMCP[i.Name]
+			if !enabled {
+				item.Health = "disabled"
+			} else {
+				health, errMsg, toolCount := m.mcpStatus(ctx, i.Name)
+				item.Health = health
+				item.Error = errMsg
+				item.ToolCount = toolCount
+			}
+		} else if kind == "skill" {
+			if enabled {
+				item.Health = "enabled"
+			} else {
+				item.Health = "disabled"
+			}
+			_, statErr := os.Lstat(filepath.Join(m.root, ".agents", "skills", i.Name))
+			item.Removable = statErr == nil
+		}
+		out = append(out, item)
 	}
 	return out, nil
+}
+
+func (m *Manager) mcpStatus(ctx context.Context, name string) (health, errMsg string, toolCount int) {
+	suffix := "\x00" + name
+	m.mu.Lock()
+	for key, tools := range m.toolCache {
+		if strings.HasSuffix(key, suffix) {
+			m.mu.Unlock()
+			return "healthy", "", len(tools)
+		}
+	}
+	if cachedErr := m.mcpErrors[name]; cachedErr != "" {
+		m.mu.Unlock()
+		return "error", cachedErr, 0
+	}
+	m.mu.Unlock()
+
+	cfg, err := m.findTrustedEnabledMCP(name)
+	if err != nil {
+		return "error", err.Error(), 0
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	_, tools, err := m.ensureMCP(probeCtx, "", name, cfg)
+	if err != nil {
+		return "error", err.Error(), 0
+	}
+	return "healthy", "", len(tools)
 }
 func (m *Manager) SetEnabled(kind, name string, enabled bool) error {
 	items, err := m.ManagedList(context.Background(), kind)
@@ -204,5 +268,56 @@ func (m *Manager) RegisterMCP(s MCPServer) error {
 		}
 	}
 	c.MCP = append(c.MCP, s)
+	return m.saveManaged(c)
+}
+
+// RemoveMCP unregisters a managed MCP server, closes any active connections,
+// and clears cached tool schemas and errors.
+func (m *Manager) RemoveMCP(name string) error {
+	m.invalidateMCP(name)
+	m.setMCPError(name, nil)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, err := m.loadManaged()
+	if err != nil {
+		return err
+	}
+	filtered := c.MCP[:0]
+	removed := false
+	for _, srv := range c.MCP {
+		if srv.Name == name {
+			removed = true
+			continue
+		}
+		filtered = append(filtered, srv)
+	}
+	if !removed {
+		return os.ErrNotExist
+	}
+	c.MCP = filtered
+	delete(c.Disabled, "mcp:"+name)
+	return m.saveManaged(c)
+}
+
+// RemoveSkill deletes a managed skill installed under the state root's
+// .agents/skills directory.
+func (m *Manager) RemoveSkill(name string) error {
+	if !validName(name) {
+		return errors.New("invalid skill name")
+	}
+	target := filepath.Join(m.root, ".agents", "skills", name)
+	if _, err := os.Lstat(target); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(target); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, err := m.loadManaged()
+	if err != nil {
+		return err
+	}
+	delete(c.Disabled, "skill:"+name)
 	return m.saveManaged(c)
 }

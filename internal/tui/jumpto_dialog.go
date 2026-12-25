@@ -174,30 +174,68 @@ func (d *jumptoDialog) lines(width, height int) []string {
 		return nil
 	}
 	title := "Jump to message"
-	if d.ecosystem != "" {
-		title = "Global " + d.ecosystem
-	}
-	if d.skillpick {
-		title = "Insert skill reference"
-	}
-	if d.settings {
+	placeholder := "filter messages"
+	loadingText := "Loading messages…"
+	switch {
+	case d.tree:
+		title = fmt.Sprintf("Session tree · page %d (● current)", d.offset/200+1)
+		placeholder = "filter tree"
+		loadingText = "Loading tree…"
+	case d.settings:
 		title = "Session settings"
-	}
-	if d.theme {
+		placeholder = "filter settings"
+		loadingText = "Loading settings…"
+	case d.theme:
 		title = "Themes"
+		placeholder = "filter themes"
+		loadingText = "Loading themes…"
+	case d.skillpick:
+		title = "Insert skill reference"
+		placeholder = "filter skills"
+		loadingText = "Loading skills…"
+	case d.ecosystem == "mcp":
+		title = "Global MCP servers"
+		placeholder = "filter MCP servers"
+		loadingText = "Loading MCP servers…"
+	case d.ecosystem == "skill":
+		title = "Global skills"
+		placeholder = "filter skills"
+		loadingText = "Loading skills…"
+	case d.ecosystem == "confirm":
+		title = "Confirm action"
+		placeholder = "filter options"
+		loadingText = "Applying…"
+	case d.ecosystem != "":
+		title = d.ecosystem
+		placeholder = "filter " + d.ecosystem
+		loadingText = "Loading…"
 	}
-	if d.tree {
-		title = fmt.Sprintf("Session tree · page %d", d.offset/200+1)
-	}
-	w, _, lines, line := selectorFrame(width, title, &d.query)
+	d.query.Placeholder = placeholder
+	w, inner, lines, line := selectorFrame(width, title, &d.query)
 	switch {
 	case d.loading:
-		lines = append(lines, line("Loading messages…"))
+		lines = append(lines, line(loadingText))
 	case d.err != "":
-		lines = append(lines, line("Error: "+sanitize(d.err)))
+		for i, part := range wrapCodeLine(d.err, maxInt(8, inner-7)) {
+			prefix := "       "
+			if i == 0 {
+				prefix = "Error: "
+			}
+			lines = append(lines, line(errorStyle.Render(prefix+part)))
+		}
 	case len(d.matches()) == 0:
-		if d.ecosystem != "" {
+		if d.skillpick {
+			lines = append(lines, line("No enabled skills found · install with /skill install"))
+		} else if d.ecosystem == "mcp" {
+			lines = append(lines, line("No global MCP servers configured · add one with /mcp connect"))
+		} else if d.ecosystem == "skill" {
+			lines = append(lines, line("No global skills installed · install one with /skill install"))
+		} else if d.ecosystem != "" {
 			lines = append(lines, line("No items found"))
+		} else if d.tree {
+			lines = append(lines, line("No history nodes yet · send a prompt to start"))
+		} else if strings.TrimSpace(d.query.Value()) == "" {
+			lines = append(lines, line("No messages yet · send a prompt first"))
 		} else {
 			lines = append(lines, line("No messages found"))
 		}
@@ -208,6 +246,9 @@ func (d *jumptoDialog) lines(width, height int) []string {
 		end := start + count
 		if end > len(items) {
 			end = len(items)
+		}
+		if d.tree && start > 0 {
+			lines = append(lines, line(mutedStyle.Render(fmt.Sprintf("  ↑ %d above", start))))
 		}
 		seqWidth := 1
 		for _, item := range items {
@@ -261,19 +302,25 @@ func (d *jumptoDialog) lines(width, height int) []string {
 			}
 			lines = append(lines, line(label))
 		}
+		if d.tree && end < len(items) {
+			lines = append(lines, line(mutedStyle.Render(fmt.Sprintf("  ↓ %d more", len(items)-end))))
+		}
 	}
 	help := "↑/↓ choose · enter jump · esc cancel"
-	if d.ecosystem != "" {
-		help = "↑/↓ choose · enter select · esc cancel"
-	}
-	if d.settings {
+	if d.err != "" {
+		help = "enter/esc close"
+	} else if d.skillpick {
+		help = "↑/↓ choose · enter insert · esc cancel"
+	} else if d.ecosystem == "confirm" {
+		help = "↑/↓ choose · enter confirm · esc cancel"
+	} else if d.ecosystem != "" {
+		help = "↑/↓ choose · enter toggle · esc cancel"
+	} else if d.settings {
 		help = "↑/↓ choose · enter edit · esc cancel"
-	}
-	if d.theme {
+	} else if d.theme {
 		help = "↑/↓ choose · enter apply · esc cancel"
-	}
-	if d.tree {
-		help = "↑/↓ choose · enter switch · pgup/pgdn page · esc cancel"
+	} else if d.tree {
+		help = "↑/↓ choose · enter switch (files not rewound) · pgup/pgdn page · esc cancel"
 	}
 	return append(lines, line(mutedStyle.Render(help)), "╰"+strings.Repeat("─", w-2)+"╯")
 }

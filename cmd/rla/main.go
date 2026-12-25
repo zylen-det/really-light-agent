@@ -4,6 +4,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"really-light-agent/internal/session"
 	"really-light-agent/internal/tools"
 	"really-light-agent/internal/tui"
+	"really-light-agent/internal/version"
 	rtmetrics "runtime/metrics"
 	"strings"
 	"syscall"
@@ -79,17 +81,24 @@ func runtime(root string, ecoPath string) (*session.Manager, *tools.Set, error) 
 	return m, ts, nil
 }
 func main() {
-	fs := flag.NewFlagSet(os.Args[0], flag.ExitOnError)
-	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "Usage: %s [options] [prompt]\n\n", fs.Name())
-		fmt.Fprintln(fs.Output(), "Without a prompt, start the interactive TUI. With a prompt, run non-interactively and print the response.")
-		fmt.Fprintln(fs.Output(), "Place options before the prompt. Non-interactive runs allow tools unless the session is in explicit ask mode.")
-		fmt.Fprintf(fs.Output(), "\nExamples:\n  %s \"Summarize this project\"\n  %s --json \"Summarize this project\"\n  %s --url ws://127.0.0.1:9999\n\nOptions:\n", fs.Name(), fs.Name(), fs.Name())
+	fs := flag.NewFlagSet(os.Args[0], flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	printUsage := func(w io.Writer) {
+		fmt.Fprintf(w, "Usage: %s [options] [prompt]\n\n", fs.Name())
+		fmt.Fprintln(w, "Without a prompt, start the interactive TUI. With a prompt, run non-interactively and print the response.")
+		fmt.Fprintln(w, "Place options before the prompt. Non-interactive runs allow tools unless the session is in explicit ask mode.")
+		fmt.Fprintf(w, "\nSubcommands:\n  %s provider <list|add|remove|refresh> [--offline]\n  %s version\n", fs.Name(), fs.Name())
+		fmt.Fprintf(w, "\nExamples:\n  %s \"Summarize this project\"\n  %s --json \"Summarize this project\"\n  %s --url ws://127.0.0.1:9999\n  %s provider list\n  %s version\n\nOptions:\n", fs.Name(), fs.Name(), fs.Name(), fs.Name(), fs.Name())
+		saved := fs.Output()
+		fs.SetOutput(w)
 		fs.PrintDefaults()
-		fmt.Fprintln(fs.Output(), "\nURL precedence:")
-		fmt.Fprintln(fs.Output(), "  Shared URL: --url > $RLA_URL > "+defaultDaemonURL)
-		fmt.Fprintln(fs.Output(), "  Explicit --connect overrides --url/$RLA_URL for the client; explicit --serve <host:port> overrides --url/$RLA_URL for the daemon.")
+		fs.SetOutput(saved)
+		fmt.Fprintln(w, "\nURL precedence:")
+		fmt.Fprintln(w, "  Shared URL: --url > $RLA_URL > "+defaultDaemonURL)
+		fmt.Fprintln(w, "  Explicit --connect overrides --url/$RLA_URL for the client; explicit --serve <host:port> overrides --url/$RLA_URL for the daemon.")
 	}
+	fs.Usage = func() {}
+	versionFlag := fs.Bool("version", false, "print version and exit")
 	root := fs.String("state", stateRoot(), "state directory")
 	resume := fs.String("resume", "", "session id")
 	model := fs.String("model", "", "provider/model (defaults to the most recently used model)")
@@ -125,7 +134,18 @@ func main() {
 			args[i] = "--serve=" + bareServeSentinel
 		}
 	}
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printUsage(os.Stdout)
+			return
+		}
+		printUsage(os.Stderr)
+		os.Exit(2)
+	}
+	if *versionFlag {
+		fmt.Printf("rla %s\n", version.Get())
+		return
+	}
 	daemonMode := *serve != "" || *listenAddr != ""
 	addr := *serve
 	if addr == bareServeSentinel {
@@ -160,6 +180,10 @@ func main() {
 	if *token == "" {
 		*token = os.Getenv("RLA_TOKEN")
 	}
+	if a := fs.Args(); len(a) > 0 && a[0] == "version" {
+		fmt.Printf("rla %s\n", version.Get())
+		return
+	}
 	if a := fs.Args(); len(a) > 0 && a[0] == "provider" {
 		providerCLI(*root, *urlFlag, *token, a[1:])
 		return
@@ -171,18 +195,14 @@ func main() {
 			if e != nil {
 				fatal(e)
 			}
-			id := *resume
-			if id == "" {
-				s, e := x.Create(context.Background(), "", *model, *reasoning)
-				if e != nil {
-					fatal(e)
-				}
-				id = s.ID
-			}
-			m := tui.New(tui.Options{Client: x, SessionID: id, Model: *model, FPS: *fps})
+			id, notice := resolveInteractiveSession(context.Background(), x, *resume, *model, *reasoning)
+			m := tui.New(tui.Options{Client: x, SessionID: id, Model: *model, FPS: *fps, InitialNotice: notice})
 			defer m.CloseHerdr()
 			if _, e := tea.NewProgram(m).Run(); e != nil {
 				fatal(e)
+			}
+			if msg := m.ExitMessage(); msg != "" {
+				fmt.Fprintln(os.Stderr, msg)
 			}
 			return
 		}
@@ -206,18 +226,14 @@ func main() {
 		if e != nil {
 			fatal(e)
 		}
-		var id = *resume
-		if id == "" {
-			s, e := x.Create(context.Background(), "", *model, *reasoning)
-			if e != nil {
-				fatal(e)
-			}
-			id = s.ID
-		}
-		m := tui.New(tui.Options{Client: x, SessionID: id, Model: *model, FPS: *fps})
+		id, notice := resolveInteractiveSession(context.Background(), x, *resume, *model, *reasoning)
+		m := tui.New(tui.Options{Client: x, SessionID: id, Model: *model, FPS: *fps, InitialNotice: notice})
 		defer m.CloseHerdr()
 		if _, e := tea.NewProgram(m).Run(); e != nil {
 			fatal(e)
+		}
+		if msg := m.ExitMessage(); msg != "" {
+			fmt.Fprintln(os.Stderr, msg)
 		}
 		return
 	}
@@ -291,61 +307,6 @@ func main() {
 		}
 		return
 	}
-	if prompt == "" {
-		fmt.Fprintln(os.Stderr, "usage: rla [--resume ID] [--json] prompt")
-		return
-	}
-	var id string
-	if *resume != "" {
-		id = *resume
-	} else {
-		s, e := m.Create("", *model, *reasoning)
-		if e != nil {
-			fatal(e)
-		}
-		id = s.ID
-	}
-	_, ch, closeFn, e := m.Subscribe(id, 0)
-	if e != nil {
-		fatal(e)
-	}
-	defer closeFn()
-	tid, e := m.Submit(id, "cli-"+fmt.Sprint(time.Now().UnixNano()), prompt, "")
-	if e != nil {
-		fatal(e)
-	}
-	for ev := range ch {
-		if ev.TurnID != "" && ev.TurnID != tid {
-			continue
-		}
-		if *jsonOut {
-			b, _ := json.Marshal(ev)
-			fmt.Println(string(b))
-		} else if ev.Text != "" && (ev.Type == "delta" || ev.Type == "text" || ev.Type == "message") {
-			fmt.Print(ev.Text)
-		}
-		if ev.Type == "permission" {
-			// Non-interactive runs have no UI to ask, so honor the session's
-			// permission mode: anything other than an explicit "ask" allows.
-			var p struct {
-				ID string `json:"id"`
-			}
-			_ = json.Unmarshal(ev.Data, &p)
-			if p.ID != "" {
-				allow := false
-				if s, e := m.Get(id); e == nil && s.PermissionMode != "ask" {
-					allow = true
-				}
-				_ = m.ResolvePermission(id, p.ID, allow)
-			}
-		}
-		if ev.Type == "turn_end" && ev.TurnID == tid {
-			if !*jsonOut {
-				fmt.Println()
-			}
-			return
-		}
-	}
 }
 
 func writeMetrics(path string) {
@@ -364,6 +325,53 @@ func writeMetrics(path string) {
 	_ = os.WriteFile(path, b, 0600)
 }
 func fatal(e error) { fmt.Fprintln(os.Stderr, "rla:", e); os.Exit(1) }
+
+func resolveInteractiveSession(ctx context.Context, x *rpcClient, resumeID, model, reasoning string) (string, string) {
+	if resumeID != "" {
+		validateResumeSession(x, resumeID)
+		return resumeID, ""
+	}
+	if model == "" && reasoning == "" {
+		if cwd, err := filepath.Abs("."); err == nil {
+			if items, err := x.ListSessions(ctx); err == nil {
+				cleanCWD := filepath.Clean(cwd)
+				for _, item := range items {
+					if filepath.Clean(item.CWD) != cleanCWD {
+						continue
+					}
+					if _, err := x.Get(ctx, item.ID); err == nil {
+						title := strings.TrimSpace(item.Title)
+						if r := []rune(title); len(r) > 40 {
+							title = string(r[:40]) + "..."
+						}
+						if title != "" {
+							return item.ID, fmt.Sprintf("Resumed last session for %s (%s). Use /new for a fresh session.", filepath.Base(cleanCWD), title)
+						}
+						return item.ID, fmt.Sprintf("Resumed last session for %s. Use /new for a fresh session.", filepath.Base(cleanCWD))
+					}
+				}
+			}
+		}
+	}
+	s, e := x.Create(ctx, "", model, reasoning)
+	if e != nil {
+		fatal(e)
+	}
+	return s.ID, ""
+}
+
+func validateResumeSession(x *rpcClient, id string) session.Snapshot {
+	s, e := x.Get(context.Background(), id)
+	if e != nil {
+		var rpcErr *acp.Error
+		if (errors.As(e, &rpcErr) && rpcErr.Code == -32002) || strings.Contains(e.Error(), "session not found") {
+			fatal(fmt.Errorf("session %q not found; run `rla` and use /resume to list available sessions", id))
+		}
+		fatal(e)
+	}
+	return s
+}
+
 
 func runRemote(url, token, resume, model, reasoning, prompt string, jsonOut bool) {
 	x, e := newRPCClient(context.Background(), url, token)
