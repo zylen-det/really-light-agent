@@ -56,6 +56,7 @@ func latestContextUsage(path, leaf, model string) (json.RawMessage, error) {
 		cacheInput, cacheRead int64
 		cacheWrite            int64
 	)
+	failedTurns := make(map[string]bool)
 	for remaining > 0 {
 		size := min(int64(64*1024), remaining)
 		remaining -= size
@@ -83,6 +84,16 @@ func latestContextUsage(path, leaf, model string) (json.RawMessage, error) {
 				}
 			}
 			event := entry.Event()
+			if event.Type == "turn_end" && event.Text == "error" && event.TurnID != "" {
+				failedTurns[event.TurnID] = true
+				continue
+			}
+			if event.TurnID != "" && failedTurns[event.TurnID] {
+				continue
+			}
+			if event.Status == string(StatusFailed) || event.Status == string(StatusDiscarded) {
+				continue
+			}
 			if event.Type == "summary" {
 				// Cache counters accumulated since the last compaction stay
 				// unknown across it; report context usage without them.
@@ -240,12 +251,16 @@ type Entry struct {
 	Type      string          `json:"type,omitempty"`
 	Text      string          `json:"text,omitempty"`
 	Data      json.RawMessage `json:"data,omitempty"`
+	MessageID string          `json:"messageId,omitempty"`
+	Attempt   int             `json:"attempt,omitempty"`
+	Status    string          `json:"status,omitempty"`
 	EventData *Event          `json:"event,omitempty"`
 }
 
 func (e Entry) Event() Event {
+	var x Event
 	if e.EventData != nil {
-		x := *e.EventData
+		x = *e.EventData
 		if x.Seq == 0 {
 			x.Seq = e.Seq
 		}
@@ -258,19 +273,65 @@ func (e Entry) Event() Event {
 		if x.Data == nil {
 			x.Data = e.Data
 		}
-		if x.Type == "permission_result" && len(x.Data) == 0 {
-			x.Data, _ = json.Marshal(map[string]string{"permissionId": e.ID})
-		}
 		if x.Role == "" {
 			x.Role = e.Role
 		}
-		return x
+		if x.MessageID == "" {
+			x.MessageID = e.MessageID
+		}
+		if x.Attempt == 0 {
+			x.Attempt = e.Attempt
+		}
+		if x.Status == "" {
+			x.Status = e.Status
+		}
+	} else {
+		x = Event{
+			Seq:       e.Seq,
+			Type:      e.Type,
+			Text:      e.Text,
+			Data:      e.Data,
+			Role:      e.Role,
+			MessageID: e.MessageID,
+			Attempt:   e.Attempt,
+			Status:    e.Status,
+		}
 	}
-	data := e.Data
-	if e.Type == "permission_result" && len(data) == 0 {
-		data, _ = json.Marshal(map[string]string{"permissionId": e.ID})
+	if x.Type == "permission_result" && len(x.Data) == 0 {
+		x.Data, _ = json.Marshal(map[string]string{"permissionId": e.ID})
 	}
-	return Event{Seq: e.Seq, Type: e.Type, Text: e.Text, Data: data, Role: e.Role}
+	if x.MessageID == "" {
+		x.MessageID = legacyFallbackMessageID(x, e.ID)
+	}
+	return x
+}
+
+func legacyFallbackMessageID(ev Event, entryID string) string {
+	switch ev.Type {
+	case "message", "":
+		if ev.Role == "user" {
+			if ev.TurnID != "" {
+				return ev.TurnID + ":user"
+			}
+			return ""
+		}
+		if ev.Role == "system" {
+			return ""
+		}
+	case "reasoning_end", "tool_start", "tool_input", "tool_end", "tool", "usage", "reasoning_usage", "summary":
+	default:
+		return ""
+	}
+	if ev.TurnID != "" {
+		return fmt.Sprintf("%s:s%d", ev.TurnID, ev.Seq)
+	}
+	if ev.Seq > 0 {
+		return fmt.Sprintf("history-%d:s%d", ev.Seq, ev.Seq)
+	}
+	if entryID != "" {
+		return fmt.Sprintf("history-%s:s0", entryID)
+	}
+	return ""
 }
 
 type History struct {

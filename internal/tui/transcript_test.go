@@ -244,3 +244,58 @@ func TestToolAndReasoningGroupCollapsesAndExpands(t *testing.T) {
 		t.Fatalf("expected expanded group, got:\n%s", expanded)
 	}
 }
+
+func TestMessageResetDropsAllAttemptBlocksIncludingSettledAndReasoning(t *testing.T) {
+	m := New(Options{})
+	// Step 0 already completed and must stay untouched when step 1 retries.
+	s0 := "t1:s0"
+	s1 := "t1:s1"
+	m.applyEvent(session.Event{Seq: 1, Type: "message_start", TurnID: "t1", MessageID: s0, Attempt: 1, Status: "streaming"})
+	m.applyEvent(session.Event{Seq: 2, Type: "delta", TurnID: "t1", MessageID: s0, Attempt: 1, Text: "step-0 ok"})
+	m.applyEvent(session.Event{Seq: 3, Type: "message_end", TurnID: "t1", MessageID: s0, Attempt: 1, Status: "complete"})
+
+	// Step 1 attempt 1: settled reasoning_end, partial assistant text, and pending tool block.
+	m.applyEvent(session.Event{Seq: 4, Type: "message_start", TurnID: "t1", MessageID: s1, Attempt: 1, Status: "streaming"})
+	m.applyEvent(session.Event{Seq: 5, Type: "reasoning_start", TurnID: "t1", MessageID: s1, Attempt: 1, Data: []byte(`{"id":"r1"}`)})
+	m.applyEvent(session.Event{Seq: 6, Type: "reasoning_delta", TurnID: "t1", MessageID: s1, Attempt: 1, Text: "partial thought", Data: []byte(`{"id":"r1"}`)})
+	m.applyEvent(session.Event{Seq: 7, Type: "reasoning_end", TurnID: "t1", MessageID: s1, Attempt: 1, Text: "partial thought", Data: []byte(`{"id":"r1"}`)})
+	m.applyEvent(session.Event{Seq: 8, Type: "delta", TurnID: "t1", MessageID: s1, Attempt: 1, Text: "partial-"})
+	m.applyEvent(session.Event{Seq: 9, Type: "tool_start", TurnID: "t1", MessageID: s1, Attempt: 1, Text: "read", Data: []byte(`{"id":"call-failed","name":"read"}`)})
+	m.applyEvent(session.Event{Seq: 10, Type: "tool_input", TurnID: "t1", MessageID: s1, Attempt: 1, Data: []byte(`{"id":"call-failed","name":"read","input":"{\"path\":\"x\"}"}`)})
+
+	// Retry status event alone MUST NOT drop blocks (legacy status.data.kind=="retry" heuristic was removed).
+	m.applyEvent(session.Event{
+		Seq:       11,
+		Type:      "status",
+		TurnID:    "t1",
+		MessageID: s1,
+		Attempt:   1,
+		Text:      "Rate limited (429): retrying in 5s (attempt 1/3)…",
+		Data:      []byte(`{"kind":"retry","attempt":1,"maxRetries":3,"delayMs":5000,"reason":"Rate limited (429)"}`),
+	})
+	beforeReset := stripANSI(strings.Join(m.transcriptRows(80), "\n"))
+	if !strings.Contains(beforeReset, "partial-") || !strings.Contains(beforeReset, "read") {
+		t.Fatalf("expected status event alone NOT to drop s1 blocks, got:\n%s", beforeReset)
+	}
+
+	// Authoritative message_reset drops every block (settled reasoning, streaming text, tool) for s1 only.
+	m.applyEvent(session.Event{Seq: 12, Type: "message_reset", TurnID: "t1", MessageID: s1, Attempt: 1, Status: "retrying"})
+	m.applyEvent(session.Event{Seq: 13, Type: "message_start", TurnID: "t1", MessageID: s1, Attempt: 2, Status: "streaming"})
+	m.applyEvent(session.Event{Seq: 14, Type: "reasoning_start", TurnID: "t1", MessageID: s1, Attempt: 2, Data: []byte(`{"id":"r1"}`)})
+	m.applyEvent(session.Event{Seq: 15, Type: "reasoning_end", TurnID: "t1", MessageID: s1, Attempt: 2, Text: "clean thought", Data: []byte(`{"id":"r1"}`)})
+	m.applyEvent(session.Event{Seq: 16, Type: "delta", TurnID: "t1", MessageID: s1, Attempt: 2, Text: "final answer"})
+	m.applyEvent(session.Event{Seq: 17, Type: "message_end", TurnID: "t1", MessageID: s1, Attempt: 2, Status: "complete"})
+
+	for _, b := range m.blocks {
+		if b.messageID == s1 && (strings.Contains(b.text, "partial thought") || b.toolID == "call-failed") {
+			t.Fatalf("settled reasoning or tool from attempt 1 survived message_reset: %+v", b)
+		}
+	}
+	out := stripANSI(strings.Join(m.transcriptRows(80), "\n"))
+	if strings.Contains(out, "partial-") || strings.Contains(out, "partial thought") || strings.Contains(out, "call-failed") {
+		t.Fatalf("partial failed attempt content should have been dropped, got:\n%s", out)
+	}
+	if !strings.Contains(out, "step-0 ok") || !strings.Contains(out, "Rate limited (429): retrying in 5s (attempt 1/3)…") || !strings.Contains(out, "final answer") {
+		t.Fatalf("expected prior step, retry status, and final answer, got:\n%s", out)
+	}
+}

@@ -372,6 +372,133 @@ func validateResumeSession(x *rpcClient, id string) session.Snapshot {
 	return s
 }
 
+type cliStreamPrinter struct {
+	jsonOut     bool
+	buffers     map[string]*strings.Builder
+	order       []string
+	printedText bool
+	turnErr     string
+}
+
+func newCLIStreamPrinter(jsonOut bool) *cliStreamPrinter {
+	return &cliStreamPrinter{
+		jsonOut: jsonOut,
+		buffers: make(map[string]*strings.Builder),
+	}
+}
+
+func (p *cliStreamPrinter) key(ev session.Event) string {
+	if ev.MessageID != "" {
+		return ev.MessageID
+	}
+	if ev.TurnID != "" {
+		return ev.TurnID
+	}
+	return "_default"
+}
+
+func (p *cliStreamPrinter) appendText(id, text string) {
+	if text == "" {
+		return
+	}
+	buf := p.buffers[id]
+	if buf == nil {
+		buf = &strings.Builder{}
+		p.buffers[id] = buf
+		p.order = append(p.order, id)
+	}
+	buf.WriteString(text)
+}
+
+func (p *cliStreamPrinter) discard(id string) {
+	delete(p.buffers, id)
+	for i, candidate := range p.order {
+		if candidate == id {
+			p.order = append(p.order[:i], p.order[i+1:]...)
+			break
+		}
+	}
+}
+
+func (p *cliStreamPrinter) flush(id string) {
+	buf := p.buffers[id]
+	if buf != nil && buf.Len() > 0 {
+		fmt.Print(buf.String())
+		p.printedText = true
+	}
+	p.discard(id)
+}
+
+func (p *cliStreamPrinter) flushAll() {
+	for _, id := range append([]string(nil), p.order...) {
+		p.flush(id)
+	}
+}
+
+func (p *cliStreamPrinter) discardAll() {
+	p.buffers = make(map[string]*strings.Builder)
+	p.order = nil
+}
+
+func (p *cliStreamPrinter) handle(ev session.Event, tid string) (string, bool) {
+	if p.jsonOut {
+		b, _ := json.Marshal(ev)
+		fmt.Println(string(b))
+		if ev.Type == "turn_end" && (tid == "" || ev.TurnID == tid) {
+			var status struct {
+				Status string `json:"status"`
+			}
+			_ = json.Unmarshal(ev.Data, &status)
+			return status.Status, true
+		}
+		return "", false
+	}
+	switch ev.Type {
+	case "status":
+		if ev.Text != "" {
+			fmt.Fprintln(os.Stderr, "rla:", ev.Text)
+		}
+	case "error":
+		if ev.Text != "" {
+			fmt.Fprintln(os.Stderr, "rla:", ev.Text)
+			p.turnErr = ev.Text
+		}
+	case "message_reset":
+		p.discard(p.key(ev))
+	case "delta", "text", "token":
+		p.appendText(p.key(ev), ev.Text)
+	case "message":
+		if ev.Role != "user" && ev.Role != "system" && ev.Status != string(session.StatusFailed) && ev.Status != string(session.StatusDiscarded) {
+			id := p.key(ev)
+			if p.buffers[id] == nil {
+				p.appendText(id, ev.Text)
+			}
+		}
+	case "message_end":
+		if ev.Status == string(session.StatusFailed) || ev.Status == string(session.StatusDiscarded) {
+			p.discard(p.key(ev))
+		} else {
+			p.flush(p.key(ev))
+		}
+	case "turn_end":
+		if tid == "" || ev.TurnID == tid {
+			var status struct {
+				Status string `json:"status"`
+			}
+			_ = json.Unmarshal(ev.Data, &status)
+			if status.Status != "" && status.Status != "completed" {
+				p.discardAll()
+			} else {
+				p.flushAll()
+			}
+			if p.printedText {
+				fmt.Println()
+			}
+			return status.Status, true
+		}
+	}
+	return "", false
+}
 
 func runRemote(url, token, resume, model, reasoning, prompt string, jsonOut bool) {
 	x, e := newRPCClient(context.Background(), url, token)
@@ -379,8 +506,11 @@ func runRemote(url, token, resume, model, reasoning, prompt string, jsonOut bool
 		fatal(e)
 	}
 	var id string
+	var beforeSeq uint64
 	if resume != "" {
+		before := validateResumeSession(x, resume)
 		id = resume
+		beforeSeq = before.Seq
 	} else {
 		s, e := x.Create(context.Background(), "", model, reasoning)
 		if e != nil {
@@ -391,8 +521,7 @@ func runRemote(url, token, resume, model, reasoning, prompt string, jsonOut bool
 	if !jsonOut {
 		fmt.Fprintln(os.Stderr, "session:", id)
 	}
-	before, _ := x.Get(context.Background(), id)
-	ch, e := x.Subscribe(context.Background(), id, before.Seq)
+	ch, e := x.Subscribe(context.Background(), id, beforeSeq)
 	if e != nil {
 		fatal(e)
 	}
@@ -402,6 +531,7 @@ func runRemote(url, token, resume, model, reasoning, prompt string, jsonOut bool
 	}
 	started := false
 	completed := false
+	printer := newCLIStreamPrinter(jsonOut)
 	for ev := range ch {
 		if ev.Type == "permission" {
 			// Non-interactive remote runs have no UI to ask, so honor the
@@ -426,21 +556,11 @@ func runRemote(url, token, resume, model, reasoning, prompt string, jsonOut bool
 		} else if !(started && ev.Type == "turn_end") {
 			continue
 		}
-		if jsonOut {
-			b, _ := json.Marshal(ev)
-			fmt.Println(string(b))
-		} else if ev.Text != "" && (ev.Type == "delta" || ev.Type == "text") {
-			fmt.Print(ev.Text)
-		}
-		if ev.Type == "turn_end" && (tid == "" || ev.TurnID == tid) {
-			if !jsonOut {
-				fmt.Println()
-			}
-			var status struct {
-				Status string `json:"status"`
-			}
-			_ = json.Unmarshal(ev.Data, &status)
-			if status.Status != "" && status.Status != "completed" {
+		if status, done := printer.handle(ev, tid); done {
+			if status != "" && status != "completed" {
+				if !jsonOut && printer.turnErr == "" {
+					fmt.Fprintf(os.Stderr, "rla: turn %s\n", status)
+				}
 				os.Exit(1)
 			}
 			completed = true

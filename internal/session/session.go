@@ -69,11 +69,24 @@ type Image struct {
 	Data      []byte `json:"data"`
 }
 
+type MessageStatus string
+
+const (
+	StatusStreaming MessageStatus = "streaming"
+	StatusRetrying  MessageStatus = "retrying"
+	StatusComplete  MessageStatus = "complete"
+	StatusFailed    MessageStatus = "failed"
+	StatusDiscarded MessageStatus = "discarded"
+)
+
 type Event struct {
 	Seq       uint64          `json:"seq"`
 	Type      string          `json:"type"`
 	SessionID string          `json:"sessionId,omitempty"`
 	TurnID    string          `json:"turnId,omitempty"`
+	MessageID string          `json:"messageId,omitempty"`
+	Attempt   int             `json:"attempt,omitempty"`
+	Status    string          `json:"status,omitempty"`
 	Text      string          `json:"text,omitempty"`
 	Data      json.RawMessage `json:"data,omitempty"`
 	Role      string          `json:"role,omitempty"`
@@ -140,9 +153,9 @@ type Permission struct {
 }
 
 type sessionState struct {
-	mu                                            sync.Mutex
+	mu                                                   sync.Mutex
 	id, cwd, model, reasoning, leaf, turnID, text, title string
-	seq                                           uint64
+	seq                                                  uint64
 	// eventSeq is the frontend event cursor. Unlike seq (durable history
 	// entries), it also advances for transient streaming deltas, so persisted
 	// entries carry their event cursor explicitly for reconnect replay.
@@ -160,7 +173,13 @@ type sessionState struct {
 	compactCountKnown bool
 	contextUsage      json.RawMessage
 	contextUsageKnown bool
-	turnText          string
+	activeStep        *activeStep
+	committedTurnText string
+	lastStepMessageID string
+	lastStepAttempt   int
+	nextStepIndex     int
+	summarySeq        int
+	steerSeq          int
 	permissionMode    string
 	// turnStartedAt marks when the current turn began; finish reports the
 	// total turn duration (LLM plus tool execution) to frontends.
@@ -186,6 +205,25 @@ type sessionState struct {
 type queued struct {
 	id, prompt string
 	images     []Image
+}
+type activeStep struct {
+	MessageID             string
+	TurnID                string
+	StepIndex             int
+	Attempt               int
+	Status                MessageStatus
+	StartSeq              uint64
+	ResetSeq              uint64
+	LastReset             *Event
+	text                  string
+	items                 []stepItem
+	liveEvents            []Event
+	startedAt             time.Time
+	providerExecutedTools []string
+}
+type stepItem struct {
+	event *Event
+	text  string
 }
 type permissionWait struct {
 	p  Permission
@@ -464,7 +502,16 @@ func (s *sessionState) ensureCompactCountLocked() {
 
 func (s *sessionState) recountCompactionsLocked() {
 	s.compactCount = 0
-	for _, entry := range s.activeChain() {
+	chain := s.activeChain()
+	failedTurns := failedTurnsFromChain(chain)
+	for _, entry := range chain {
+		ev := entry.Event()
+		if ev.TurnID != "" && failedTurns[ev.TurnID] {
+			continue
+		}
+		if ev.Status == string(StatusFailed) || ev.Status == string(StatusDiscarded) {
+			continue
+		}
 		if entry.Type == "summary" {
 			s.compactCount++
 		}
@@ -549,6 +596,7 @@ func (m *Manager) SubscribeWindow(id string, width, height int) (Snapshot, []Eve
 	if err != nil {
 		return Snapshot{}, nil, nil, nil, err
 	}
+	events = append(events, s.activeStepEventsAfterLocked(0)...)
 	ch := make(chan Event, 512)
 	s.nextSub++
 	n := s.nextSub
@@ -598,6 +646,7 @@ func (m *Manager) subscribe(id string, after uint64, recent int) (Snapshot, <-ch
 		}
 	}
 	replay := eventsAfterEntries(entries, after)
+	replay = append(replay, s.activeStepEventsAfterLocked(after)...)
 	c := make(chan Event, len(replay)+64)
 	for _, x := range replay {
 		select {
@@ -782,7 +831,13 @@ func (s *sessionState) startLocked(tid, prompt string, images []Image) {
 	s.busy = true
 	s.turnID = tid
 	s.text = ""
-	s.turnText = ""
+	s.activeStep = nil
+	s.committedTurnText = ""
+	s.lastStepMessageID = ""
+	s.lastStepAttempt = 0
+	s.nextStepIndex = 0
+	s.summarySeq = 0
+	s.steerSeq = 0
 	s.turnStartedAt = time.Now().UTC()
 	s.toolStarts = make(map[string]time.Time)
 	s.turnToolMS = 0
@@ -792,9 +847,9 @@ func (s *sessionState) startLocked(tid, prompt string, images []Image) {
 			Images []Image `json:"images"`
 		}{images})
 	}
-	entry := Entry{ID: tid, ParentID: s.leaf, Role: "user", Text: prompt, Type: "message", Data: data}
+	entry := Entry{ID: tid, ParentID: s.leaf, Role: "user", Text: prompt, Type: "message", Data: data, MessageID: tid + ":user", Status: string(StatusComplete)}
 	if len(images) > 0 {
-		entry.EventData = &Event{Type: "message", Role: "user", Text: prompt}
+		entry.EventData = &Event{Type: "message", Role: "user", Text: prompt, MessageID: tid + ":user", Status: string(StatusComplete)}
 	}
 	s.appendLocked(entry)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -830,48 +885,463 @@ func (s *sessionState) run(ctx context.Context, tid, prompt string, images []Ima
 	}, Authorize: func(c context.Context, tool, description string) (bool, error) {
 		return s.authorize(c, tool, description)
 	}}
+	compacted := false
 	err := r.Run(ctx, req, func(e Event) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		e.SessionID = s.id
 		e.TurnID = tid
-		if e.Type == "usage" {
-			var data map[string]any
-			if json.Unmarshal(e.Data, &data) == nil && data != nil {
-				data["usage_model"] = model
-				e.Data, _ = json.Marshal(data)
+		switch e.Type {
+		case "message_start":
+			if s.activeStep != nil {
+				s.commitActiveStepLocked(StatusComplete)
 			}
-		}
-		if (e.Type == "tool_start" || e.Type == "tool_end" || e.Type == "tool") && e.Timestamp == nil {
-			now := time.Now().UTC()
-			e.Timestamp = &now
-		}
-		s.trackToolTimingLocked(e)
-		if e.Type == "text" || e.Type == "delta" || e.Type == "token" {
-			s.text += e.Text
-			s.turnText += e.Text
+			stepIdx := s.nextStepIndex
+			var meta struct {
+				StepIndex *int `json:"stepIndex"`
+			}
+			if len(e.Data) > 0 && json.Unmarshal(e.Data, &meta) == nil && meta.StepIndex != nil {
+				stepIdx = *meta.StepIndex
+			}
+			s.nextStepIndex = stepIdx + 1
+			attempt := e.Attempt
+			if attempt <= 0 {
+				attempt = 1
+			}
+			msgID := fmt.Sprintf("%s:s%d", tid, stepIdx)
+			s.activeStep = &activeStep{
+				MessageID: msgID,
+				TurnID:    tid,
+				StepIndex: stepIdx,
+				Attempt:   attempt,
+				Status:    StatusStreaming,
+				startedAt: time.Now().UTC(),
+			}
+			s.lastStepMessageID = msgID
+			s.lastStepAttempt = attempt
+			e.MessageID = msgID
+			e.Attempt = attempt
+			e.Status = string(StatusStreaming)
+			published := s.publishLocked(e)
+			s.activeStep.StartSeq = published.Seq
+			s.text = s.currentSnapshotTextLocked()
+			return
+
+		case "message_reset":
+			if s.activeStep == nil {
+				s.ensureActiveStepLocked(tid)
+			}
+			step := s.activeStep
+			step.text = ""
+			step.items = nil
+			step.liveEvents = nil
+			step.providerExecutedTools = nil
+			step.startedAt = time.Now().UTC()
+			if e.Attempt > step.Attempt {
+				step.Attempt = e.Attempt
+			} else {
+				step.Attempt++
+			}
+			step.Status = StatusRetrying
+			s.lastStepAttempt = step.Attempt
+			e.MessageID = step.MessageID
+			e.Attempt = step.Attempt
+			e.Status = string(StatusRetrying)
+			published := s.publishLocked(e)
+			step.ResetSeq = published.Seq
+			step.LastReset = &published
+			s.text = s.currentSnapshotTextLocked()
+			return
+
+		case "message_end":
+			if s.activeStep == nil {
+				return
+			}
+			status := MessageStatus(e.Status)
+			if status == "" {
+				status = StatusComplete
+			}
+			msgID := s.activeStep.MessageID
+			attempt := s.activeStep.Attempt
+			s.commitActiveStepLocked(status)
+			e.MessageID = msgID
+			e.Attempt = attempt
+			e.Status = string(status)
+			s.publishLocked(e)
+			s.text = s.currentSnapshotTextLocked()
+			_ = s.saveMeta()
+			return
+
+		case "status":
+			if s.activeStep != nil {
+				if e.MessageID == "" {
+					e.MessageID = s.activeStep.MessageID
+				}
+				if e.Attempt == 0 {
+					e.Attempt = s.activeStep.Attempt
+				}
+			}
 			s.publishLocked(e)
 			return
-		}
-		if e.Type == "tool_start" || e.Type == "reasoning_start" || e.Type == "steer" || e.Type == "status" || e.Type == "summary" {
-			s.flushTextLocked()
-		}
-		if e.Type == "reasoning_start" || e.Type == "reasoning_delta" {
-			s.publishLocked(e)
+
+		case "summary":
+			compacted = true
+			if s.activeStep != nil {
+				msgID := s.activeStep.MessageID
+				attempt := s.activeStep.Attempt
+				s.commitActiveStepLocked(StatusComplete)
+				s.publishLocked(Event{Type: "message_end", SessionID: s.id, TurnID: tid, MessageID: msgID, Attempt: attempt, Status: string(StatusComplete)})
+			}
+			s.summarySeq++
+			e.MessageID = fmt.Sprintf("%s:summary:%d", tid, s.summarySeq)
+			e.Status = string(StatusComplete)
+			if e.Role == "" {
+				e.Role = "user"
+			}
+			s.appendLocked(Entry{ID: fmt.Sprintf("%d", s.seq+1), ParentID: s.leaf, Role: e.Role, Text: e.Text, Type: e.Type, Data: e.Data, MessageID: e.MessageID, Status: e.Status, EventData: &e})
+			return
+
+		case "steer":
+			if s.activeStep != nil {
+				msgID := s.activeStep.MessageID
+				attempt := s.activeStep.Attempt
+				s.commitActiveStepLocked(StatusComplete)
+				s.publishLocked(Event{Type: "message_end", SessionID: s.id, TurnID: tid, MessageID: msgID, Attempt: attempt, Status: string(StatusComplete)})
+			}
+			s.steerSeq++
+			e.MessageID = fmt.Sprintf("%s:steer:%d", tid, s.steerSeq)
+			e.Status = string(StatusComplete)
+			if e.Role == "" {
+				e.Role = "user"
+			}
+			s.appendLocked(Entry{ID: fmt.Sprintf("%d", s.seq+1), ParentID: s.leaf, Role: e.Role, Text: e.Text, Type: e.Type, Data: e.Data, MessageID: e.MessageID, Status: e.Status, EventData: &e})
+			return
+
+		case "tool_end":
+			if (e.Type == "tool_end") && e.Timestamp == nil {
+				now := time.Now().UTC()
+				e.Timestamp = &now
+			}
+			if isProviderExecutedToolResult(e.Data) && s.activeStep != nil {
+				step := s.activeStep
+				step.Status = StatusStreaming
+				e.MessageID = step.MessageID
+				e.Attempt = step.Attempt
+				s.trackToolTimingLocked(e)
+				step.flushTextLocked()
+				published := s.publishLocked(e)
+				step.liveEvents = append(step.liveEvents, published)
+				step.items = append(step.items, stepItem{event: &published})
+				if id := toolResultCallID(e.Data); id != "" {
+					step.providerExecutedTools = append(step.providerExecutedTools, id)
+				}
+				s.text = s.currentSnapshotTextLocked()
+				return
+			}
+			if s.activeStep != nil {
+				msgID := s.activeStep.MessageID
+				attempt := s.activeStep.Attempt
+				s.commitActiveStepLocked(StatusComplete)
+				s.publishLocked(Event{Type: "message_end", SessionID: s.id, TurnID: tid, MessageID: msgID, Attempt: attempt, Status: string(StatusComplete)})
+			}
+			if s.lastStepMessageID != "" {
+				e.MessageID = s.lastStepMessageID
+				e.Attempt = s.lastStepAttempt
+			}
+			e.Status = string(StatusComplete)
+			s.trackToolTimingLocked(e)
+			s.appendLocked(Entry{ID: fmt.Sprintf("%d", s.seq+1), ParentID: s.leaf, Role: "assistant", Text: e.Text, Type: e.Type, Data: e.Data, MessageID: e.MessageID, Attempt: e.Attempt, Status: e.Status, EventData: &e})
+			return
+
+		case "text", "delta", "token", "reasoning_start", "reasoning_delta", "reasoning_end", "reasoning_usage", "tool_start", "tool_input", "usage", "tool":
+			if s.activeStep == nil {
+				s.ensureActiveStepLocked(tid)
+			}
+			step := s.activeStep
+			step.Status = StatusStreaming
+			e.MessageID = step.MessageID
+			e.Attempt = step.Attempt
+			if e.Type == "usage" {
+				var data map[string]any
+				if json.Unmarshal(e.Data, &data) == nil && data != nil {
+					data["usage_model"] = model
+					e.Data, _ = json.Marshal(data)
+				}
+			}
+			if (e.Type == "tool_start" || e.Type == "tool") && e.Timestamp == nil {
+				now := time.Now().UTC()
+				e.Timestamp = &now
+			}
+			s.trackToolTimingLocked(e)
+			switch e.Type {
+			case "text", "delta", "token":
+				step.text += e.Text
+				published := s.publishLocked(e)
+				step.liveEvents = append(step.liveEvents, published)
+				s.text = s.currentSnapshotTextLocked()
+			case "reasoning_start", "reasoning_delta":
+				if e.Type == "reasoning_start" {
+					step.flushTextLocked()
+				}
+				published := s.publishLocked(e)
+				step.liveEvents = append(step.liveEvents, published)
+			default:
+				if e.Type == "tool_start" || e.Type == "tool_input" || e.Type == "tool" {
+					step.flushTextLocked()
+				}
+				published := s.publishLocked(e)
+				step.liveEvents = append(step.liveEvents, published)
+				step.items = append(step.items, stepItem{event: &published})
+				s.text = s.currentSnapshotTextLocked()
+			}
+			return
+
+		default:
+			if s.activeStep != nil {
+				msgID := s.activeStep.MessageID
+				attempt := s.activeStep.Attempt
+				s.commitActiveStepLocked(StatusComplete)
+				s.publishLocked(Event{Type: "message_end", SessionID: s.id, TurnID: tid, MessageID: msgID, Attempt: attempt, Status: string(StatusComplete)})
+			}
+			if e.MessageID == "" && s.lastStepMessageID != "" {
+				e.MessageID = s.lastStepMessageID
+				e.Attempt = s.lastStepAttempt
+			}
+			role := e.Role
+			if role == "" {
+				role = "assistant"
+			}
+			s.appendLocked(Entry{ID: fmt.Sprintf("%d", s.seq+1), ParentID: s.leaf, Role: role, Text: e.Text, Type: e.Type, Data: e.Data, MessageID: e.MessageID, Attempt: e.Attempt, Status: e.Status, EventData: &e})
 			return
 		}
-		s.appendLocked(Entry{ID: fmt.Sprintf("%d", s.seq+1), ParentID: s.leaf, Role: "assistant", Text: e.Text, Type: e.Type, Data: e.Data, EventData: &e})
 	})
+	if forceCompact && !compacted && err != nil {
+		err = fmt.Errorf("%w (scheduled compaction did not run; use /compact to reschedule)", err)
+	}
 	s.finish(tid, err)
 }
 
-func (s *sessionState) flushTextLocked() {
-	if s.text == "" {
+func (step *activeStep) flushTextLocked() {
+	if step == nil || step.text == "" {
 		return
 	}
-	text := s.text
-	s.text = ""
-	s.appendLocked(Entry{Role: "assistant", Text: text, Type: "message", Data: json.RawMessage(`{"segment":true}`)})
+	step.items = append(step.items, stepItem{text: step.text})
+	step.text = ""
+}
+
+func (s *sessionState) ensureActiveStepLocked(tid string) {
+	if s.activeStep != nil {
+		return
+	}
+	stepIdx := s.nextStepIndex
+	s.nextStepIndex = stepIdx + 1
+	msgID := fmt.Sprintf("%s:s%d", tid, stepIdx)
+	s.activeStep = &activeStep{
+		MessageID: msgID,
+		TurnID:    tid,
+		StepIndex: stepIdx,
+		Attempt:   1,
+		Status:    StatusStreaming,
+		startedAt: time.Now().UTC(),
+	}
+	s.lastStepMessageID = msgID
+	s.lastStepAttempt = 1
+	published := s.publishLocked(Event{
+		Type:      "message_start",
+		SessionID: s.id,
+		TurnID:    tid,
+		MessageID: msgID,
+		Attempt:   1,
+		Status:    string(StatusStreaming),
+		Data:      json.RawMessage(fmt.Sprintf(`{"stepIndex":%d}`, stepIdx)),
+	})
+	s.activeStep.StartSeq = published.Seq
+}
+
+func (s *sessionState) currentSnapshotTextLocked() string {
+	if s.activeStep == nil {
+		return s.committedTurnText
+	}
+	var b strings.Builder
+	b.WriteString(s.committedTurnText)
+	for _, item := range s.activeStep.items {
+		if item.event == nil && item.text != "" {
+			b.WriteString(item.text)
+		}
+	}
+	b.WriteString(s.activeStep.text)
+	return b.String()
+}
+
+func (s *sessionState) activeStepEventsAfterLocked(after uint64) []Event {
+	step := s.activeStep
+	if step == nil {
+		return nil
+	}
+	var out []Event
+	startEv := Event{
+		Seq:       step.StartSeq,
+		Type:      "message_start",
+		SessionID: s.id,
+		TurnID:    step.TurnID,
+		MessageID: step.MessageID,
+		Attempt:   step.Attempt,
+		Status:    string(step.Status),
+		Data:      json.RawMessage(fmt.Sprintf(`{"stepIndex":%d}`, step.StepIndex)),
+	}
+	if after > 0 {
+		if step.ResetSeq > after && step.LastReset != nil {
+			out = append(out, *step.LastReset)
+			out = append(out, step.liveEvents...)
+			return out
+		}
+		if step.StartSeq > after {
+			out = append(out, startEv)
+		}
+		for _, ev := range step.liveEvents {
+			if ev.Seq > after {
+				out = append(out, ev)
+			}
+		}
+		return out
+	}
+	if step.StartSeq > 0 {
+		out = append(out, startEv)
+	}
+	if step.Status == StatusRetrying && step.LastReset != nil && len(step.liveEvents) == 0 {
+		out = append(out, *step.LastReset)
+		return out
+	}
+	out = append(out, coalesceLiveEvents(step.liveEvents)...)
+	return out
+}
+
+func coalesceLiveEvents(events []Event) []Event {
+	if len(events) == 0 {
+		return nil
+	}
+	out := make([]Event, 0, len(events))
+	for _, ev := range events {
+		if n := len(out); n > 0 {
+			prev := &out[n-1]
+			if isTextEventType(ev.Type) && isTextEventType(prev.Type) && prev.MessageID == ev.MessageID && prev.Attempt == ev.Attempt {
+				prev.Text += ev.Text
+				prev.Seq = ev.Seq
+				continue
+			}
+			if ev.Type == "reasoning_delta" && prev.Type == "reasoning_delta" && prev.MessageID == ev.MessageID && prev.Attempt == ev.Attempt && reasoningID(prev.Data) == reasoningID(ev.Data) {
+				prev.Text += ev.Text
+				prev.Seq = ev.Seq
+				continue
+			}
+		}
+		out = append(out, ev)
+	}
+	return out
+}
+
+func isTextEventType(t string) bool {
+	return t == "delta" || t == "text" || t == "token"
+}
+
+func reasoningID(raw json.RawMessage) string {
+	var d struct {
+		ID string `json:"id"`
+	}
+	if len(raw) > 0 && json.Unmarshal(raw, &d) == nil {
+		return d.ID
+	}
+	return ""
+}
+
+func isProviderExecutedToolResult(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var p struct {
+		ProviderExecuted bool `json:"provider_executed"`
+	}
+	return json.Unmarshal(raw, &p) == nil && p.ProviderExecuted
+}
+
+func toolResultCallID(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var p struct {
+		ToolCallID string `json:"tool_call_id"`
+	}
+	if json.Unmarshal(raw, &p) == nil {
+		return p.ToolCallID
+	}
+	return ""
+}
+
+func (s *sessionState) commitActiveStepLocked(status MessageStatus) {
+	step := s.activeStep
+	if step == nil {
+		return
+	}
+	if status == "" {
+		status = StatusComplete
+	}
+	step.flushTextLocked()
+	s.activeStep = nil
+	s.lastStepMessageID = step.MessageID
+	s.lastStepAttempt = step.Attempt
+
+	for _, item := range step.items {
+		if item.event != nil {
+			ev := *item.event
+			ev.MessageID = step.MessageID
+			ev.Attempt = step.Attempt
+			ev.Status = string(status)
+			role := ev.Role
+			if role == "" {
+				role = "assistant"
+			}
+			s.appendPersistedOnlyLocked(Entry{
+				ID:        fmt.Sprintf("%d", s.seq+1),
+				ParentID:  s.leaf,
+				Role:      role,
+				Text:      ev.Text,
+				Type:      ev.Type,
+				Data:      ev.Data,
+				MessageID: step.MessageID,
+				Attempt:   step.Attempt,
+				Status:    string(status),
+				EventData: &ev,
+			})
+			continue
+		}
+		if item.text != "" {
+			if status == StatusComplete {
+				s.committedTurnText += item.text
+			}
+			ev := Event{
+				Type:      "message",
+				SessionID: s.id,
+				TurnID:    step.TurnID,
+				MessageID: step.MessageID,
+				Attempt:   step.Attempt,
+				Status:    string(status),
+				Role:      "assistant",
+				Text:      item.text,
+				Data:      json.RawMessage(`{"segment":true}`),
+			}
+			s.appendPersistedOnlyLocked(Entry{
+				Role:      "assistant",
+				Text:      item.text,
+				Type:      "message",
+				Data:      json.RawMessage(`{"segment":true}`),
+				MessageID: step.MessageID,
+				Attempt:   step.Attempt,
+				Status:    string(status),
+				EventData: &ev,
+			})
+		}
+	}
+	_ = s.saveMeta()
 }
 
 // trackToolTimingLocked records the wall time of each tool call so the turn
@@ -919,10 +1389,40 @@ func (s *sessionState) finish(tid string, err error) {
 	} else if err != nil {
 		status = "error"
 	}
-	s.flushTextLocked()
-	s.text = s.turnText
+	if s.activeStep != nil {
+		stepStatus := StatusComplete
+		if status != "completed" {
+			stepStatus = StatusFailed
+		}
+		msgID := s.activeStep.MessageID
+		attempt := s.activeStep.Attempt
+		hasContent := len(s.activeStep.items) > 0 || s.activeStep.text != ""
+		if hasContent || stepStatus == StatusComplete {
+			s.commitActiveStepLocked(stepStatus)
+		} else {
+			s.activeStep = nil
+		}
+		s.publishLocked(Event{
+			Type:      "message_end",
+			SessionID: s.id,
+			TurnID:    tid,
+			MessageID: msgID,
+			Attempt:   attempt,
+			Status:    string(stepStatus),
+		})
+	}
+	s.text = s.committedTurnText
+	s.committedTurnText = ""
 	if status == "error" {
-		s.appendLocked(Entry{Role: "system", Text: err.Error(), Type: "error"})
+		var ce *CategorizedError
+		var info ErrorInfo
+		if errors.As(err, &ce) && ce != nil {
+			info = ce.Info
+		} else {
+			info = ErrorInfo{Category: "internal", Message: err.Error()}
+		}
+		errData, _ := json.Marshal(info)
+		s.appendLocked(Entry{Role: "system", Text: err.Error(), Type: "error", Data: errData})
 	}
 	// Report the total turn duration (LLM plus tool execution) so frontends
 	// can render it after the whole turn ends, plus the portion spent in
@@ -936,6 +1436,10 @@ func (s *sessionState) finish(tid string, err error) {
 	}
 	turnData, _ := json.Marshal(turnFields)
 	s.appendLocked(Entry{Type: "turn_end", Text: status, Data: turnData})
+	if status == "error" {
+		s.recountCompactionsLocked()
+		s.recomputeContextUsageLocked()
+	}
 	s.busy = false
 	s.cancel = nil
 	s.turnID = ""
@@ -981,13 +1485,40 @@ func (s *sessionState) activeEntries() []Entry {
 	return chain
 }
 
+func failedTurnsFromChain(chain []Entry) map[string]bool {
+	failedTurns := make(map[string]bool)
+	for _, e := range chain {
+		if e.Type == "turn_end" && e.Text == "error" {
+			if tid := e.Event().TurnID; tid != "" {
+				failedTurns[tid] = true
+			}
+		}
+	}
+	return failedTurns
+}
+
 func (s *sessionState) messages() []Message {
 	chain := s.activeChain()
+	failedTurns := failedTurnsFromChain(chain)
+	failedMsgs := make(map[string]bool)
+	for _, e := range chain {
+		ev := e.Event()
+		if (ev.Status == string(StatusFailed) || ev.Status == string(StatusDiscarded)) && ev.MessageID != "" {
+			failedMsgs[ev.MessageID] = true
+		}
+	}
 	out := make([]Message, 0, len(chain))
 	type toolCall struct{ Name, Input string }
 	calls := make(map[string]toolCall)
 	for i := len(chain) - 1; i >= 0; i-- {
 		e := chain[i]
+		ev := e.Event()
+		if tid := ev.TurnID; tid != "" && failedTurns[tid] {
+			continue
+		}
+		if ev.Status == string(StatusFailed) || ev.Status == string(StatusDiscarded) || (ev.MessageID != "" && failedMsgs[ev.MessageID]) {
+			continue
+		}
 		switch e.Type {
 		case "tool_input":
 			var call struct{ ID, Name, Input string }
@@ -1051,7 +1582,7 @@ func (s *sessionState) messages() []Message {
 	return out
 }
 
-func (s *sessionState) publishLocked(e Event) {
+func (s *sessionState) publishLocked(e Event) Event {
 	s.eventSeq++
 	e.Seq = s.eventSeq
 	for _, ch := range s.subs {
@@ -1067,7 +1598,13 @@ func (s *sessionState) publishLocked(e Event) {
 			}
 		}
 	}
+	return e
 }
+
+// authorize blocks until another frontend answers via ResolvePermission or
+// the session turn's context is cancelled (explicit session/cancel or daemon
+// shutdown). There is no arbitrary short timeout, and disconnecting a single
+// frontend does not resolve or deny the request.
 func (s *sessionState) authorize(ctx context.Context, tool, description string) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -1128,10 +1665,10 @@ func (m *Manager) SetPermissionMode(id, mode string) error {
 	return nil
 }
 
-func (s *sessionState) appendLocked(e Entry) {
+func (s *sessionState) appendPersistedOnlyLocked(e Entry) (Event, bool) {
 	if s.file == nil {
 		if err := s.ensureWritableLocked(); err != nil {
-			return
+			return Event{}, false
 		}
 	}
 	if e.Type == "summary" {
@@ -1187,12 +1724,30 @@ func (s *sessionState) appendLocked(e Entry) {
 	s.leaf = e.ID
 	s.eventSeq++
 	if e.EventData == nil {
-		e.EventData = &Event{Type: e.Type, SessionID: s.id, TurnID: s.turnID, Text: e.Text, Data: e.Data, Role: e.Role}
+		e.EventData = &Event{Type: e.Type, SessionID: s.id, TurnID: s.turnID, MessageID: e.MessageID, Attempt: e.Attempt, Status: e.Status, Text: e.Text, Data: e.Data, Role: e.Role}
 	} else {
 		e.EventData.SessionID = s.id
 		if e.EventData.TurnID == "" {
 			e.EventData.TurnID = s.turnID
 		}
+		if e.EventData.MessageID == "" {
+			e.EventData.MessageID = e.MessageID
+		}
+		if e.EventData.Attempt == 0 {
+			e.EventData.Attempt = e.Attempt
+		}
+		if e.EventData.Status == "" {
+			e.EventData.Status = e.Status
+		}
+	}
+	if e.MessageID == "" && e.EventData.MessageID != "" {
+		e.MessageID = e.EventData.MessageID
+	}
+	if e.Attempt == 0 && e.EventData.Attempt != 0 {
+		e.Attempt = e.EventData.Attempt
+	}
+	if e.Status == "" && e.EventData.Status != "" {
+		e.Status = e.EventData.Status
 	}
 	if e.EventData.Timestamp == nil && (e.Type == "message" || e.Type == "turn_end") {
 		now := time.Now().UTC()
@@ -1207,12 +1762,20 @@ func (s *sessionState) appendLocked(e Entry) {
 		s.writeErr = err
 	}
 	s.entries = append(s.entries, e)
-	_ = s.saveMeta()
 	ev := e.Event()
 	ev.SessionID = s.id
 	if ev.TurnID == "" {
 		ev.TurnID = s.turnID
 	}
+	return ev, true
+}
+
+func (s *sessionState) appendLocked(e Entry) {
+	ev, ok := s.appendPersistedOnlyLocked(e)
+	if !ok {
+		return
+	}
+	_ = s.saveMeta()
 	for _, ch := range s.subs {
 		select {
 		case ch <- ev:
@@ -1305,9 +1868,63 @@ func (m *Manager) Switch(id, leaf string) error {
 	}
 	s.leaf = leaf
 	s.recountCompactionsLocked()
-	s.contextUsage, s.contextUsageKnown = nil, true
+	s.recomputeContextUsageLocked()
 	_ = s.saveMeta()
 	return nil
+}
+
+func (s *sessionState) recomputeContextUsageLocked() {
+	s.contextUsage, s.contextUsageKnown = nil, true
+	s.cacheInput, s.cacheRead, s.cacheWrite, s.cacheKnown = 0, 0, 0, false
+	chain := s.activeChain()
+	failedTurns := failedTurnsFromChain(chain)
+	var (
+		usageSeen           bool
+		usageUsed, usageMax int64
+	)
+	for i := len(chain) - 1; i >= 0; i-- {
+		ev := chain[i].Event()
+		if ev.TurnID != "" && failedTurns[ev.TurnID] {
+			continue
+		}
+		if ev.Status == string(StatusFailed) || ev.Status == string(StatusDiscarded) {
+			continue
+		}
+		if ev.Type == "summary" {
+			usageSeen = false
+			usageUsed, usageMax = 0, 0
+			s.cacheInput, s.cacheRead, s.cacheWrite, s.cacheKnown = 0, 0, 0, false
+			continue
+		}
+		if ev.Type != "usage" {
+			continue
+		}
+		var u struct {
+			Model      string `json:"usage_model"`
+			Used       *int64 `json:"context_used"`
+			Max        int64  `json:"context_max"`
+			Input      int64  `json:"input"`
+			CacheRead  int64  `json:"cache_read"`
+			CacheWrite int64  `json:"cache_write"`
+			CacheKnown bool   `json:"cache_known"`
+		}
+		if json.Unmarshal(ev.Data, &u) != nil || u.Used == nil || *u.Used <= 0 {
+			continue
+		}
+		if u.Model != "" && s.model != "" && u.Model != s.model {
+			continue
+		}
+		usageUsed, usageMax, usageSeen = *u.Used, u.Max, true
+		if u.CacheKnown {
+			s.cacheInput += u.Input
+			s.cacheRead += u.CacheRead
+			s.cacheWrite += u.CacheWrite
+			s.cacheKnown = true
+		}
+	}
+	if usageSeen {
+		s.contextUsage = encodeContextUsage(usageUsed, usageMax, s.cacheInput, s.cacheRead, s.cacheWrite, s.cacheKnown)
+	}
 }
 func (m *Manager) Fork(id, leaf string) (Snapshot, error) {
 	return m.ForkAt(id, leaf, "")

@@ -41,8 +41,11 @@ func (c sessionTUIClient) PromptWithMode(_ context.Context, id, text, mode strin
 }
 
 func (c sessionTUIClient) Session(_ context.Context, id, method, arg string) (session.Snapshot, error) {
-	if method == "fork" {
+	switch method {
+	case "fork":
 		return c.mgr.Fork(id, arg)
+	case "delete":
+		return session.Snapshot{}, c.mgr.Delete(id)
 	}
 	return session.Snapshot{}, fmt.Errorf("unsupported method %q", method)
 }
@@ -287,7 +290,7 @@ func TestGeminiWriteToolDenyEndToEndWithSessionAndTUI(t *testing.T) {
 				_, denyCmd := model.Update(tea.KeyPressMsg(tea.Key{Code: 'n', Mod: tea.ModCtrl}))
 				dispatch(denyCmd)
 			}
-			if denied && strings.Contains(view, "Skipped hello.txt.") && strings.Contains(view, "done") {
+			if denied && strings.Contains(view, "Skipped hello.txt.") && (strings.Contains(view, "denied") || strings.Contains(view, "error")) && !strings.Contains(view, "done") {
 				done = true
 			}
 		case <-deadline.C:
@@ -606,9 +609,167 @@ func TestBTWAndSteerQueueEndToEndWithSessionAndTUI(t *testing.T) {
 		case <-time.After(10 * time.Millisecond):
 		}
 		view := model.View().Content
-		if strings.Contains(view, "queued done:follow up") && !strings.Contains(view, "Queued (1):") {
+		if strings.Contains(view, "first done") && strings.Contains(view, "queued done:follow up") && !strings.Contains(view, "Queued (1)") {
+			// Verify /btw did not leave fork-noise sessions behind.
+			deadlineList := time.Now().Add(time.Second)
+			for time.Now().Before(deadlineList) {
+				if list, err := mgr.List(0, 50); err == nil && len(list) == 1 {
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			list, _ := mgr.List(0, 50)
+			t.Fatalf("expected 1 session after /btw cleanup, got %d (%+v)", len(list), list)
+		}
+	}
+	t.Fatalf("queued follow-up or main reply missing; view:\n%s", model.View().Content)
+}
+
+func TestGeminiTurnQueueBTWSteerNoPrematureCompactionE2E(t *testing.T) {
+	var stepMu sync.Mutex
+	step := 0
+	gate := make(chan struct{})
+	entered := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		textBody := string(body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if strings.Contains(textBody, "side question") {
+			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"btw answer\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":100,\"candidatesTokenCount\":5,\"totalTokenCount\":105}}\n\n")
+			return
+		}
+		stepMu.Lock()
+		step++
+		cur := step
+		stepMu.Unlock()
+		if cur == 1 {
+			close(entered)
+			<-gate
+			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"main final reply\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":8600,\"candidatesTokenCount\":20,\"totalTokenCount\":8620}}\n\n")
+			return
+		}
+		fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"queued reply\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":8700,\"candidatesTokenCount\":10,\"totalTokenCount\":8710}}\n\n")
+	}))
+	defer srv.Close()
+
+	root := t.TempDir()
+	cat, err := engine.OpenCatalog(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// ContextWindow: 0 simulates a catalog entry without explicit window metadata;
+	// engine must fall back to embedded Gemini metadata and not compact at 8.6k.
+	if err := cat.Add(engine.ProviderConfig{
+		ID:       "gemini",
+		Name:     "gemini",
+		Protocol: "google",
+		BaseURL:  srv.URL,
+		Models:   []engine.ModelInfo{{ID: "gemini-2.5-flash", ContextWindow: 0}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	creds, err := engine.OpenCredentials(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = creds.Set("gemini", "test-key")
+	ts := tools.New(root)
+	defer ts.Close()
+	r := engine.New(root, engine.Config{Catalog: cat, Credentials: creds, Tools: ts.Tools})
+	mgr, err := session.New(root, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	snap, err := mgr.Create(t.TempDir(), "gemini/gemini-2.5-flash", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	model := tui.New(tui.Options{SessionID: snap.ID, Client: sessionTUIClient{mgr: mgr}})
+	model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	msgCh := make(chan tea.Msg, 64)
+	var dispatch func(tea.Cmd)
+	dispatch = func(c tea.Cmd) {
+		if c == nil {
+			return
+		}
+		go func() {
+			msg := c()
+			if msg == nil {
+				return
+			}
+			if batch, ok := msg.(tea.BatchMsg); ok {
+				for _, sub := range batch {
+					dispatch(sub)
+				}
+				return
+			}
+			msgCh <- msg
+		}()
+	}
+	dispatch(model.Init())
+
+	// Submit ~8.6k-equivalent prompt.
+	longContext := strings.Repeat("context ", 1000)
+	if _, err := mgr.Submit(snap.ID, "r1", longContext+"main question", ""); err != nil {
+		t.Fatal(err)
+	}
+	<-entered
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(model.View().Content, "main question") {
+			break
+		}
+		select {
+		case msg := <-msgCh:
+			_, next := model.Update(msg)
+			dispatch(next)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	model.Update(tea.PasteMsg{Content: "/queue follow up"})
+	_, cmd := model.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
+	dispatch(cmd)
+	model.Update(tea.PasteMsg{Content: "/steer redirect"})
+	_, cmd = model.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
+	dispatch(cmd)
+	model.Update(tea.PasteMsg{Content: "/btw side question"})
+	_, cmd = model.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
+	dispatch(cmd)
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case msg := <-msgCh:
+			_, next := model.Update(msg)
+			dispatch(next)
+		case <-time.After(10 * time.Millisecond):
+		}
+		if strings.Contains(model.View().Content, "btw answer") {
+			break
+		}
+	}
+	model.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEscape}))
+	close(gate)
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case msg := <-msgCh:
+			_, next := model.Update(msg)
+			dispatch(next)
+		case <-time.After(10 * time.Millisecond):
+		}
+		view := model.View().Content
+		if strings.Contains(view, "main final reply") && strings.Contains(view, "queued reply") {
+			cur, _ := mgr.Get(snap.ID)
+			if cur.CompactCount != 0 {
+				t.Fatalf("premature compaction at ~8.6k: CompactCount=%d", cur.CompactCount)
+			}
 			return
 		}
 	}
-	t.Fatalf("queued follow-up did not finish or clear; view:\n%s", model.View().Content)
+	t.Fatalf("expected main final reply and queued reply in view:\n%s", model.View().Content)
 }

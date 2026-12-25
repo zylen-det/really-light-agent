@@ -31,6 +31,8 @@ type messageBlock struct {
 	key       string
 	kind      messageBlockKind
 	turnID    string
+	messageID string
+	attempt   int
 	text      string
 	toolID    string
 	toolName  string
@@ -92,6 +94,12 @@ func (m *Model) applyEvent(e session.Event) {
 		m.attachTurnUsage(e.TurnID)
 	case "delta", "text", "token":
 		m.appendAssistantDelta(e)
+	case "message_start":
+		m.dropOlderAttemptBlocks(e.MessageID, e.Attempt)
+	case "message_reset":
+		m.dropMessage(e.MessageID)
+	case "message_end":
+		m.finishMessage(e.MessageID, e.Status)
 	case "message":
 		m.applyMessage(e)
 	case "reasoning_start", "reasoning_delta", "reasoning_end":
@@ -102,8 +110,9 @@ func (m *Model) applyEvent(e session.Event) {
 			Tokens int64  `json:"tokens"`
 		}
 		if json.Unmarshal(e.Data, &data) == nil && data.ID != "" && data.Tokens > 0 {
-			key := "reasoning:" + turnIdentity(e) + ":" + data.ID
-			block := m.upsertBlock(key, blockReasoning, e.TurnID)
+			m.dropOlderAttemptBlocks(e.MessageID, e.Attempt)
+			key := "reasoning:" + messageScopeID(e) + ":" + data.ID
+			block := m.upsertEventBlock(key, blockReasoning, e)
 			block.reasoningTokens, block.reasoningTokensKnown = data.Tokens, true
 			m.markTranscriptDirty()
 		}
@@ -129,6 +138,12 @@ func (m *Model) applyEvent(e session.Event) {
 		if json.Unmarshal(e.Data, &result) == nil && result.PermissionID == m.pending {
 			m.pending, m.pendingName = "", ""
 		}
+		for i := range m.blocks {
+			if m.blocks[i].kind == blockTool && m.blocks[i].toolState == "ask" && (e.TurnID == "" || m.blocks[i].turnID == e.TurnID) {
+				m.blocks[i].toolState = "running"
+				m.markTranscriptDirty()
+			}
+		}
 	case "error":
 		m.appendSystemBlock(blockError, "error:"+eventIdentity(e), e.Text, e.TurnID)
 	case "status":
@@ -143,10 +158,13 @@ func (m *Model) applyEvent(e session.Event) {
 		} else {
 			m.compactCount++
 		}
-		m.appendSystemBlock(blockSystem, "summary:"+eventIdentity(e), e.Text, e.TurnID)
+		summaryText := summarizeCompactionEvent(e.Text)
+		m.appendSystemBlock(blockSystem, "summary:"+eventIdentity(e), summaryText, e.TurnID)
 	case "steer":
 		m.upsertBlock("steer:"+eventIdentity(e), blockUser, e.TurnID).text = e.Text
 		m.markTranscriptDirty()
+	case "steer_queued":
+		m.appendSystemBlock(blockSystem, "steer-queued:"+eventIdentity(e), "Steer queued for next step: "+e.Text, e.TurnID)
 	case "queue":
 		var data struct {
 			Messages []string `json:"messages"`
@@ -188,6 +206,7 @@ func (m *Model) applyEvent(e session.Event) {
 			}
 		}
 		m.active = false
+		m.activeStartedAt = time.Time{}
 		m.interrupting = false
 		m.pending, m.pendingName = "", ""
 		if e.Text == "cancelled" {
@@ -210,6 +229,7 @@ func (m *Model) applyEvent(e session.Event) {
 }
 
 func (m *Model) applyReasoningEvent(e session.Event) {
+	m.dropOlderAttemptBlocks(e.MessageID, e.Attempt)
 	var data struct {
 		ID        string    `json:"id"`
 		StartedAt time.Time `json:"startedAt"`
@@ -219,13 +239,13 @@ func (m *Model) applyReasoningEvent(e session.Event) {
 	if data.ID == "" {
 		data.ID = "default"
 	}
-	key := "reasoning:" + turnIdentity(e) + ":" + data.ID
+	key := "reasoning:" + messageScopeID(e) + ":" + data.ID
 	if e.Type == "reasoning_start" {
-		for _, idx := range m.assistantBlocks(e.TurnID) {
+		for _, idx := range m.assistantBlocksFor(e) {
 			m.blocks[idx].streaming = false
 		}
 	}
-	b := m.upsertBlock(key, blockReasoning, e.TurnID)
+	b := m.upsertEventBlock(key, blockReasoning, e)
 	switch e.Type {
 	case "reasoning_start":
 		b.streaming = true
@@ -258,12 +278,13 @@ func (m *Model) applyReasoningEvent(e session.Event) {
 }
 
 func (m *Model) applyToolInput(e session.Event) {
+	m.dropOlderAttemptBlocks(e.MessageID, e.Attempt)
 	var payload struct{ ID, Name, Input string }
 	if json.Unmarshal(e.Data, &payload) != nil {
 		return
 	}
-	key := "tool:" + turnIdentity(e) + ":" + payload.ID
-	b := m.upsertBlock(key, blockTool, e.TurnID)
+	key := "tool:" + messageScopeID(e) + ":" + payload.ID
+	b := m.upsertEventBlock(key, blockTool, e)
 	b.toolID = payload.ID
 	if payload.Name != "" {
 		b.toolName = payload.Name
@@ -281,12 +302,15 @@ func (m *Model) applyMessage(e session.Event) {
 	switch role {
 	case "user":
 		m.active = true
+		if m.activeStartedAt.IsZero() {
+			m.activeStartedAt = time.Now()
+		}
 		if m.sessionTitle == "" {
 			full := strings.Join(strings.Fields(e.Text), " ")
 			m.sessionFullTitle = full
 			m.sessionTitle = clipText(full, 30)
 		}
-		b := m.upsertBlock(messageIdentity(e, "user"), blockUser, e.TurnID)
+		b := m.upsertEventBlock(messageIdentity(e, "user"), blockUser, e)
 		if e.Timestamp != nil {
 			b.startedAt = *e.Timestamp
 		}
@@ -295,20 +319,31 @@ func (m *Model) applyMessage(e session.Event) {
 		m.markTranscriptDirty()
 	case "assistant", "":
 		defer m.attachTurnUsage(e.TurnID)
+		m.dropOlderAttemptBlocks(e.MessageID, e.Attempt)
 		var metadata struct {
 			Segment bool `json:"segment"`
 		}
 		if json.Unmarshal(e.Data, &metadata) == nil && metadata.Segment {
-			b := m.streamingAssistant(e.TurnID)
+			b := m.streamingAssistantFor(e)
+			if b == nil && e.MessageID != "" {
+				indices := m.assistantBlocksByMessageID(e.MessageID)
+				if len(indices) > 0 && m.blocks[indices[len(indices)-1]].text == e.Text {
+					for _, idx := range indices {
+						m.blocks[idx].streaming = false
+					}
+					m.markTranscriptDirty()
+					return
+				}
+			}
 			if b == nil {
-				b = m.upsertBlock("assistant:segment:"+turnIdentity(e)+":"+eventIdentity(e), blockAssistant, e.TurnID)
+				b = m.upsertEventBlock("assistant:segment:"+messageScopeID(e)+":"+eventIdentity(e), blockAssistant, e)
 			}
 			b.text, b.streaming = e.Text, false
 			m.markTranscriptDirty()
 			return
 		}
-		if e.TurnID != "" {
-			assistantBlocks := m.assistantBlocks(e.TurnID)
+		if e.MessageID != "" || e.TurnID != "" {
+			assistantBlocks := m.assistantBlocksFor(e)
 			if len(assistantBlocks) > 0 {
 				combined := strings.Builder{}
 				for _, idx := range assistantBlocks {
@@ -321,9 +356,9 @@ func (m *Model) applyMessage(e session.Event) {
 					m.markTranscriptDirty()
 					return
 				}
-				// A reconnect may have missed one or more deltas. Keep the first
-				// assistant block in place and replace the partial sequence with
-				// the durable canonical message instead of rendering both copies.
+				// A reconnect may have missed one or more deltas or a reset.
+				// Replace the partial sequence with the durable canonical
+				// message instead of rendering both copies.
 				first := assistantBlocks[0]
 				m.blocks[first].text = e.Text
 				m.blocks[first].streaming = false
@@ -334,9 +369,9 @@ func (m *Model) applyMessage(e session.Event) {
 				return
 			}
 		}
-		b := m.streamingAssistant(e.TurnID)
+		b := m.streamingAssistantFor(e)
 		if b == nil {
-			b = m.upsertBlock(messageIdentity(e, "assistant"), blockAssistant, e.TurnID)
+			b = m.upsertEventBlock(messageIdentity(e, "assistant"), blockAssistant, e)
 		}
 		// The durable message emitted at turn completion is canonical. Replacing
 		// the streamed buffer here prevents the old delta + full-message duplicate.
@@ -364,15 +399,16 @@ func (m *Model) attachTurnUsage(turnID string) {
 }
 
 func (m *Model) appendAssistantDelta(e session.Event) {
-	b := m.streamingAssistant(e.TurnID)
+	m.dropOlderAttemptBlocks(e.MessageID, e.Attempt)
+	b := m.streamingAssistantFor(e)
 	if b == nil {
-		key := "turn:" + turnIdentity(e) + ":assistant"
-		if e.TurnID == "" {
+		key := "assistant:" + messageScopeID(e)
+		if e.MessageID == "" && e.TurnID == "" {
 			key = "assistant:stream:" + idOrSeq("", e.Seq)
 		} else if idx, ok := m.blockIndex[key]; ok && idx >= 0 && idx < len(m.blocks) && !m.blocks[idx].streaming {
 			key += ":part:" + idOrSeq("", e.Seq)
 		}
-		b = m.upsertBlock(key, blockAssistant, e.TurnID)
+		b = m.upsertEventBlock(key, blockAssistant, e)
 	}
 	if !b.streaming && b.text != "" {
 		return
@@ -392,6 +428,23 @@ func (m *Model) assistantBlocks(turnID string) []int {
 	return indices
 }
 
+func (m *Model) assistantBlocksByMessageID(messageID string) []int {
+	indices := make([]int, 0, 2)
+	for i := range m.blocks {
+		if m.blocks[i].kind == blockAssistant && m.blocks[i].messageID == messageID {
+			indices = append(indices, i)
+		}
+	}
+	return indices
+}
+
+func (m *Model) assistantBlocksFor(e session.Event) []int {
+	if e.MessageID != "" {
+		return m.assistantBlocksByMessageID(e.MessageID)
+	}
+	return m.assistantBlocks(e.TurnID)
+}
+
 func (m *Model) removeBlockAt(index int) {
 	if index < 0 || index >= len(m.blocks) {
 		return
@@ -403,10 +456,87 @@ func (m *Model) removeBlockAt(index int) {
 	}
 }
 
-func (m *Model) streamingAssistant(turnID string) *messageBlock {
+func (m *Model) dropMessage(messageID string) {
+	if messageID == "" {
+		return
+	}
+	removed := false
+	for i := len(m.blocks) - 1; i >= 0; i-- {
+		if m.blocks[i].messageID == messageID {
+			m.removeBlockAt(i)
+			removed = true
+		}
+	}
+	if removed {
+		m.markTranscriptDirty()
+	}
+}
+
+func (m *Model) dropOlderAttemptBlocks(messageID string, attempt int) {
+	if messageID == "" || attempt <= 1 {
+		return
+	}
+	removed := false
+	for i := len(m.blocks) - 1; i >= 0; i-- {
+		b := m.blocks[i]
+		if b.messageID == messageID && b.attempt > 0 && b.attempt < attempt {
+			m.removeBlockAt(i)
+			removed = true
+		}
+	}
+	if removed {
+		m.markTranscriptDirty()
+	}
+}
+
+func (m *Model) finishMessage(messageID, status string) {
+	if messageID == "" {
+		return
+	}
+	changed := false
+	for i := range m.blocks {
+		b := &m.blocks[i]
+		if b.messageID != messageID {
+			continue
+		}
+		if b.streaming {
+			b.streaming = false
+			changed = true
+		}
+		if b.toolState == "running" {
+			switch b.kind {
+			case blockTool:
+				if status == string(session.StatusFailed) || status == string(session.StatusDiscarded) {
+					b.toolState = "error"
+					changed = true
+				}
+			case blockReasoning:
+				b.toolState = "done"
+				if !b.startedAt.IsZero() && b.endedAt.IsZero() {
+					b.endedAt = time.Now()
+				}
+				changed = true
+			}
+		}
+	}
+	if changed {
+		m.markTranscriptDirty()
+	}
+}
+
+func (m *Model) streamingAssistantFor(e session.Event) *messageBlock {
 	for i := len(m.blocks) - 1; i >= 0; i-- {
 		b := &m.blocks[i]
-		if b.kind == blockAssistant && b.streaming && (turnID == "" || b.turnID == turnID) {
+		if b.kind != blockAssistant || !b.streaming {
+			continue
+		}
+		if e.MessageID != "" {
+			if b.messageID == e.MessageID {
+				return b
+			}
+			continue
+		}
+		if e.TurnID == "" || b.turnID == e.TurnID {
 			return b
 		}
 	}
@@ -414,7 +544,8 @@ func (m *Model) streamingAssistant(turnID string) *messageBlock {
 }
 
 func (m *Model) applyToolStart(e session.Event) {
-	for _, idx := range m.assistantBlocks(e.TurnID) {
+	m.dropOlderAttemptBlocks(e.MessageID, e.Attempt)
+	for _, idx := range m.assistantBlocksFor(e) {
 		m.blocks[idx].streaming = false
 	}
 	id, name := toolIdentity(e)
@@ -424,8 +555,8 @@ func (m *Model) applyToolStart(e session.Event) {
 	if name == "" {
 		name = "tool"
 	}
-	key := "tool:" + turnIdentity(e) + ":" + id
-	b := m.upsertBlock(key, blockTool, e.TurnID)
+	key := "tool:" + messageScopeID(e) + ":" + id
+	b := m.upsertEventBlock(key, blockTool, e)
 	b.toolID, b.toolName, b.toolState = id, name, "running"
 	b.detail = ""
 	b.streaming = true
@@ -436,11 +567,20 @@ func (m *Model) applyToolStart(e session.Event) {
 }
 
 func (m *Model) applyToolEnd(e session.Event) {
+	m.dropOlderAttemptBlocks(e.MessageID, e.Attempt)
 	id, _ := toolIdentity(e)
 	idx := -1
 	if id != "" {
-		if found, ok := m.blockIndex["tool:"+turnIdentity(e)+":"+id]; ok {
+		if found, ok := m.blockIndex["tool:"+messageScopeID(e)+":"+id]; ok {
 			idx = found
+		}
+	}
+	if idx < 0 && id != "" {
+		for i := len(m.blocks) - 1; i >= 0; i-- {
+			if m.blocks[i].kind == blockTool && m.blocks[i].toolID == id && (e.TurnID == "" || m.blocks[i].turnID == e.TurnID) {
+				idx = i
+				break
+			}
 		}
 	}
 	if idx < 0 {
@@ -453,17 +593,17 @@ func (m *Model) applyToolEnd(e session.Event) {
 	}
 	if idx < 0 {
 		id = idOrSeq(id, e.Seq)
-		if found, ok := m.blockIndex["tool:"+turnIdentity(e)+":"+id]; ok {
+		if found, ok := m.blockIndex["tool:"+messageScopeID(e)+":"+id]; ok {
 			idx = found
 		}
 	}
 	if idx < 0 {
-		b := m.upsertBlock("tool:"+turnIdentity(e)+":"+idOrSeq(id, e.Seq), blockTool, e.TurnID)
+		b := m.upsertEventBlock("tool:"+messageScopeID(e)+":"+idOrSeq(id, e.Seq), blockTool, e)
 		b.toolName = strings.TrimSpace(e.Text)
 		idx = len(m.blocks) - 1
 	}
 	b := &m.blocks[idx]
-	b.toolState = "done"
+	b.toolState = toolEndState(e.Data)
 	b.streaming = false
 	if e.Timestamp != nil {
 		b.endedAt = *e.Timestamp
@@ -508,6 +648,13 @@ func (m *Model) applyPermission(e session.Event) {
 	if m.pendingName == "" {
 		m.pendingName = p.Tool
 	}
+	for i := len(m.blocks) - 1; i >= 0; i-- {
+		if m.blocks[i].kind == blockTool && m.blocks[i].toolState == "running" && (e.TurnID == "" || m.blocks[i].turnID == e.TurnID) {
+			m.blocks[i].toolState = "ask"
+			m.markTranscriptDirty()
+			break
+		}
+	}
 }
 
 func (m *Model) appendSystemBlock(kind messageBlockKind, key, text, turnID string) {
@@ -526,7 +673,7 @@ func (m *Model) recordError(err error) {
 	}
 	m.err = err
 	m.errorSequence++
-	m.appendSystemBlock(blockError, fmt.Sprintf("local-error:%d", m.errorSequence), err.Error(), "")
+	m.appendSystemBlock(blockError, fmt.Sprintf("local-error:%d", m.errorSequence), humanError(err), "")
 }
 
 func (m *Model) finishTurn(turnID, status string) {
@@ -555,6 +702,17 @@ func (m *Model) finishTurn(turnID, status string) {
 		}
 	}
 	m.markTranscriptDirty()
+}
+
+func (m *Model) upsertEventBlock(key string, kind messageBlockKind, e session.Event) *messageBlock {
+	b := m.upsertBlock(key, kind, e.TurnID)
+	if e.MessageID != "" {
+		b.messageID = e.MessageID
+	}
+	if e.Attempt > 0 {
+		b.attempt = e.Attempt
+	}
+	return b
 }
 
 func (m *Model) upsertBlock(key string, kind messageBlockKind, turnID string) *messageBlock {
@@ -623,10 +781,20 @@ func eventIdentity(e session.Event) string {
 }
 
 func messageIdentity(e session.Event, role string) string {
+	if e.MessageID != "" {
+		return role + ":" + e.MessageID
+	}
 	if e.TurnID != "" {
 		return "turn:" + e.TurnID + ":" + role
 	}
 	return role + ":" + eventIdentity(e)
+}
+
+func messageScopeID(e session.Event) string {
+	if e.MessageID != "" {
+		return e.MessageID
+	}
+	return turnIdentity(e)
 }
 
 func turnIdentity(e session.Event) string {
@@ -670,6 +838,50 @@ func toolIdentity(e session.Event) (id, name string) {
 		name = payload.Data.ToolName
 	}
 	return id, name
+}
+
+func summarizeCompactionEvent(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return "Context compacted"
+	}
+	if strings.HasPrefix(trimmed, "[context-summary") {
+		if idx := strings.Index(trimmed, "]"); idx >= 0 {
+			trimmed = strings.TrimSpace(trimmed[idx+1:])
+		}
+	}
+	firstLine := trimmed
+	if nl := strings.IndexByte(firstLine, '\n'); nl >= 0 {
+		firstLine = firstLine[:nl]
+	}
+	firstLine = strings.TrimSpace(strings.TrimLeft(firstLine, "# "))
+	if firstLine == "" || strings.EqualFold(firstLine, "Current State") {
+		return "Context compacted"
+	}
+	return "Context compacted · " + clipText(firstLine, 60)
+}
+
+func toolEndState(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return "done"
+	}
+	var envelope struct {
+		Data struct {
+			Result struct {
+				Type string `json:"type"`
+				Data struct {
+					Error string `json:"error"`
+				} `json:"data"`
+			} `json:"result"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(raw, &envelope) == nil && envelope.Data.Result.Type == "error" {
+		if strings.Contains(strings.ToLower(envelope.Data.Result.Data.Error), "permission denied") {
+			return "denied"
+		}
+		return "error"
+	}
+	return "done"
 }
 
 func toolDetail(raw json.RawMessage) string {
@@ -721,12 +933,35 @@ func renderToolGroupHeader(blocks []messageBlock, expanded bool, width int) []st
 			buckets = append(buckets, bucket{label: label, count: 1})
 		}
 		switch b.toolState {
+		case "ask":
+			state = "ask"
 		case "running":
-			state = "running"
-		case "error", "cancelled", "incomplete":
-			if state != "running" {
+			if state != "ask" {
+				state = "running"
+			}
+		case "denied", "error", "cancelled", "incomplete":
+			if state != "running" && state != "ask" {
 				state = b.toolState
 			}
+		}
+	}
+	var earliest, latest time.Time
+	for _, b := range blocks {
+		if !b.startedAt.IsZero() && (earliest.IsZero() || b.startedAt.Before(earliest)) {
+			earliest = b.startedAt
+		}
+		if !b.endedAt.IsZero() && (latest.IsZero() || b.endedAt.After(latest)) {
+			latest = b.endedAt
+		}
+	}
+	right := state
+	if !earliest.IsZero() {
+		end := latest
+		if state == "running" || state == "ask" {
+			end = time.Now()
+		}
+		if !end.IsZero() && !end.Before(earliest) {
+			right += " · " + formatMessageDuration(end.Sub(earliest))
 		}
 	}
 	parts := make([]string, 0, len(buckets))
@@ -742,12 +977,12 @@ func renderToolGroupHeader(blocks []messageBlock, expanded bool, width int) []st
 		width = 16
 	}
 	headerWidth := width
-	if runewidth.StringWidth(state)+1 < width {
-		headerWidth -= runewidth.StringWidth(state) + 1
+	if runewidth.StringWidth(right)+1 < width {
+		headerWidth -= runewidth.StringWidth(right) + 1
 	}
 	left := clipText(header, headerWidth)
-	gap := maxInt(1, width-runewidth.StringWidth(left)-runewidth.StringWidth(state))
-	line := mutedStyle.Render(left) + strings.Repeat(" ", gap) + mutedStyle.Render(state)
+	gap := maxInt(1, width-runewidth.StringWidth(left)-runewidth.StringWidth(right))
+	line := mutedStyle.Render(left) + strings.Repeat(" ", gap) + mutedStyle.Render(right)
 	return []string{line}
 }
 
@@ -945,6 +1180,11 @@ func renderUserBlock(text string, width int) []string {
 	lines := wrapMarkdownText(text, width-6)
 	if len(lines) == 0 {
 		lines = []string{""}
+	}
+	const maxUserDisplayLines = 12
+	if len(lines) > maxUserDisplayLines {
+		omitted := len(lines) - maxUserDisplayLines
+		lines = append(append([]string(nil), lines[:maxUserDisplayLines]...), fmt.Sprintf("… (+%d more lines, %d chars total)", omitted, len([]rune(text))))
 	}
 	out := make([]string, 0, len(lines)+2)
 	out = append(out, fillStyledLine(userBlockStyle, "", width))
@@ -1244,14 +1484,20 @@ func toolResultDetail(detail string) string {
 }
 
 func renderSystemBlock(label, text string, width int, style lipgloss.Style) []string {
-	lines := wrapMarkdownText(text, width-4)
+	prefix := "  "
+	if label != "" {
+		prefix = "· " + label + "  "
+	}
+	wrapWidth := maxInt(8, width-lipgloss.Width(prefix))
+	lines := wrapMarkdownText(text, wrapWidth)
 	out := make([]string, 0, len(lines))
+	indent := strings.Repeat(" ", lipgloss.Width(prefix))
 	for i, line := range lines {
-		prefix := "  "
-		if i == 0 && label != "" {
-			prefix = "· " + label + "  "
+		p := indent
+		if i == 0 {
+			p = prefix
 		}
-		out = append(out, style.Render(prefix+line))
+		out = append(out, style.Render(p+line))
 	}
 	return out
 }
