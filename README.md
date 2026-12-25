@@ -8,7 +8,7 @@ A **Really Light Agent** with built-in browser control, web search, and MCP supp
 
 Light by design: **322 MiB** total PSS for 20 idle frontends (including the shared daemon) and **755 tokens** for a `"hello"` request. See [Lightness benchmark](#lightness-benchmark), the [full 2026-12-25 report](.benchmark/lightness-2026-12-25.md), and earlier [Linux](.benchmark/codex-vs-rla-linux.md) and [Windows](.benchmark/codex-vs-rla-windows.md) benchmarks.
 
-![rla command palette](artifacts/tui/current-commands.png)
+![rla session](artifacts/tui/session.png)
 
 ## Lightness benchmark
 
