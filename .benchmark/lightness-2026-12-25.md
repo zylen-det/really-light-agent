@@ -12,9 +12,8 @@ Measured **2026-12-23 to 2026-12-25** on a single Linux machine, comparing defau
 | **opencode** `v2.4.3` | 2,234 MiB | 6.9x | 7,485 | 9.9x | 7.6% | 20 TUIs + shared background server (285.7 MiB) |
 | **pi** `1.7.0` | 1,394 MiB | 4.3x | 1,274 | 1.7x | 0.0% | One full process per window, no shared backend |
 | **Codex** `0.179.0` | 1,376 MiB (range 1,372–1,380) | 4.3x | 6,667 | 8.8x | — | Default shared app-server + heavy frontends |
-| **Crush** `v0.104.0` | 727 MiB (range 726–728) | 2.3x | not measured | — | 9.6% | Default one full process per window |
+| **Crush** `v0.104.0` | 727 MiB (range 726–728) | 2.3x | 14,981 | 19.8x | 9.6% | Default one full process per window |
 | **rla** `v0.4.0` | 322 MiB (avg of 318.3 / 326.3) | 1x | 755 | 1x | 0.0% | One shared daemon (~26 MiB) + thin frontends (13–17 MiB each) |
-| **jcode** `v1.11.7` | 239 MiB | 0.74x | not directly comparable (671 core prompt only, excl. tools) | — | — | One shared daemon + thin frontends |
 
 ## Methodology
 
@@ -28,7 +27,7 @@ Measured **2026-12-23 to 2026-12-25** on a single Linux machine, comparing defau
 
 ### "hello" Request Tokens
 
-- **Capture**: Typed `hello` in the real TUI and intercepted the actual outgoing HTTP request sent to a local fake endpoint.
+- **Capture**: Sent `hello` in the real TUI (`crush run "hello"` for Crush) and intercepted the actual outgoing HTTP request sent to a local fake endpoint.
 - **Counting**: Counted system prompt + tool definitions + messages using `tiktoken` `o200k_base`. Note that `o200k_base` is not Claude's own tokenizer; it is used as a uniform yardstick across all agents.
 
 #### Token Breakdowns
@@ -38,8 +37,7 @@ Measured **2026-12-23 to 2026-12-25** on a single Linux machine, comparing defau
 - **Codex (`0.179.0`) — 6,667 tokens**: includes `939` tokens of skills injection partly from the tester's own skills directory, so a completely clean machine would measure somewhat lower.
 - **pi (`1.7.0`) — 1,274 tokens**: system `559` + tools `714` + message `1`.
 - **rla (`v0.4.0`) — 755 tokens** (measured 2026-12-23): system `0` + tools `754` + message `1`.
-- **jcode (`v1.11.7`) — not directly comparable**: core prompt only is `671` tokens, excluding tool definitions.
-- **Crush (`v0.104.0`)**: hello tokens not measured.
+- **Crush (`v0.104.0`) — 14,981 tokens** (two runs: 14,981 / 14,980): developer system prompt `4,923` + tools `9,979` (30 tools; largest: `bash` 2,292, `question` 1,525, `agent_dispatch` 1,163) + messages `79` (todo reminder 77 + hello 2). Captured via `crush run "hello"` in an empty directory with isolated config and a local fake OpenAI endpoint (`POST /v1/responses`); a separate 131-token title-generation request is excluded, same as opencode's title request.
 
 ## Caveats & Per-Agent Notes
 
@@ -49,7 +47,6 @@ Measured **2026-12-23 to 2026-12-25** on a single Linux machine, comparing defau
 - **Codex**: Default configuration uses a shared app-server, but each frontend remains heavy. As noted above, the `6,667` hello token count includes `939` tokens from skills injection partly sourced from the tester's own skills directory.
 - **Crush**: Measured in default per-window mode, not its optional server mode. Idle CPU (`9.6%`) is from its own run.
 - **rla**: The `322 MiB` figure is the average of two isolated runs (`318.3 MiB` and `326.3 MiB`) with no provider configured. A separate run using the tester's real configuration measured `287.3 MiB`, giving an observed range of roughly `287–326 MiB` across configs; `322 MiB` is reported as the conservative isolated-config figure.
-- **jcode**: Uses the same shared-daemon + thin-frontend architecture and measured lighter than `rla` (`239 MiB`, `0.74x`). Its semantic-memory embedding feature is reported to add roughly `140 MB` when enabled (published figures often disable it or list it separately); `239 MiB` is the as-measured figure without that extra load accounted separately.
 
 ## Related Benchmarks
 
