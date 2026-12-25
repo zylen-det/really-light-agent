@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"charm.land/catwalk/v3/pkg/embedded"
@@ -1031,6 +1032,25 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 		msgSeqs = append([]uint64{0}, msgSeqs...)
 	}
 	compaction.initialSeqs = msgSeqs
+	var (
+		retryAttempt atomic.Int64
+		stepIndex    atomic.Int64
+		onRetryReset func() []string
+	)
+	resetRetryAttempt := func() {
+		retryAttempt.Store(0)
+	}
+	onRetry := func(err *fantasy.ProviderError, delay time.Duration) {
+		retryNum := int(retryAttempt.Add(1))
+		var peTools []string
+		if onRetryReset != nil {
+			peTools = onRetryReset()
+		}
+		curStep := int(stepIndex.Load())
+		newAttempt := retryNum + 1
+		emit(messageResetEvent(curStep, newAttempt, fantasy.DefaultRetryOptions().MaxRetries, err, delay, peTools))
+		emit(retryStatusEvent(curStep, retryNum, newAttempt, fantasy.DefaultRetryOptions().MaxRetries, err, delay))
+	}
 	if r.tools != nil {
 		if req.Warn == nil {
 			req.Warn = func(msg string) {
@@ -1041,10 +1061,116 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 		if e != nil {
 			return e
 		}
-		agent := fantasy.NewAgent(lm, fantasy.WithTools(ts...))
-		return sanitizeProviderError(provider, modelName, r.stream(ctx, agent, proto, req, msgs, compaction, contextMax, policy, providerOptions, revisions, discoverContext, emit))
+		agent := fantasy.NewAgent(lm, fantasy.WithTools(ts...), fantasy.WithOnRetry(onRetry))
+		return sanitizeProviderError(provider, modelName, r.stream(ctx, agent, proto, req, msgs, compaction, contextMax, policy, providerOptions, revisions, discoverContext, &stepIndex, &retryAttempt, resetRetryAttempt, &onRetryReset, emit))
 	}
-	return sanitizeProviderError(provider, modelName, r.stream(ctx, fantasy.NewAgent(lm), proto, req, msgs, compaction, contextMax, policy, providerOptions, revisions, discoverContext, emit))
+	return sanitizeProviderError(provider, modelName, r.stream(ctx, fantasy.NewAgent(lm, fantasy.WithOnRetry(onRetry)), proto, req, msgs, compaction, contextMax, policy, providerOptions, revisions, discoverContext, &stepIndex, &retryAttempt, resetRetryAttempt, &onRetryReset, emit))
+}
+
+func messageResetEvent(stepIdx, newAttempt, maxRetries int, err *fantasy.ProviderError, delay time.Duration, providerExecutedTools []string) session.Event {
+	reason, statusCode := retryReason(err)
+	payload := map[string]any{
+		"stepIndex":  stepIdx,
+		"attempt":    newAttempt,
+		"maxRetries": maxRetries,
+		"delayMs":    delay.Milliseconds(),
+		"reason":     reason,
+	}
+	if statusCode > 0 {
+		payload["statusCode"] = statusCode
+	}
+	if len(providerExecutedTools) > 0 {
+		payload["providerExecutedTools"] = providerExecutedTools
+	}
+	return session.Event{
+		Type:      "message_reset",
+		MessageID: fmt.Sprintf("s%d", stepIdx),
+		Attempt:   newAttempt,
+		Status:    string(session.StatusRetrying),
+		Data:      mustJSON(payload),
+	}
+}
+
+func retryStatusEvent(stepIdx, retryNum, newAttempt, maxRetries int, err *fantasy.ProviderError, delay time.Duration) session.Event {
+	reason, statusCode := retryReason(err)
+	text := fmt.Sprintf("%s: retrying in %s (attempt %d/%d)…", reason, formatRetryDuration(delay), retryNum, maxRetries)
+	payload := map[string]any{
+		"kind":       "retry",
+		"attempt":    retryNum,
+		"maxRetries": maxRetries,
+		"delayMs":    delay.Milliseconds(),
+		"reason":     reason,
+	}
+	if statusCode > 0 {
+		payload["statusCode"] = statusCode
+	}
+	return session.Event{
+		Type:      "status",
+		MessageID: fmt.Sprintf("s%d", stepIdx),
+		Attempt:   newAttempt,
+		Text:      text,
+		Data:      mustJSON(payload),
+	}
+}
+
+func retryReason(pe *fantasy.ProviderError) (string, int) {
+	if pe == nil {
+		return "Network error", 0
+	}
+	switch pe.StatusCode {
+	case http.StatusTooManyRequests:
+		return "Rate limited (429)", pe.StatusCode
+	case http.StatusRequestTimeout:
+		return "Request timeout (408)", pe.StatusCode
+	case http.StatusConflict:
+		return "Conflict (409)", pe.StatusCode
+	case 529:
+		return "Overloaded (529)", pe.StatusCode
+	}
+	if pe.StatusCode >= http.StatusInternalServerError {
+		return fmt.Sprintf("Server error (%d)", pe.StatusCode), pe.StatusCode
+	}
+	if pe.ErrorType == "rate_limit_error" {
+		return "Rate limited", pe.StatusCode
+	}
+	if pe.ErrorType == "overloaded_error" {
+		return "Provider overloaded", pe.StatusCode
+	}
+	if msg := sanitizeRetryReason(pe.Message); msg != "" {
+		return msg, pe.StatusCode
+	}
+	return "Transient provider error", pe.StatusCode
+}
+
+func sanitizeRetryReason(msg string) string {
+	msg = goStructDumpRe.ReplaceAllString(msg, "")
+	msg = goPtrRe.ReplaceAllString(msg, "")
+	msg = strings.Join(strings.Fields(msg), " ")
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return ""
+	}
+	const maxLen = 80
+	if len(msg) > maxLen {
+		return strings.TrimSpace(msg[:maxLen-1]) + "…"
+	}
+	return msg
+}
+
+func formatRetryDuration(d time.Duration) string {
+	if d <= 0 {
+		return "0s"
+	}
+	if d < time.Second {
+		return fmt.Sprintf("%dms", d.Milliseconds())
+	}
+	if d < time.Minute {
+		if d%time.Second == 0 {
+			return fmt.Sprintf("%ds", int(d/time.Second))
+		}
+		return fmt.Sprintf("%.1fs", d.Seconds())
+	}
+	return d.Round(time.Second).String()
 }
 
 var (
@@ -1236,13 +1362,18 @@ func markAnthropicPromptCache(msgs []fantasy.Message) []fantasy.Message {
 	return out
 }
 
-func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, proto string, req session.Request, msgs []fantasy.Message, compaction *compactor, contextMax int64, policy prunePolicy, providerOptions fantasy.ProviderOptions, revisions *revisionState, discoverContext func() int64, emit func(session.Event)) error {
+func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, proto string, req session.Request, msgs []fantasy.Message, compaction *compactor, contextMax int64, policy prunePolicy, providerOptions fantasy.ProviderOptions, revisions *revisionState, discoverContext func() int64, stepIndex, retryAttempt *atomic.Int64, resetRetryAttempt func(), onRetryReset *func() []string, emit func(session.Event)) error {
 	var mu sync.Mutex
 	var metricMu sync.Mutex
 	started := time.Now()
 	var first time.Time
 	var steerHistory []fantasy.Message
 	providerUsage := false
+	stepOpen := false
+	expectedToolCalls := 0
+	seenToolCalls := 0
+	summarySeq := 0
+	var providerExecutedTools []string
 	type reasoningPart struct {
 		id, text string
 		started  time.Time
@@ -1250,17 +1381,44 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, proto string, 
 	reasoningParts := make(map[string]*reasoningPart)
 	reasoningSeq := 0
 	var stepReasoningIDs []string
+	emitStep := func(ev session.Event) {
+		if ev.MessageID == "" {
+			ev.MessageID = fmt.Sprintf("s%d", stepIndex.Load())
+		}
+		if ev.Attempt == 0 {
+			ev.Attempt = int(retryAttempt.Load()) + 1
+		}
+		emit(ev)
+	}
+	if onRetryReset != nil {
+		*onRetryReset = func() []string {
+			reasoningParts = make(map[string]*reasoningPart)
+			reasoningSeq = 0
+			stepReasoningIDs = nil
+			mu.Lock()
+			expectedToolCalls = 0
+			seenToolCalls = 0
+			peTools := append([]string(nil), providerExecutedTools...)
+			providerExecutedTools = nil
+			mu.Unlock()
+			metricMu.Lock()
+			started = time.Now()
+			first = time.Time{}
+			metricMu.Unlock()
+			return peTools
+		}
+	}
 	startReasoning := func(id string) *reasoningPart {
 		reasoningSeq++
 		part := &reasoningPart{id: fmt.Sprint(reasoningSeq), started: time.Now().UTC()}
 		reasoningParts[id] = part
 		stepReasoningIDs = append(stepReasoningIDs, part.id)
-		emit(session.Event{Type: "reasoning_start", Timestamp: &part.started, Data: raw(map[string]string{"id": part.id})})
+		emitStep(session.Event{Type: "reasoning_start", Timestamp: &part.started, Data: raw(map[string]string{"id": part.id})})
 		return part
 	}
 	finishReasoning := func(part *reasoningPart) {
 		ended := time.Now().UTC()
-		emit(session.Event{Type: "reasoning_end", Text: part.text, Timestamp: &ended, Data: mustJSON(map[string]any{"id": part.id, "startedAt": part.started, "endedAt": ended})})
+		emitStep(session.Event{Type: "reasoning_end", Text: part.text, Timestamp: &ended, Data: mustJSON(map[string]any{"id": part.id, "startedAt": part.started, "endedAt": ended})})
 	}
 	steers := func() []fantasy.Message {
 		if req.DrainSteer == nil {
@@ -1283,6 +1441,11 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, proto string, 
 		Messages:        msgs,
 		ProviderOptions: providerOptions,
 		OnChunk: func(part fantasy.StreamPart) error {
+			if part.Type == fantasy.StreamPartTypeToolCall {
+				mu.Lock()
+				expectedToolCalls++
+				mu.Unlock()
+			}
 			if part.Usage.InputTokens > 0 || part.Usage.OutputTokens > 0 || part.Usage.TotalTokens > 0 || part.Usage.ReasoningTokens > 0 || part.Usage.CacheReadTokens > 0 || part.Usage.CacheCreationTokens > 0 {
 				metricMu.Lock()
 				providerUsage = true
@@ -1296,14 +1459,14 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, proto string, 
 				first = time.Now()
 			}
 			metricMu.Unlock()
-			emit(session.Event{Type: "delta", Text: text})
+			emitStep(session.Event{Type: "delta", Text: text})
 			return nil
 		},
 		OnReasoningStart: func(id string, initial fantasy.ReasoningContent) error {
 			part := startReasoning(id)
 			if initial.Text != "" {
 				part.text = initial.Text
-				emit(session.Event{Type: "reasoning_delta", Text: initial.Text, Data: raw(map[string]string{"id": part.id})})
+				emitStep(session.Event{Type: "reasoning_delta", Text: initial.Text, Data: raw(map[string]string{"id": part.id})})
 			}
 			return nil
 		},
@@ -1313,7 +1476,7 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, proto string, 
 				part = startReasoning(id)
 			}
 			part.text += text
-			emit(session.Event{Type: "reasoning_delta", Text: text, Data: raw(map[string]string{"id": part.id})})
+			emitStep(session.Event{Type: "reasoning_delta", Text: text, Data: raw(map[string]string{"id": part.id})})
 			return nil
 		},
 		OnReasoningEnd: func(id string, reasoning fantasy.ReasoningContent) error {
@@ -1327,18 +1490,38 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, proto string, 
 			return nil
 		},
 		OnToolInputStart: func(id, name string) error {
-			emit(session.Event{Type: "tool_start", Text: name, Data: raw(map[string]string{"id": id, "name": name})})
+			emitStep(session.Event{Type: "tool_start", Text: name, Data: raw(map[string]string{"id": id, "name": name})})
 			return nil
 		},
 		OnToolCall: func(call fantasy.ToolCallContent) error {
-			emit(session.Event{Type: "tool_input", Data: raw(map[string]string{"id": call.ToolCallID, "name": call.ToolName, "input": call.Input})})
+			emitStep(session.Event{Type: "tool_input", Data: raw(map[string]string{"id": call.ToolCallID, "name": call.ToolName, "input": call.Input})})
+			mu.Lock()
+			seenToolCalls++
+			closeNow := stepOpen && seenToolCalls >= expectedToolCalls
+			if closeNow {
+				stepOpen = false
+			}
+			mu.Unlock()
+			if closeNow {
+				curStep := int(stepIndex.Load())
+				emitStep(session.Event{
+					Type:   "message_end",
+					Status: string(session.StatusComplete),
+					Data:   mustJSON(map[string]any{"stepIndex": curStep}),
+				})
+			}
 			return nil
 		},
 		OnToolResult: func(v fantasy.ToolResultContent) error {
-			emit(session.Event{Type: "tool_end", Data: mustJSON(v)})
+			if v.ProviderExecuted {
+				mu.Lock()
+				providerExecutedTools = append(providerExecutedTools, v.ToolCallID)
+				mu.Unlock()
+			}
+			emitStep(session.Event{Type: "tool_end", Data: mustJSON(v)})
 			return nil
 		},
-		OnStreamFinish: func(u fantasy.Usage, _ fantasy.FinishReason, _ fantasy.ProviderMetadata) error {
+		OnStreamFinish: func(u fantasy.Usage, finishReason fantasy.FinishReason, _ fantasy.ProviderMetadata) error {
 			if contextMax == 0 && discoverContext != nil {
 				contextMax = discoverContext()
 				discoverContext = nil
@@ -1358,43 +1541,84 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, proto string, 
 			metricMu.Lock()
 			known := providerUsage
 			metricMu.Unlock()
+			abnormalFinish := finishReason == fantasy.FinishReasonLength ||
+				finishReason == fantasy.FinishReasonError ||
+				finishReason == fantasy.FinishReasonContentFilter ||
+				finishReason == fantasy.FinishReasonUnknown
 			mu.Lock()
 			policy.cache.LastRequest = time.Now()
 			compaction.lastUsed = u.InputTokens + u.CacheReadTokens + u.CacheCreationTokens
-			pending := compaction.pendingSummary
-			compaction.pendingSummary = nil
-			mu.Unlock()
-			if pending != nil {
-				emit(*pending)
+			closeNow := stepOpen && (expectedToolCalls == 0 || abnormalFinish)
+			if closeNow {
+				stepOpen = false
 			}
-			emit(session.Event{Type: "usage", Data: mustJSON(Usage{Input: u.InputTokens, Output: u.OutputTokens, Total: u.TotalTokens, Reasoning: u.ReasoningTokens, CacheRead: u.CacheReadTokens, CacheWrite: u.CacheCreationTokens, TTFTMS: f.Sub(s).Milliseconds(), TPS: tps, ContextUsed: u.InputTokens + u.CacheReadTokens + u.CacheCreationTokens, ContextMax: contextMax, InputKnown: known && (u.InputTokens > 0 || u.CacheReadTokens > 0 || u.CacheCreationTokens > 0), OutputKnown: known && u.OutputTokens > 0, ReasoningKnown: known && u.ReasoningTokens > 0, CacheKnown: known && (u.CacheReadTokens > 0 || u.CacheCreationTokens > 0)})})
+			mu.Unlock()
+			emitStep(session.Event{Type: "usage", Data: mustJSON(Usage{Input: u.InputTokens, Output: u.OutputTokens, Total: u.TotalTokens, Reasoning: u.ReasoningTokens, CacheRead: u.CacheReadTokens, CacheWrite: u.CacheCreationTokens, TTFTMS: f.Sub(s).Milliseconds(), TPS: tps, ContextUsed: u.InputTokens + u.CacheReadTokens + u.CacheCreationTokens, ContextMax: contextMax, InputKnown: known && (u.InputTokens > 0 || u.CacheReadTokens > 0 || u.CacheCreationTokens > 0), OutputKnown: known && u.OutputTokens > 0, ReasoningKnown: known && u.ReasoningTokens > 0, CacheKnown: known && (u.CacheReadTokens > 0 || u.CacheCreationTokens > 0)})})
 			if u.ReasoningTokens > 0 && len(stepReasoningIDs) == 1 {
-				emit(session.Event{Type: "reasoning_usage", Data: mustJSON(map[string]any{"id": stepReasoningIDs[0], "tokens": u.ReasoningTokens})})
+				emitStep(session.Event{Type: "reasoning_usage", Data: mustJSON(map[string]any{"id": stepReasoningIDs[0], "tokens": u.ReasoningTokens})})
+			}
+			if closeNow {
+				curStep := int(stepIndex.Load())
+				emitStep(session.Event{
+					Type:   "message_end",
+					Status: string(session.StatusComplete),
+					Data:   mustJSON(map[string]any{"stepIndex": curStep, "finishReason": string(finishReason)}),
+				})
 			}
 			return nil
 		},
-		OnStepStart: func(int) error {
+		OnStepStart: func(stepNumber int) error {
+			stepIndex.Store(int64(stepNumber))
+			if resetRetryAttempt != nil {
+				resetRetryAttempt()
+			}
+			mu.Lock()
+			stepOpen = true
+			expectedToolCalls = 0
+			seenToolCalls = 0
+			providerExecutedTools = nil
+			mu.Unlock()
 			stepReasoningIDs = nil
+			reasoningParts = make(map[string]*reasoningPart)
+			reasoningSeq = 0
 			metricMu.Lock()
 			started = time.Now()
 			first = time.Time{}
 			metricMu.Unlock()
+			emitStep(session.Event{
+				Type:   "message_start",
+				Status: string(session.StatusStreaming),
+				Data:   mustJSON(map[string]any{"stepIndex": stepNumber}),
+			})
 			return nil
 		},
 		PrepareStep: func(stepCtx context.Context, in fantasy.PrepareStepFunctionOptions) (context.Context, fantasy.PrepareStepResult, error) {
 			mu.Lock()
-			defer mu.Unlock()
 			steerMessages := steers()
 			compaction.window = contextMax
 			view, err := compaction.prepare(stepCtx, in.Model, in.Messages, steerMessages, policy, emit)
 			if err != nil {
+				mu.Unlock()
 				return stepCtx, fantasy.PrepareStepResult{}, err
+			}
+			var summaryToEmit *session.Event
+			if compaction.pendingSummary != nil {
+				summary := *compaction.pendingSummary
+				compaction.pendingSummary = nil
+				summarySeq++
+				summary.MessageID = fmt.Sprintf("summary:%d", summarySeq)
+				summary.Status = string(session.StatusComplete)
+				summaryToEmit = &summary
 			}
 			in.Messages = view
 			if proto == "anthropic" {
 				in.Messages = markAnthropicPromptCache(in.Messages)
 			}
 			revisions.Set(in.Messages)
+			mu.Unlock()
+			if summaryToEmit != nil {
+				emit(*summaryToEmit)
+			}
 			return stepCtx, fantasy.PrepareStepResult{Model: in.Model, Messages: in.Messages}, nil
 		},
 	})
@@ -1403,6 +1627,18 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, proto string, 
 	}
 	if err != nil {
 		return err
+	}
+	mu.Lock()
+	stillOpen := stepOpen
+	stepOpen = false
+	mu.Unlock()
+	if stillOpen {
+		curStep := int(stepIndex.Load())
+		emitStep(session.Event{
+			Type:   "message_end",
+			Status: string(session.StatusComplete),
+			Data:   mustJSON(map[string]any{"stepIndex": curStep}),
+		})
 	}
 	_ = result
 	return nil
