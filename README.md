@@ -2,9 +2,9 @@
 
 A **Really Light Agent** with built-in browser control, web search, and MCP support.
 
-Runtime as light as Codex. See the [Linux](.benchmark/codex-vs-rla-linux.md) and [Windows](.benchmark/codex-vs-rla-windows.md) benchmarks.
+Runtime as light as Codex. See the [Linux](.benchmark/codex-vs-rla-linux.md) (2026-12-24 default-vs-default, 20 idle frontends, 60s settle, PSS including backend: `rla` 371 MiB vs Codex shared daemon 1,372–1,380 MiB) and [Windows](.benchmark/codex-vs-rla-windows.md) benchmarks.
 
-Context as lean as Pi. A simple "hello" costs about 500 tokens.
+Context as lean as Pi. A simple `"hello"` costs about 500 tokens (measured on the minimal built-in system + tool prompt without extra context files; actual usage varies by model and provider).
 
 ![rla command palette](artifacts/tui/current-commands.png)
 
@@ -18,11 +18,11 @@ curl -fsSL https://github.com/zylen-det/really-light-agent/releases/latest/downl
 
 ### Windows (x86-64)
 
-Download `rla-windows-amd64.exe` from the [latest release](https://github.com/zylen-det/really-light-agent/releases/latest).
+Download `rla-windows-amd64.exe` from the [latest release](https://github.com/zylen-det/really-light-agent/releases/latest), optionally rename it to `rla.exe`, and add its directory to your user `PATH` environment variable so you can run `rla` from any terminal.
 
 ### Build from source
 
-Requires Go (matching [go.mod](go.mod)):
+Requires Go (matching [go.mod](go.mod)). To embed the Web UI into the binary, also install [Bun](https://bun.sh):
 
 ```sh
 git clone https://github.com/zylen-det/really-light-agent.git
@@ -30,7 +30,15 @@ cd really-light-agent
 go build ./cmd/rla
 ```
 
-Run `rla` to start the TUI and a local daemon automatically. Use `/connect` to set up a model provider.
+To build with the embedded Web UI (matching release binaries):
+
+```sh
+cd webui && bun install && bun run build && cd ..
+cp -r webui/dist cmd/rla/webui_dist
+go build -tags webui ./cmd/rla
+```
+
+Run `rla` to start the TUI and a local daemon automatically. Use `/connect` to set up a model provider (or log in with `codex login` to use `codex/default` with your Codex CLI quota).
 
 ## Why another agent?
 
@@ -42,7 +50,8 @@ Run `rla` to start the TUI and a local daemon automatically. Use `/connect` to s
 
 - **History navigation** — Jump with `/jumpto`, or press `Esc` to browse and search with Vim keybindings.
 - **Providers** — [Fantasy](https://github.com/charmbracelet/fantasy) providers, native Codex, and OpenAI-compatible endpoints including `llama.cpp`.
-- **Integrations** — [Web UI](webui/README.md) and [Herdr](https://github.com/herdrdev/herdr) support.
+- **Integrations** — [Web UI](webui/README.md) (embedded in release binaries built with `-tags webui` and served by `rla --serve`, or run via `cd webui && bun run dev`) and [Herdr](https://github.com/herdrdev/herdr) support.
+  - Web UI supports `/fork`, `/compact`, `/model [id]`, `/mcp`, `/skill`, `/connect`, `/new`, and `/help`. TUI-only commands currently include `/tree`, `/jumpto`, `/btw`, `/steer`, `/queue`, `/theme`, and `/clear`.
 
 ## Architecture
 
@@ -122,13 +131,17 @@ Use `/mcp connect` to add tools from an MCP server.
 | --- | --- |
 | `/new` | Start a fresh session |
 | `/resume` | Resume another session |
-| `/fork [LEAF]` | Create a separate session from the active branch or selected leaf |
+| `/fork [LEAF]` | Branch the current session (from the active branch or selected leaf) |
+| `/btw <question>` | Ask a side question with current context |
+| `/steer <message>` | Redirect the active turn at the next step |
+| `/queue <message\|clear>` | Queue a follow-up message after this turn (or clear queued messages) |
 | `/tree` | Browse history nodes and select an active branch |
 | `/jumpto` | Jump directly to a history position |
 | `/model` | Change the active model |
 | `/reasoning` | Change reasoning effort |
 | `/permission` | Choose `ask` or `yolo` |
 | `/compact` | Toggle compaction for the next turn |
+| `/image <path>` | Attach an image file (or paste an image with `Ctrl+V`) |
 | `/mcp connect` | Open the MCP connection form |
 | `/mcp list` | List and toggle global MCP servers |
 | `/mcp connect NAME stdio COMMAND` | Register a local MCP command (confirmation required) |
@@ -136,12 +149,18 @@ Use `/mcp connect` to add tools from an MCP server.
 | `/skill install` | Open the skill installation form |
 | `/skill list` | List and toggle global skills (`/skills` is an alias) |
 | `/skill install ABSOLUTE_PATH [NAME]` | Install a local skill directory (confirmation required) |
-| `/connect` | Connect a model provider |
+| `/connect` | Connect a model provider (interactive template/BYOK form; credentials saved locally) |
 | `/backend` | Connect to another ACP backend |
 | `/disconnect` | Disconnect this frontend |
-| `/settings` | View session settings and edit model, reasoning, or permission mode |
+| `/settings` | View session settings and edit model, reasoning, permission mode, or system context |
+| `/theme` | Manage color themes |
 | `/help` | Show keyboard shortcuts and commands |
 | `/exit` | Quit the TUI |
+
+### CLI flags and JSONL output
+
+- `rla --version` / `rla version`: print the build version and exit.
+- `rla --json "prompt"`: emit one JSON object per line (`session.Event` with `type`, `turnId`, `text`, `data`, etc.). Streaming turns emit `delta` chunks during generation followed by a final `message` / `turn_end` event.
 
 ### Command palette and skills
 
@@ -160,6 +179,8 @@ Model lists for built-in providers come from the embedded [Catwalk](https://gith
 | --- | --- |
 | `sessions/<id>/session.json` | Session metadata |
 | `sessions/<id>/history.jsonl` | Conversation history |
+| `providers.json` | Configured provider catalog and endpoints |
+| `credentials.json` | Provider API keys (stored locally with `0600` file permissions; keep private) |
 | `ecosystem.json` | Global skill and MCP settings |
 | `system.md` | Global system instructions |
 

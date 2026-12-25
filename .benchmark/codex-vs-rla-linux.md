@@ -1,5 +1,20 @@
 # Codex vs rla: 20-Terminal Resource Benchmark on Linux
 
+## 2026-12-24: Default-vs-default idle benchmark (20 frontends)
+
+Test date: 2026-12-24  
+Environment: Linux, 20 idle frontends, default configuration for both tools (shared daemon for both `rla` and Codex).
+
+Method: Launch 20 idle terminal frontends with default settings (each sharing its respective background daemon), allow 60 seconds to settle, and sum application PSS including the backend daemon process(es).
+
+| Metric | Codex (default shared daemon) | rla (default shared daemon) |
+| --- | ---: | ---: |
+| Application PSS (incl. backend) | 1,372–1,380 MiB | 371 MiB |
+
+---
+
+## 2026-12-06: Earlier graphical-window and PTY benchmarks
+
 Test date: 2026-12-06  
 Environment: Linux, Intel Core i5-14600K (20 logical CPUs), 31 GiB RAM  
 Codex version: `codex-cli 0.174.0`

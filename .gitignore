@@ -1,5 +1,6 @@
 # Compiled binaries
 /rla
+/cmd/rla/webui_dist/
 
 # Runtime output directories
 .rla-outputs/

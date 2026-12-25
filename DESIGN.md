@@ -38,7 +38,7 @@ Official TUI / CLI / Web / Third-party ACP Clients
 
 自行實作薄 ACP Adapter，不依賴 ACP Go SDK。內部 schema 的欄位、事件與資料結構盡量貼近 ACP v2，以降低 mapping 成本，但不犧牲 Runtime 的合理性，也不讓內部依賴 ACP、JSON-RPC 或 transport。Adapter 處理 envelope、request routing、response correlation、雙向 request/notification、錯誤與必要的語義轉換。依官方版本化 schema 與行為規範實作，以 v2 為主要目標，提供必要的 v1 stdio 相容。Schema 是資料契約，不足以單獨確定 prompt、cancel、resume 等生命週期語義。採用時固定實際支援的規格版本；WebSocket remote transport 依當時適用的官方規格或 RFD，不宣稱尚未驗證的第三方 transport 相容性。
 
-標準 ACP 能涵蓋的 prompt、streaming、tool updates、permission、cancel、model/reasoning config、session lifecycle 等優先使用標準操作；特有功能使用最少量 custom methods 或 metadata，例如 session tree/branch/history retrieval、provider provisioning、MCP/plugins 管理、TPS/TTFT。自訂名稱與欄位在實作時依 ACP extension 規範決定。不要為所有內部操作建立對外 API。
+標準 ACP 能涵蓋的 prompt、streaming、tool updates、permission、cancel、model/reasoning config、session lifecycle 等優先使用標準操作；特有功能使用最少量 custom methods 或 metadata，例如 session tree/branch/history retrieval、provider provisioning、MCP/skills 管理、TPS/TTFT。自訂名稱與欄位在實作時依 ACP extension 規範決定。不要為所有內部操作建立對外 API。
 
 每次提交訊息為獨立 request，v2 prompt 接受後即確認，執行進度由後續事件傳送。長連線支援雙向操作及多 client 訂閱。v1 的 prompt response 生命週期由 adapter 依規格轉換。遠端連線需要明確授權；本地預設不對外公開服務，遠端使用安全傳輸及身份驗證。憑證不得進入一般 log、Session history 或廣播事件。
 
@@ -51,7 +51,7 @@ Official TUI / CLI / Web / Third-party ACP Clients
 - Session History 放在一般 JSONL 檔案中，長 command output 放在同一 Session 的普通檔案中。每個 Session 單一序列化寫入路徑，完成的訊息與工具結果 append，不逐 token 寫入歷史。處理不完整尾端及意外中止狀態，不能自動重跑可能有 side effect 的工具。
 - 不維護永久全歷史 RAM index。Resume、tree、jump/history retrieval 時掃描 JSONL 並建立必要的暫時 byte-offset index，按需讀取內容，操作結束釋放不再需要的索引。保留 active context 與執行所需狀態即可；Go heap 釋放不保證 OS RSS 即時下降。
 
-多個 Frontend 能同時觀察同一 Session，看到一致的訊息、tool updates、usage、pending permission 與執行狀態。任意 Frontend 斷線後 Agent 繼續執行；重新連線從缺失歷史與當前狀態接續 live events，不複製 Session 或重新執行 Turn。使用必要的 event sequence/cursor、當前 message buffer、tool state 及 permission state 實現同步；snapshot 與 live subscription 交接不能漏掉或重複應用事件。慢速訂閱者不能阻塞 Agent，需可重新同步；不引入 Redis、message broker 或完整 Event Sourcing Framework。
+多個 Frontend 能同時觀察同一 Session，看到一致的訊息、tool updates、usage、pending permission 與執行狀態。目前實作中，任一已連線的 Frontend 皆可回應 pending permission，Runtime 以先到者為準完成授權並廣播狀態更新。任意 Frontend 斷線後 Agent 繼續執行；重新連線從缺失歷史與當前狀態接續 live events，不複製 Session 或重新執行 Turn。使用必要的 event sequence/cursor、當前 message buffer、tool state 及 permission state 實現同步；snapshot 與 live subscription 交接不能漏掉或重複應用事件。慢速訂閱者不能阻塞 Agent，需可重新同步；不引入 Redis、message broker 或完整 Event Sourcing Framework。
 
 同一 Session 同時只執行一個 Agent Turn，支援 Queue 與 Steer，行為參考 Codex：Queue 等當前 Turn 完成後執行；Steer 將使用者的新訊息在安全的 step boundary 注入後續推理，並保留於後續 Context 與 History。兩者應有明確操作語義，避免並行 Client 的 request 重試造成重複執行。不同 Session 可並行。權限回覆、cancel、branch switching 等並行操作需有一致的結果，執行中切換分支不能破壞目前 Turn。
 
@@ -163,5 +163,9 @@ Headless CLI 為一等使用方式：支援直接傳入 prompt、結構化輸出
 | [Agent Skills](https://agentskills.io/) | Skills 格式 |
 
 前面討論中的 Fantasy/ACP API 能力屬於靜態研究結論，尚未完成本專案的編譯與整合驗證；ACP v2/remote transport 版本演進、OMP 具體 URI 與演算法、Plugins manifest、Provider 支援等需實作時核對上游。若發現實際 API 差異，優先保留本文件已定案的產品行為並採最小修正，不為此重新引入不必要的架構。只有真正影響產品功能、效能目標或跨 Client 行為的取捨才需要重新決策。
+
+目前實作狀態（Implemented vs Target）：
+- **已實作**：Shared Go daemon、ACP v2 WebSocket/stdio、TUI（Bubble Tea v2）、Web UI（React/Vite，可透過 `-tags webui` 內嵌於執行檔）、Headless CLI（`--json` / `--resume`）、Skills（`SKILL.md`）與 MCP（stdio / Streamable HTTP）、Codex 與 Fantasy providers、Queue/Steer/Tree/Fork/Compaction。
+- **目標 / 尚未實作**：獨立 Mobile Client、Native Plugin Hook Runtime（見第 9 節與第 13 節）、Web UI 的部分進階指令（`/tree`、`/jumpto`、`/btw`、`/steer`、`/queue`、`/theme`、`/clear`）。
 
 明確不做：第二套 Native Remote API、ACP SDK 依賴、通用 RPC framework、全歷史常駐索引、自動檔案回滾、工具結果專用資料庫、通用資源管理框架、預配置 worker pool、額外 Agent-managed Notes、Code Mode runtime、自建 native plugin hook 生態，以及沒有實際需求的背景工作。保持 Runtime、Context、Protocol 和 UI 都簡單且可驗證。

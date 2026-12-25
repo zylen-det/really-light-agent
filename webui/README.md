@@ -37,11 +37,11 @@ bun run dev
 
 ## 設定
 
-| Environment variable | Default | Purpose |
+| 環境變數 | 預設值 | 用途 |
 | --- | --- | --- |
 | `VITE_ACP_WS_URL` | `ws://127.0.0.1:8788` | rla ACP daemon WebSocket URL |
-| `VITE_HOST` | `0.0.0.0` | Vite development server bind address |
-| `VITE_PORT` | `5173` | Vite development server port |
+| `VITE_HOST` | `0.0.0.0` | Vite 開發伺服器綁定位址 |
+| `VITE_PORT` | `5173` | Vite 開發伺服器連接埠 |
 | `VITE_ACP_MODE` | native ACP | 設成 `mock` 可只跑前端 demo |
 
 連接其他 daemon：
@@ -72,7 +72,7 @@ bun test
 bun run build
 ```
 
-Integration test 需要先準備 daemon：
+`bun test` 會執行單元測試（不需啟動 daemon 或瀏覽器）。Browser smoke test（`bun run test:browser`）與 integration test（`bun run test:integration`）則需要先啟動 daemon：
 
 ```bash
 rla --serve 127.0.0.1:8788
