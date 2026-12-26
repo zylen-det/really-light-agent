@@ -35,6 +35,7 @@ var paletteItems = []paletteItem{
 	{name: "model", description: "change the active model"},
 	{name: "reasoning", description: "change reasoning effort"},
 	{name: "permission", description: "choose ask or yolo"},
+	{name: "ps", description: "manage background commands"},
 	{name: "compact", description: "toggle compaction for the next turn"},
 	{name: "image", description: "attach an image file"},
 	{name: "mcp", description: "manage global MCP servers"},

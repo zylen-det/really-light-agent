@@ -1032,6 +1032,10 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 		msgSeqs = append([]uint64{0}, msgSeqs...)
 	}
 	compaction.initialSeqs = msgSeqs
+	if preparation == nil && req.LastContextUsed > 0 && len(msgs) > 0 {
+		compaction.lastUsed = req.LastContextUsed
+		compaction.lastSize = estimateMessagesTokens(msgs[:len(msgs)-1])
+	}
 	var (
 		retryAttempt atomic.Int64
 		stepIndex    atomic.Int64

@@ -218,6 +218,10 @@ type Model struct {
 	modelDialog           modelDialog
 	reasoningDialog       reasoningDialog
 	permissionDialog      reasoningDialog
+	psDialog              psDialog
+	backgrounds           []session.Background
+	backgroundTail        map[string]string
+	bgTailLoading         bool
 	settingsParent        bool
 	ecoPending            ecosystemPending
 	ecoForm               ecosystemForm
@@ -530,6 +534,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.model = v.snapshot.Model
 			m.reasoning = v.snapshot.Reasoning
 			m.permissionMode = normalizePermissionMode(v.snapshot.PermissionMode)
+			m.backgrounds = append([]session.Background(nil), v.snapshot.Backgrounds...)
 			if v.snapshot.Title != "" {
 				m.sessionFullTitle = v.snapshot.Title
 				m.sessionTitle = clipText(v.snapshot.Title, 30)
@@ -847,6 +852,15 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if next := d.selected + delta; !d.loading && next >= 0 && next < len(d.options) {
 				d.selected = next
 			}
+		} else if m.psDialog.open {
+			d := &m.psDialog
+			if d.viewingLog {
+				if d.logScroll+delta >= 0 {
+					d.logScroll += delta
+				}
+			} else if next := d.selected + delta; !d.loading && next >= 0 && next < len(d.items) {
+				d.selected = next
+			}
 		} else if m.resumeDialog.open {
 			d := &m.resumeDialog
 			if next := d.selected + delta; next >= 0 && next < len(d.matches()) {
@@ -1068,6 +1082,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.pending, m.pendingName = "", ""
 			m.queuedMessages = append([]string(nil), snapshot.QueuedMessages...)
+			m.backgrounds = append([]session.Background(nil), snapshot.Backgrounds...)
 			if len(snapshot.Pending) > 0 {
 				p := snapshot.Pending[0]
 				m.pending, m.pendingName = p.ID, p.Description
@@ -1089,7 +1104,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.scheduled = true
 		}
 		var timer tea.Cmd
-		if !m.toolTimer && (m.active || m.hasRunningToolTimer()) {
+		if !m.toolTimer && (m.active || m.hasRunningToolTimer() || m.hasRunningBackground()) {
 			m.toolTimer = true
 			m.timerSecond = time.Now().Unix()
 			timer = toolTimerCmd(m.epoch, m.active)
@@ -1201,6 +1216,10 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.reasoning = v.snapshot.Reasoning
 		m.permissionMode = normalizePermissionMode(v.snapshot.PermissionMode)
 		m.compactCount = v.snapshot.CompactCount
+		m.backgrounds = append([]session.Background(nil), v.snapshot.Backgrounds...)
+		m.backgroundTail = nil
+		m.bgTailLoading = false
+		m.psDialog.close()
 		m.metrics = usage{max: m.contextMax, maxKnown: m.contextMax > 0}
 		m.applySnapshotContext(v.snapshot)
 		m.epoch++
@@ -1235,6 +1254,10 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.modelDialog.close()
 		m.reasoningDialog.close()
 		m.permissionDialog.close()
+		m.psDialog.close()
+		m.backgrounds = nil
+		m.backgroundTail = nil
+		m.bgTailLoading = false
 		m.resumeDialog.close()
 		m.jumptoDialog.close()
 		m.settingsParent = false
@@ -1317,6 +1340,10 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.modelDialog.close()
 		m.reasoningDialog.close()
 		m.permissionDialog.close()
+		m.psDialog.close()
+		m.backgrounds = nil
+		m.backgroundTail = nil
+		m.bgTailLoading = false
 		m.resumeDialog.close()
 		m.jumptoDialog.close()
 		m.err = nil
@@ -1423,7 +1450,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.ecoForm.open {
 			return m, m.ecoForm.paste(content)
 		}
-		if m.reasoningDialog.open || m.permissionDialog.open {
+		if m.reasoningDialog.open || m.permissionDialog.open || m.psDialog.open {
 			return m, nil
 		}
 		if m.resumeDialog.open {
@@ -1488,22 +1515,90 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.scheduled = false
 		m.mu.Unlock()
 		return m, m.startListen()
+	case psListMsg:
+		if v.epoch != 0 && v.epoch != m.epoch {
+			return m, nil
+		}
+		if !m.psDialog.open || (v.seq != 0 && v.seq != m.psDialog.seq) {
+			return m, nil
+		}
+		m.psDialog.loading = false
+		if v.err != nil {
+			m.psDialog.err = v.err.Error()
+			return m, nil
+		}
+		m.psDialog.items = append([]session.Background(nil), v.items...)
+		m.backgrounds = append([]session.Background(nil), v.items...)
+		m.psDialog.clamp()
+		return m, nil
+	case psLogMsg:
+		if v.epoch != 0 && v.epoch != m.epoch {
+			return m, nil
+		}
+		if !m.psDialog.open || (v.seq != 0 && v.seq != m.psDialog.seq) {
+			return m, nil
+		}
+		m.psDialog.loading = false
+		if v.err != nil {
+			m.psDialog.err = v.err.Error()
+			return m, nil
+		}
+		m.psDialog.logID = v.id
+		m.psDialog.logText = v.text
+		return m, nil
+	case psKillMsg:
+		if v.epoch != 0 && v.epoch != m.epoch {
+			return m, nil
+		}
+		if !m.psDialog.open || (v.seq != 0 && v.seq != m.psDialog.seq) {
+			return m, nil
+		}
+		if v.err != nil {
+			m.psDialog.loading = false
+			m.psDialog.err = v.err.Error()
+			return m, nil
+		}
+		return m, m.refreshPSDialog()
+	case bgTailsMsg:
+		if v.epoch != 0 && v.epoch != m.epoch {
+			return m, nil
+		}
+		m.mu.Lock()
+		m.bgTailLoading = false
+		if m.backgroundTail == nil {
+			m.backgroundTail = make(map[string]string, len(v.tails))
+		}
+		for id, line := range v.tails {
+			m.backgroundTail[id] = line
+		}
+		m.mu.Unlock()
+		return m, nil
 	case toolTickMsg:
 		if v.epoch != m.epoch {
 			return m, nil
 		}
 		m.toolTimer = false
 		now := time.Now().Unix()
-		if now != m.timerSecond && m.hasRunningToolTimer() {
+		secondChanged := now != m.timerSecond
+		if secondChanged && m.hasRunningToolTimer() {
 			m.markTranscriptDirty()
 		}
 		m.timerSecond = now
 		if m.active {
 			m.animationFrame = (m.animationFrame + 1) % len(turbineFrames)
 		}
-		if m.active || m.hasRunningToolTimer() {
+		var cmds []tea.Cmd
+		if secondChanged && m.hasRunningBackground() {
+			if cmd := m.fetchBackgroundTailsCmd(); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		}
+		if m.active || m.hasRunningToolTimer() || m.hasRunningBackground() {
 			m.toolTimer = true
-			return m, toolTimerCmd(m.epoch, m.active)
+			cmds = append(cmds, toolTimerCmd(m.epoch, m.active))
+		}
+		if len(cmds) > 0 {
+			return m, tea.Batch(cmds...)
 		}
 		return m, nil
 	case tea.KeyPressMsg:
@@ -1588,6 +1683,9 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, cmd
 		}
+		if cmd, handled := m.handlePSKey(k); handled {
+			return m, cmd
+		}
 		if d := &m.permissionDialog; d.open {
 			switch k.Code {
 			case tea.KeyEscape:
@@ -1638,7 +1736,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// route Ctrl+V through the exported tea.PasteMsg path instead. Bracketed
 		// terminal paste already arrives as tea.PasteMsg and is handled above.
 		if isPasteKey(k) {
-			if !m.searchEditing && !m.reasoningDialog.open && !m.permissionDialog.open && !m.resumeDialog.open && !m.jumptoDialog.open && !m.providerDialog.open && !m.modelDialog.open && !m.connectDialog.open && !m.palette.open && !m.browsing {
+			if !m.searchEditing && !m.reasoningDialog.open && !m.permissionDialog.open && !m.psDialog.open && !m.resumeDialog.open && !m.jumptoDialog.open && !m.providerDialog.open && !m.modelDialog.open && !m.connectDialog.open && !m.palette.open && !m.browsing {
 				return m, clipboardImagePasteCmd()
 			}
 			return m, clipboardPasteCmd()
@@ -2038,6 +2136,8 @@ func (m *Model) runSlashCommand(p string) tea.Cmd {
 			}
 		case "settings":
 			return m.openSettingsDialog()
+		case "ps":
+			return m.openPSDialog()
 		case "skill", "skills", "mcp":
 			if _, ok := client.(EcosystemControls); !ok && method != "skill" {
 				break
@@ -2564,6 +2664,11 @@ func (m *Model) View() tea.View {
 		footer = append(footer, mutedStyle.Render(clipText(spinner, m.width)))
 		activityRows++
 	}
+	if m.height >= 6 && m.hasRunningBackground() {
+		bgLines := m.backgroundLines(m.width, time.Now())
+		footer = append(footer, bgLines...)
+		activityRows += len(bgLines)
+	}
 	if topPadding > 0 {
 		rule := mutedStyle.Render(strings.Repeat("─", maxInt(0, m.width)))
 		for i := 0; i < topPadding; i++ {
@@ -2580,7 +2685,7 @@ func (m *Model) View() tea.View {
 		}
 	}
 	footer = append(footer, statusLines...)
-	if m.providerDialog.open || (m.resumeDialog.open || m.jumptoDialog.open || m.modelDialog.open || m.reasoningDialog.open || m.permissionDialog.open || m.connectDialog.open) && m.height < 16 {
+	if m.providerDialog.open || (m.resumeDialog.open || m.jumptoDialog.open || m.modelDialog.open || m.reasoningDialog.open || m.permissionDialog.open || m.psDialog.open || m.connectDialog.open) && m.height < 16 {
 		footer = nil
 	}
 
@@ -2603,6 +2708,9 @@ func (m *Model) View() tea.View {
 	}
 	if len(popup) == 0 {
 		popup = m.permissionDialog.lines(m.width)
+	}
+	if len(popup) == 0 {
+		popup = m.psDialog.lines(m.width, m.height)
 	}
 	if len(popup) == 0 {
 		popup = m.reasoningDialog.lines(m.width)

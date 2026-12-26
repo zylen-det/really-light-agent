@@ -55,6 +55,7 @@ func advertisedCommands() []map[string]any {
 		{"model", "Change the active model"},
 		{"reasoning", "Change reasoning effort"},
 		{"compact", "Toggle compaction for the next turn"},
+		{"ps", "Manage background commands"},
 		{"context", "Show context usage"},
 		{"mcp", "List configured MCP servers"},
 		{"skills", "List configured skills"},

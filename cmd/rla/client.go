@@ -203,6 +203,28 @@ func (x *rpcClient) Cancel(ctx context.Context, id string) error {
 func (x *rpcClient) Permission(ctx context.Context, id, pid string, allow bool) error {
 	return x.call(ctx, "rla/permission/resolve", map[string]any{"sessionId": id, "permissionId": pid, "allow": allow}, nil)
 }
+func (x *rpcClient) StartBackground(ctx context.Context, id, command string) (session.Background, error) {
+	var bg session.Background
+	e := x.call(ctx, "rla/session/background/start", map[string]string{"sessionId": id, "command": command}, &bg)
+	return bg, e
+}
+func (x *rpcClient) Backgrounds(ctx context.Context, id string) ([]session.Background, error) {
+	var result struct {
+		Backgrounds []session.Background `json:"backgrounds"`
+	}
+	e := x.call(ctx, "rla/session/background/list", map[string]string{"sessionId": id}, &result)
+	return result.Backgrounds, e
+}
+func (x *rpcClient) KillBackground(ctx context.Context, id, bgID string) error {
+	return x.call(ctx, "rla/session/background/kill", map[string]string{"sessionId": id, "backgroundId": bgID}, nil)
+}
+func (x *rpcClient) BackgroundLog(ctx context.Context, id, bgID string, limit int) (string, error) {
+	var result struct {
+		Text string `json:"text"`
+	}
+	e := x.call(ctx, "rla/session/background/log", map[string]any{"sessionId": id, "backgroundId": bgID, "limit": limit}, &result)
+	return result.Text, e
+}
 func (x *rpcClient) Create(ctx context.Context, cwd, model, reasoning string) (session.Snapshot, error) {
 	var s session.Snapshot
 	if cwd == "" {

@@ -115,9 +115,11 @@ type Request struct {
 	Images                                   []Image
 	History                                  []Message
 	ForceCompact                             bool
+	LastContextUsed                          int64
 	DrainSteer                               func() []string
 	Authorize                                func(context.Context, string, string) (bool, error)
 	ReadRevision                             func(path, revision string, start, end int) bool
+	StartBackground                          func(command string) (string, error)
 	Warn                                     func(string)
 }
 
@@ -139,6 +141,7 @@ type Snapshot struct {
 	Queued            int             `json:"queued"`
 	QueuedMessages    []string        `json:"queuedMessages,omitempty"`
 	Pending           []Permission    `json:"pending,omitempty"`
+	Backgrounds       []Background    `json:"backgrounds,omitempty"`
 	Title             string          `json:"title,omitempty"`
 	UpdatedAt         time.Time       `json:"updatedAt,omitempty"`
 	CompactCount      int             `json:"compactCount"`
@@ -181,6 +184,8 @@ type sessionState struct {
 	summarySeq        int
 	steerSeq          int
 	permissionMode    string
+	bgs               map[string]*backgroundJob
+	nextBg            int
 	// turnStartedAt marks when the current turn began; finish reports the
 	// total turn duration (LLM plus tool execution) to frontends.
 	turnStartedAt time.Time
@@ -405,6 +410,7 @@ func (m *Manager) Delete(id string) error {
 	if s.cancel != nil {
 		s.cancel()
 	}
+	s.stopBackgroundsLocked()
 	s.mu.Unlock()
 	// Let the cancelled runner publish its terminal turn_end while subscribers
 	// are still attached.  Closing them immediately loses the required idle
@@ -471,7 +477,7 @@ func (s *sessionState) snapshot() Snapshot {
 	if mode == "" {
 		mode = "yolo"
 	}
-	return Snapshot{ID: s.id, CWD: s.cwd, Model: s.model, Reasoning: s.reasoning, PermissionMode: mode, Leaf: s.leaf, TurnID: s.turnID, Text: s.text, Seq: s.eventSeq, Active: s.busy, Queued: len(s.queue), QueuedMessages: s.queuedPromptsLocked(), Pending: p, CompactCount: s.compactCount, ContextUsage: append(json.RawMessage(nil), s.contextUsage...), ContextUsageKnown: s.contextUsageKnown}
+	return Snapshot{ID: s.id, CWD: s.cwd, Model: s.model, Reasoning: s.reasoning, PermissionMode: mode, Leaf: s.leaf, TurnID: s.turnID, Text: s.text, Seq: s.eventSeq, Active: s.busy, Queued: len(s.queue), QueuedMessages: s.queuedPromptsLocked(), Pending: p, Backgrounds: s.backgroundsLocked(), CompactCount: s.compactCount, ContextUsage: append(json.RawMessage(nil), s.contextUsage...), ContextUsageKnown: s.contextUsageKnown}
 }
 
 func (s *sessionState) queuedPromptsLocked() []string {
@@ -876,7 +882,17 @@ func (s *sessionState) run(ctx context.Context, tid, prompt string, images []Ima
 		promptSeq = hist[len(hist)-1].Seq
 		hist = hist[:len(hist)-1]
 	}
-	req := Request{PromptCache: &s.promptCache, SessionID: s.id, CWD: cwd, Model: model, Reasoning: reasoning, Prompt: prompt, Images: images, PromptSeq: promptSeq, History: hist, ForceCompact: forceCompact, DrainSteer: func() []string {
+	var lastContextUsed int64
+	if s.contextUsageKnown && len(s.contextUsage) > 0 {
+		var u struct {
+			ContextUsed int64  `json:"context_used"`
+			UsageModel  string `json:"usage_model"`
+		}
+		if json.Unmarshal(s.contextUsage, &u) == nil && u.ContextUsed > 0 && (u.UsageModel == "" || u.UsageModel == model) {
+			lastContextUsed = u.ContextUsed
+		}
+	}
+	req := Request{PromptCache: &s.promptCache, SessionID: s.id, CWD: cwd, Model: model, Reasoning: reasoning, Prompt: prompt, Images: images, PromptSeq: promptSeq, History: hist, ForceCompact: forceCompact, LastContextUsed: lastContextUsed, DrainSteer: func() []string {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		x := append([]string(nil), s.steers...)
@@ -884,6 +900,12 @@ func (s *sessionState) run(ctx context.Context, tid, prompt string, images []Ima
 		return x
 	}, Authorize: func(c context.Context, tool, description string) (bool, error) {
 		return s.authorize(c, tool, description)
+	}, StartBackground: func(command string) (string, error) {
+		bg, e := s.startBackground(command)
+		if e != nil {
+			return "", e
+		}
+		return bg.ID, nil
 	}}
 	compacted := false
 	err := r.Run(ctx, req, func(e Event) {
@@ -2067,6 +2089,7 @@ func (m *Manager) Close() error {
 		if s.cancel != nil {
 			s.cancel()
 		}
+		s.stopBackgroundsLocked()
 		s.done = true
 		for _, w := range s.pending {
 			select {

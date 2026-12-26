@@ -179,7 +179,8 @@ type globInput struct {
 	Pattern string `json:"pattern"`
 }
 type commandInput struct {
-	Command string `json:"command"`
+	Command    string `json:"command"`
+	Background bool   `json:"background,omitempty"`
 }
 
 func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTool, error) {
@@ -329,7 +330,7 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		}
 		return fantasy.NewTextResponse(strings.Join(ms, "\n")), nil
 	})
-	command := fantasy.NewAgentTool("command", "Run a local shell command in the session workspace", func(ctx context.Context, in commandInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	command := fantasy.NewAgentTool("command", "Run a local shell command in the session workspace. Set background=true for long-running commands: it returns immediately with a background ID that the user manages via /ps", func(ctx context.Context, in commandInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		actual := rewriteCommand(ctx, work.root, in.Command)
 		description := "Run command in " + work.root + ": " + in.Command
 		if actual != in.Command {
@@ -337,6 +338,16 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		}
 		if e := guard(ctx, description); e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
+		}
+		if in.Background {
+			if req.StartBackground == nil {
+				return fantasy.NewTextErrorResponse("background commands are unavailable in this runtime"), nil
+			}
+			id, e := req.StartBackground(actual)
+			if e != nil {
+				return fantasy.NewTextErrorResponse("cannot start background command: " + e.Error()), nil
+			}
+			return fantasy.NewTextResponse("background command started: " + id + "\nmanage with /ps; output log: .rla-outputs/background/" + id + ".log"), nil
 		}
 		cmd := process.Shell(ctx, actual)
 		cmd.Dir = work.root

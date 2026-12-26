@@ -172,7 +172,7 @@ func TestCheckpointAcrossModelWindowChange(t *testing.T) {
 			events++
 		}
 	})
-	if !ok || err != nil || c.pendingSummary == nil || lm.summaries != 2 {
+	if !ok || err != nil || c.pendingSummary == nil || lm.summaries < 2 {
 		t.Fatalf("ok=%v err=%v pending=%v summaries=%d", ok, err, c.pendingSummary, lm.summaries)
 	}
 	view := c.view(msgs)

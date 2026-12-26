@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -109,5 +110,65 @@ func TestEstimateTokensCountsToolCallsAndImages(t *testing.T) {
 	}
 	if got := estimateTokens(image); got != estimatedImageChars/4 {
 		t.Fatalf("image tokens=%d", got)
+	}
+}
+
+type summaryCaptureModel struct {
+	fantasy.LanguageModel
+	calls []fantasy.Call
+}
+
+func (m *summaryCaptureModel) Generate(_ context.Context, call fantasy.Call) (*fantasy.Response, error) {
+	m.calls = append(m.calls, call)
+	return &fantasy.Response{
+		Content:      fantasy.ResponseContent{fantasy.TextContent{Text: "## Current State\nok"}},
+		FinishReason: fantasy.FinishReasonStop,
+	}, nil
+}
+
+func TestGenerateCompactionSummaryRespectsOutputLimitAndCJKBudget(t *testing.T) {
+	lm := &summaryCaptureModel{}
+	// 12,000 Chinese characters (~36,000 UTF-8 bytes, ~18,000+ tokens).
+	// On an 8192-token window, the old *4 byte heuristic would send all 36,000
+	// bytes in a single request and overflow the context window.
+	cjk := strings.Repeat("測試中文壓縮分塊邏輯。\n", 1000)
+	prep := &compactionPreparation{
+		messagesToSummarize: []fantasy.Message{fantasy.NewUserMessage(cjk)},
+		fileOps:             newFileOps(),
+	}
+	summary, err := generateCompactionSummary(context.Background(), lm, prep, 8192, 16384)
+	if err != nil {
+		t.Fatalf("generateCompactionSummary failed: %v", err)
+	}
+	if summary == "" {
+		t.Fatal("empty summary")
+	}
+	if len(lm.calls) < 2 {
+		t.Fatalf("expected CJK conversation to be chunked into multiple calls, got %d", len(lm.calls))
+	}
+	for i, call := range lm.calls {
+		if call.MaxOutputTokens == nil || *call.MaxOutputTokens != 2048 {
+			t.Fatalf("call %d MaxOutputTokens=%v, want 2048 (window/4)", i, call.MaxOutputTokens)
+		}
+		var totalTokens int64
+		for _, msg := range call.Prompt {
+			totalTokens += estimateTextTokensConservative(messageText(msg))
+		}
+		if totalTokens+*call.MaxOutputTokens > 8192 {
+			t.Fatalf("call %d conservative tokens (%d) + output (%d) exceeds 8192 window", i, totalTokens, *call.MaxOutputTokens)
+		}
+	}
+
+	// On a large window, MaxOutputTokens should not be artificially capped at 4096.
+	lm2 := &summaryCaptureModel{}
+	prep2 := &compactionPreparation{
+		messagesToSummarize: []fantasy.Message{fantasy.NewUserMessage("short message")},
+		fileOps:             newFileOps(),
+	}
+	if _, err := generateCompactionSummary(context.Background(), lm2, prep2, 65536, 16384); err != nil {
+		t.Fatalf("large window summary failed: %v", err)
+	}
+	if len(lm2.calls) != 1 || lm2.calls[0].MaxOutputTokens == nil || *lm2.calls[0].MaxOutputTokens != 16384 {
+		t.Fatalf("expected MaxOutputTokens=16384, got %+v", lm2.calls)
 	}
 }

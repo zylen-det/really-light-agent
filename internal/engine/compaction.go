@@ -487,14 +487,63 @@ func completeSummary(ctx context.Context, lm fantasy.LanguageModel, promptText s
 	return text, nil
 }
 
+// estimateTextTokensConservative estimates tokens conservatively for
+// compaction chunk sizing so CJK/non-ASCII text and dense JSON/code never
+// overflow the model context window during summarization.
+func estimateTextTokensConservative(s string) int64 {
+	var asciiBytes, nonASCIIBytes int64
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x80 {
+			asciiBytes++
+		} else {
+			nonASCIIBytes++
+		}
+	}
+	return (asciiBytes+2)/3 + (nonASCIIBytes+1)/2
+}
+
+// fitPrefixToTokenBudget returns the largest UTF-8-aligned byte prefix length
+// of s whose conservative token estimate does not exceed budget, preferring a
+// newline boundary in the second half when possible.
+func fitPrefixToTokenBudget(s string, budget int64) int {
+	if budget <= 0 || len(s) == 0 {
+		return 0
+	}
+	var asciiBytes, nonASCIIBytes int64
+	n := 0
+	for i := 0; i < len(s); {
+		if s[i] < 0x80 {
+			asciiBytes++
+			i++
+		} else {
+			_, w := utf8.DecodeRuneInString(s[i:])
+			if w <= 0 {
+				w = 1
+			}
+			nonASCIIBytes += int64(w)
+			i += w
+		}
+		if (asciiBytes+2)/3+(nonASCIIBytes+1)/2 > budget {
+			break
+		}
+		n = i
+	}
+	if n < len(s) && n > 0 {
+		if line := strings.LastIndexByte(s[:n], '\n'); line > n/2 {
+			n = line + 1
+		}
+	}
+	return n
+}
+
 // A split turn and prior checkpoint normally share one request. If a model
 // switch leaves more history than the new window can hold, fold bounded
 // chunks into the checkpoint without dropping the rest of the transcript.
 func generateCompactionSummary(ctx context.Context, lm fantasy.LanguageModel, p *compactionPreparation, window, output int64) (string, error) {
 	remaining, summary := p.material(), p.previousSummary
-	budget := int64(4096)
-	if output > 0 {
-		budget = min(budget, output)
+	budget := output
+	if budget <= 0 {
+		budget = 16384
 	}
 	if window > 0 {
 		budget = min(budget, window/4)
@@ -508,18 +557,16 @@ func generateCompactionSummary(ctx context.Context, lm fantasy.LanguageModel, p 
 		suffix := "\n</conversation>\n\n" + summarizationPrompt
 		n := len(remaining)
 		if window > 0 {
-			room := (window-budget-64)*4 - int64(len(prefix)+len(suffix)+len(summarizationSystemPrompt))
+			overhead := estimateTextTokensConservative(summarizationSystemPrompt) +
+				estimateTextTokensConservative(prefix) +
+				estimateTextTokensConservative(suffix) +
+				256
+			room := window - budget - overhead
 			if room <= 0 || budget <= 0 {
 				return "", errors.New("checkpoint instructions exceed the model context window")
 			}
-			if int64(n) > room {
-				n = int(room)
-				if line := strings.LastIndexByte(remaining[:n], '\n'); line > n/2 {
-					n = line + 1
-				}
-				for n > 0 && !utf8.RuneStart(remaining[n]) {
-					n--
-				}
+			if estimateTextTokensConservative(remaining) > room {
+				n = fitPrefixToTokenBudget(remaining, room)
 				if n == 0 {
 					return "", errors.New("no room for checkpoint input")
 				}

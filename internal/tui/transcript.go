@@ -118,6 +118,15 @@ func (m *Model) applyEvent(e session.Event) {
 		}
 	case "tool_start":
 		m.applyToolStart(e)
+	case "background":
+		var bg session.Background
+		if json.Unmarshal(e.Data, &bg) == nil {
+			m.upsertBackground(bg)
+			if m.psDialog.open {
+				m.psDialog.items = append([]session.Background(nil), m.backgrounds...)
+				m.psDialog.clamp()
+			}
+		}
 	case "tool_input":
 		m.applyToolInput(e)
 	case "tool", "tool_end":

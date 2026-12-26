@@ -137,6 +137,8 @@ func (h *RuntimeHandler) Handle(ctx context.Context, r Request) (any, error) {
 		SubscriptionID string          `json:"subscriptionId"`
 		Query          string          `json:"query"`
 		Backward       bool            `json:"backward"`
+		Command        string          `json:"command"`
+		BackgroundID   string          `json:"backgroundId"`
 	}
 	if len(r.Params) > 0 {
 		if e := json.Unmarshal(r.Params, &p); e != nil {
@@ -271,6 +273,29 @@ func (h *RuntimeHandler) Handle(ctx context.Context, r Request) (any, error) {
 			return nil, sessionError(e, p.SessionID)
 		}
 		return map[string]any{}, nil
+	case "rla/session/background/start":
+		bg, e := h.Manager.StartBackground(p.SessionID, p.Command)
+		if e != nil {
+			return nil, sessionError(e, p.SessionID)
+		}
+		return bg, nil
+	case "rla/session/background/list":
+		xs, e := h.Manager.Backgrounds(p.SessionID)
+		if e != nil {
+			return nil, sessionError(e, p.SessionID)
+		}
+		return map[string]any{"backgrounds": xs}, nil
+	case "rla/session/background/kill":
+		if e := h.Manager.KillBackground(p.SessionID, p.BackgroundID); e != nil {
+			return nil, sessionError(e, p.SessionID)
+		}
+		return map[string]any{}, nil
+	case "rla/session/background/log":
+		text, e := h.Manager.BackgroundLog(p.SessionID, p.BackgroundID, p.Limit)
+		if e != nil {
+			return nil, sessionError(e, p.SessionID)
+		}
+		return map[string]any{"text": text}, nil
 	default:
 		if h.Extension != nil {
 			return h.Extension.Handle(ctx, r)
