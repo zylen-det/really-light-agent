@@ -85,6 +85,10 @@ func drainTUI(m *Model, cmd tea.Cmd) {
 	if msg == nil {
 		return
 	}
+	if _, ok := msg.(toolTickMsg); ok {
+		_, _ = m.Update(msg)
+		return
+	}
 	if batch, ok := msg.(tea.BatchMsg); ok {
 		for _, sub := range batch {
 			drainTUI(m, sub)

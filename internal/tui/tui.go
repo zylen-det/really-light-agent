@@ -1588,15 +1588,18 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.active {
 			m.animationFrame = (m.animationFrame + 1) % len(turbineFrames)
 		}
+		if m.btw.active {
+			m.btw.frame = (m.btw.frame + 1) % len(turbineFrames)
+		}
 		var cmds []tea.Cmd
 		if secondChanged && m.hasRunningBackground() {
 			if cmd := m.fetchBackgroundTailsCmd(); cmd != nil {
 				cmds = append(cmds, cmd)
 			}
 		}
-		if m.active || m.hasRunningToolTimer() || m.hasRunningBackground() {
+		if m.active || m.hasRunningToolTimer() || m.hasRunningBackground() || m.btw.active {
 			m.toolTimer = true
-			cmds = append(cmds, toolTimerCmd(m.epoch, m.active))
+			cmds = append(cmds, toolTimerCmd(m.epoch, m.active || m.btw.active))
 		}
 		if len(cmds) > 0 {
 			return m, tea.Batch(cmds...)
@@ -1733,6 +1736,10 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, clipboardImagePasteCmd()
 			}
 			return m, clipboardPasteCmd()
+		}
+		if m.btw.open && k.Mod&tea.ModCtrl != 0 && (k.Code == 'o' || k.Code == 'O') {
+			m.btw.expanded = !m.btw.expanded
+			return m, nil
 		}
 		if m.btw.open && k.Code == tea.KeyEscape {
 			m.btw.open = false
@@ -2740,11 +2747,12 @@ func (m *Model) View() tea.View {
 	if len(popup) == 0 {
 		popup = m.connectDialog.lines(m.width)
 	}
-	if len(popup) == 0 {
-		popup = m.btwLines(m.width)
-	}
 	if len(popup) > 0 {
 		palette = nil
+	}
+	var btw []string
+	if len(popup) == 0 && len(palette) == 0 {
+		btw = m.btwLines(m.width)
 	}
 	for i, line := range palette {
 		palette[i] = clipText(sanitize(line), m.width)
@@ -2865,7 +2873,7 @@ func (m *Model) View() tea.View {
 		m.jumptoDialog.visible = len(overlay) - 4
 	}
 	for i, line := range overlay {
-		if len(popup) > 0 {
+		if len(popup) > 0 || len(btw) > 0 {
 			lines = append(lines, ansi.Truncate(line, m.width, ""))
 		} else {
 			lines = append(lines, stylePaletteLine(line, i, len(overlay)))
@@ -3081,6 +3089,8 @@ func formatCacheRate(v usage) string {
 type btwState struct {
 	open     bool
 	active   bool
+	expanded bool
+	frame    int
 	question string
 	answer   string
 	err      string
@@ -3134,7 +3144,13 @@ func (m *Model) startBTW(question string) tea.Cmd {
 		cancel:   cancel,
 	}
 	seq := m.btw.seq
-	return func() tea.Msg {
+	var timer tea.Cmd
+	if !m.toolTimer {
+		m.toolTimer = true
+		m.timerSecond = time.Now().Unix()
+		timer = toolTimerCmd(m.epoch, true)
+	}
+	forkCmd := func() tea.Msg {
 		forked, err := sc.Session(ctx, sessionID, "fork", "")
 		if err != nil {
 			cancel()
@@ -3158,6 +3174,10 @@ func (m *Model) startBTW(question string) tea.Cmd {
 		}
 		return msg
 	}
+	if timer != nil {
+		return tea.Batch(timer, forkCmd)
+	}
+	return forkCmd
 }
 
 func listenBTWCmd(seq uint64, ch <-chan session.Event) tea.Cmd {
@@ -3182,38 +3202,58 @@ func listenBTWCmd(seq uint64, ch <-chan session.Event) tea.Cmd {
 	}
 }
 
+const btwCollapsedLines = 6
+
 func (m *Model) btwLines(width int) []string {
 	if !m.btw.open || width < 16 {
 		return nil
 	}
 	inner := maxInt(10, width-4)
 	var body []string
-	body = append(body, "btw: "+clipText(sanitize(m.btw.question), maxInt(4, inner-5)))
+	body = append(body, brandStyle.Render("btw: "+clipText(sanitize(m.btw.question), maxInt(4, inner-5))))
+	collapsible := false
 	switch {
 	case m.btw.err != "":
-		body = append(body, "error: "+sanitize(m.btw.err))
+		body = append(body, errorStyle.Render("error: "+sanitize(m.btw.err)))
 	case m.btw.answer == "" && m.btw.active:
-		body = append(body, "thinking…")
+		body = append(body, accentStyle.Render(turbineFrames[m.btw.frame%len(turbineFrames)])+" "+mutedStyle.Render("thinking…"))
 	default:
+		var wrapped []string
 		for _, line := range strings.Split(sanitize(m.btw.answer), "\n") {
 			for _, w := range wrap(line, inner) {
-				body = append(body, w)
+				wrapped = append(wrapped, w)
 			}
 		}
+		if len(wrapped) > btwCollapsedLines {
+			collapsible = true
+			if !m.btw.expanded {
+				hidden := len(wrapped) - btwCollapsedLines
+				body = append(body, wrapped[:btwCollapsedLines]...)
+				body = append(body, mutedStyle.Render(fmt.Sprintf("… (%d more lines · ctrl+o expand)", hidden)))
+			} else {
+				body = append(body, wrapped...)
+			}
+		} else {
+			body = append(body, wrapped...)
+		}
 	}
-	status := "esc dismiss"
-	if m.btw.active {
-		status = "streaming · " + status
+	hint := "esc dismiss"
+	if collapsible {
+		if m.btw.expanded {
+			hint = "ctrl+o collapse · " + hint
+		} else {
+			hint = "ctrl+o expand · " + hint
+		}
 	}
-	body = append(body, status)
+	body = append(body, mutedStyle.Render(hint))
 	out := make([]string, 0, len(body)+2)
-	out = append(out, "┌"+strings.Repeat("─", maxInt(0, width-2))+"┐")
+	out = append(out, mutedStyle.Render("┌"+strings.Repeat("─", maxInt(0, width-2))+"┐"))
 	for _, line := range body {
-		trimmed := clipText(line, inner)
-		pad := maxInt(0, inner-runewidth.StringWidth(trimmed))
-		out = append(out, "│ "+trimmed+strings.Repeat(" ", pad)+" │")
+		trimmed := ansi.Truncate(line, inner, "")
+		pad := maxInt(0, inner-ansi.StringWidth(trimmed))
+		out = append(out, mutedStyle.Render("│ ")+trimmed+strings.Repeat(" ", pad)+mutedStyle.Render(" │"))
 	}
-	out = append(out, "└"+strings.Repeat("─", maxInt(0, width-2))+"┘")
+	out = append(out, mutedStyle.Render("└"+strings.Repeat("─", maxInt(0, width-2))+"┘"))
 	return out
 }
 
