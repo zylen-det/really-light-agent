@@ -141,6 +141,10 @@ func TestTUICoreInteractiveFlowsE2E(t *testing.T) {
 	if m.model != "anthropic/claude-sonnet-4-5" {
 		t.Fatalf("model = %q, want anthropic/claude-sonnet-4-5", m.model)
 	}
+	if !m.reasoningDialog.open {
+		t.Fatal("expected reasoning dialog to open after model selection")
+	}
+	m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEscape}))
 
 	// 2b. /model accepts a manual custom model ID not in the catalog.
 	submitTUIInput(m, "/model")
@@ -154,6 +158,9 @@ func TestTUICoreInteractiveFlowsE2E(t *testing.T) {
 	drainTUI(m, cmd)
 	if m.model != "gemini/gemini-3-pro" {
 		t.Fatalf("custom model = %q, want gemini/gemini-3-pro", m.model)
+	}
+	if m.reasoningDialog.open {
+		m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEscape}))
 	}
 
 	// 3. /reasoning opens reasoning picker and applies selection.

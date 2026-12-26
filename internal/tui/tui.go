@@ -717,7 +717,15 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		d.loading = false
 		if v.err != nil {
+			if d.auto {
+				d.close()
+				return m, nil
+			}
 			d.err = humanError(v.err)
+			return m, nil
+		}
+		if len(v.options) == 0 && d.auto {
+			d.close()
 			return m, nil
 		}
 		if len(v.options) > 0 {
@@ -1387,7 +1395,14 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Tick(time.Second, func(time.Time) tea.Msg { return providerCloseMsg{seq: v.seq} })
 	case providerCloseMsg:
 		if m.providerDialog.open && m.providerDialog.success && v.seq == m.providerDialog.seq {
+			count := m.providerDialog.modelCount
 			m.providerDialog.close()
+			if m.model != "" {
+				return m, m.openReasoningDialogAuto()
+			}
+			if count > 0 {
+				return m, m.openModelDialog("")
+			}
 		}
 		return m, nil
 	case modelOptionsMsg:
@@ -1428,12 +1443,18 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.model = v.model
 		m.modelDialog.close()
+		cmds := []tea.Cmd{
+			m.loadModelContext(),
+			func() tea.Msg {
+				return eventsMsg{events: []session.Event{{Type: "command", Text: "Model: " + v.model}}, epoch: v.epoch}
+			},
+		}
 		if m.settingsParent {
 			m.returnToSettings()
+		} else if cmd := m.openReasoningDialogAuto(); cmd != nil {
+			cmds = append(cmds, cmd)
 		}
-		return m, tea.Batch(m.loadModelContext(), func() tea.Msg {
-			return eventsMsg{events: []session.Event{{Type: "command", Text: "Model: " + v.model}}, epoch: v.epoch}
-		})
+		return m, tea.Batch(cmds...)
 	case imagePasteMsg:
 		m.attachImage(v.image)
 		return m, nil

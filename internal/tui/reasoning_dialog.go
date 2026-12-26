@@ -14,7 +14,7 @@ type ReasoningOptionsControls interface {
 	ReasoningOptions(context.Context, string) ([]string, error)
 }
 type reasoningDialog struct {
-	open, loading       bool
+	open, loading, auto bool
 	seq                 uint64
 	model               string
 	title               string
@@ -30,12 +30,19 @@ type reasoningOptionsMsg struct {
 	model      string
 }
 
-func (d *reasoningDialog) close() { d.open = false; d.loading = false; d.seq++ }
+func (d *reasoningDialog) close() { d.open = false; d.loading = false; d.auto = false; d.seq++ }
 func (m *Model) openReasoningDialog() tea.Cmd {
+	return m.openReasoningDialogWithAuto(false)
+}
+func (m *Model) openReasoningDialogAuto() tea.Cmd {
+	return m.openReasoningDialogWithAuto(true)
+}
+func (m *Model) openReasoningDialogWithAuto(auto bool) tea.Cmd {
 	d := &m.reasoningDialog
 	d.seq++
 	d.open = true
 	d.loading = true
+	d.auto = auto
 	d.options = nil
 	d.err = ""
 	d.model = m.model
@@ -43,6 +50,10 @@ func (m *Model) openReasoningDialog() tea.Cmd {
 	client, id, epoch := m.current()
 	c, ok := client.(ReasoningOptionsControls)
 	if !ok {
+		if auto {
+			d.close()
+			return nil
+		}
 		d.loading = false
 		d.err = "Reasoning options unavailable for this backend"
 		return nil
