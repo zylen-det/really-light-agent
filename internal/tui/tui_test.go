@@ -620,3 +620,18 @@ func TestEscCancelsActiveRunAndCtrlCQuits(t *testing.T) {
 	}
 }
 
+func TestVimScrollUpFromBottomMovesImmediately(t *testing.T) {
+	m := New(Options{})
+	m.width = 80
+	m.height = 16
+	for i := 0; i < 40; i++ {
+		m.appendSystemBlock(blockSystem, fmt.Sprintf("b%d", i), fmt.Sprintf("line-%02d", i), "")
+	}
+	before := stripANSI(m.View().Content)
+	m.browsing = true
+	_, _ = m.Update(tea.KeyPressMsg{Text: "k"})
+	after := stripANSI(m.View().Content)
+	if before == after {
+		t.Fatalf("expected first scroll up from bottom to move viewport immediately")
+	}
+}

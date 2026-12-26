@@ -180,6 +180,7 @@ type Model struct {
 	modelContextSeq       uint64
 	pending, pendingName  string
 	viewOffset            int
+	lastPageHeight        int
 	blocks                []messageBlock
 	blockIndex            map[string]int
 	toolGroupsExpanded    map[string]bool
@@ -2451,14 +2452,17 @@ func (m *Model) scroll(delta int) tea.Cmd {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	rows := m.transcriptWithPermission()
-	page := m.height - len(composerLines(m.input, m.width)) - 2
-	topPadding, gapPadding, bottomPadding := composerPadding(m.height, false)
-	page -= topPadding + gapPadding + bottomPadding
-	if m.active && m.height >= 6 {
-		page--
-	}
-	if page < 1 {
-		page = 1
+	page := m.lastPageHeight
+	if page <= 0 {
+		page = m.height - len(composerLines(m.input, m.width)) - 1
+		topPadding, gapPadding, bottomPadding := composerPadding(m.height, false)
+		page -= topPadding + gapPadding + bottomPadding
+		if m.active && m.height >= 6 {
+			page--
+		}
+		if page < 1 {
+			page = 1
+		}
 	}
 	if delta < 0 && m.scrolled && m.viewOffset == 0 && !m.pastLoading && !m.pastExhausted {
 		before := m.oldestVisibleEvent()
@@ -2749,10 +2753,13 @@ func (m *Model) View() tea.View {
 	if bodyTarget < 1 {
 		bodyTarget = 1
 	}
+	m.lastPageHeight = bodyTarget
 	overlay := palette
 	overlayStart := 0
 	if len(popup) > 0 {
 		overlay = popup
+	} else if len(btw) > 0 {
+		overlay = btw
 	}
 	overlayCapacity := bodyTarget
 	if len(overlay) > overlayCapacity {
