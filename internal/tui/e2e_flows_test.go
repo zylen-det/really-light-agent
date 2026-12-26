@@ -370,11 +370,11 @@ func TestTUIStateAndPermissionFlowsE2E(t *testing.T) {
 		t.Fatalf("persisted theme = %q err=%v, want light", string(persisted), err)
 	}
 
-	// S19 & S20: /help -> Esc enters NORMAL -> /model finds on-screen help text -> Esc exits NORMAL.
+	// S19 & S20: /help -> Ctrl+B enters NORMAL -> /model finds on-screen help text -> Ctrl+B exits NORMAL.
 	typeTUIAndEnter(m, "/help")
-	m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEscape}))
+	m.Update(tea.KeyPressMsg(tea.Key{Code: 'b', Mod: tea.ModCtrl}))
 	if !m.browsing {
-		t.Fatal("expected Esc to enter browsing/NORMAL mode")
+		t.Fatal("expected Ctrl+B to enter browsing/NORMAL mode")
 	}
 	m.Update(tea.KeyPressMsg(tea.Key{Text: "/"}))
 	for _, r := range "model" {

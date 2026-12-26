@@ -67,9 +67,10 @@ func helpText() string {
 		{"Ctrl+K", "open command palette"},
 		{"Ctrl+E", "edit a long prompt"},
 		{"Shift+Enter", "insert a newline"},
-		{"Ctrl+C", "interrupt the active turn"},
+		{"Ctrl+B", "toggle Vim mode (scroll/search)"},
+		{"Ctrl+C", "quit the TUI"},
 		{"@skill", "insert an enabled skill reference (skills only)"},
-		{"Esc", "enter Vim mode"},
+		{"Esc", "cancel active turn"},
 	} {
 		lines = append(lines, fmt.Sprintf("  %-16s %s", item.name, item.description))
 	}

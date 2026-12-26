@@ -1649,15 +1649,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 		if isInterruptKey(k) {
-			if !m.active || m.interrupting {
-				return m, nil
-			}
-			client, id, epoch := m.current()
-			if client == nil {
-				return m, nil
-			}
-			m.interrupting = true
-			return m, func() tea.Msg { return interruptMsg{epoch: epoch, err: client.Cancel(context.Background(), id)} }
+			return m, func() tea.Msg { return tea.Quit() }
 		}
 		if k.Mod&tea.ModCtrl != 0 && (k.Code == 'y' || k.Code == 'n') && m.pending != "" && !m.permissionBusy {
 			id := m.pending
@@ -1926,7 +1918,22 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if cmd, consumed := m.paletteKey(k); consumed {
 			return m, cmd
 		}
+		if k.Mod&tea.ModCtrl != 0 && (k.Code == 'b' || k.Code == 'B') {
+			m.browsing = !m.browsing
+			m.vimG = false
+			return m, nil
+		}
 		if m.browsing {
+			if k.Code == tea.KeyEscape && m.active {
+				if !m.interrupting {
+					client, id, epoch := m.current()
+					if client != nil {
+						m.interrupting = true
+						return m, func() tea.Msg { return interruptMsg{epoch: epoch, err: client.Cancel(context.Background(), id)} }
+					}
+				}
+				return m, nil
+			}
 			return m, m.browseKey(k)
 		}
 		if k.Mod&tea.ModCtrl != 0 && (k.Code == 'e' || k.Code == 'E') {
@@ -1940,14 +1947,22 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		switch k.Code {
 		case tea.KeyEscape:
+			if m.active {
+				if !m.interrupting {
+					client, id, epoch := m.current()
+					if client != nil {
+						m.interrupting = true
+						return m, func() tea.Msg { return interruptMsg{epoch: epoch, err: client.Cancel(context.Background(), id)} }
+					}
+				}
+				return m, nil
+			}
 			if m.historyIndex >= 0 && m.historyIndex < len(m.promptHistory) && m.input == m.promptHistory[m.historyIndex] {
 				m.input = ""
 				m.inputCursor = -1
 				m.historyIndex = -1
 				return m, nil
 			}
-			m.browsing = true
-			m.vimG = false
 			return m, nil
 		case tea.KeyEnter:
 			if m.switchingTree {
@@ -2609,7 +2624,7 @@ func (m *Model) View() tea.View {
 		status = m.pastError
 	}
 	if m.browsing {
-		status = "NORMAL (i/Esc insert · j/k scroll · / search) · " + status
+		status = "NORMAL (i/Ctrl+B · j/k · /) · " + status
 	} else if m.model != "" {
 		model := strings.Join(strings.Fields(sanitize(m.model)), " ")
 		if reasoning := strings.Join(strings.Fields(sanitize(m.reasoning)), " "); reasoning != "" {

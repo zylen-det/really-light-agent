@@ -559,3 +559,64 @@ func TestThemeSubcommands(t *testing.T) {
 		t.Fatalf("expected theme list dialog after install, open=%v theme=%v", m.jumptoDialog.open, m.jumptoDialog.theme)
 	}
 }
+
+type cancelCaptureClient struct {
+	fakeClient
+	canceled int
+}
+
+func (c *cancelCaptureClient) Cancel(context.Context, string) error {
+	c.canceled++
+	return nil
+}
+
+func TestEscCancelsActiveRunAndCtrlCQuits(t *testing.T) {
+	fc := &cancelCaptureClient{fakeClient: fakeClient{ch: make(chan session.Event, 1)}}
+	m := New(Options{Client: fc, SessionID: "s1"})
+	m.active = true
+
+	// Esc while active cancels the run without entering Vim mode.
+	_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if cmd == nil {
+		t.Fatal("expected cancel cmd on Esc during active run")
+	}
+	if m.browsing {
+		t.Fatal("Esc during active run must not enter Vim mode")
+	}
+	_, _ = m.Update(cmd())
+	if fc.canceled != 1 {
+		t.Fatalf("canceled=%d, want 1", fc.canceled)
+	}
+
+	// Ctrl+B toggles Vim mode freely even while active.
+	_, _ = m.Update(tea.KeyPressMsg{Code: 'b', Mod: tea.ModCtrl})
+	if !m.browsing {
+		t.Fatal("expected Ctrl+B to enter Vim mode while active")
+	}
+	_, _ = m.Update(tea.KeyPressMsg{Code: 'b', Mod: tea.ModCtrl})
+	if m.browsing {
+		t.Fatal("expected Ctrl+B to exit Vim mode while active")
+	}
+
+	// Esc while active even if already in Vim mode also cancels the run.
+	m.interrupting = false
+	m.browsing = true
+	_, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if cmd == nil {
+		t.Fatal("expected cancel cmd on Esc from Vim mode during active run")
+	}
+	_, _ = m.Update(cmd())
+	if fc.canceled != 2 {
+		t.Fatalf("canceled=%d, want 2", fc.canceled)
+	}
+
+	// Ctrl+C quits the TUI.
+	_, cmd = m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	if cmd == nil {
+		t.Fatal("expected quit cmd on Ctrl+C")
+	}
+	if _, ok := cmd().(tea.QuitMsg); !ok {
+		t.Fatalf("expected tea.QuitMsg, got %T", cmd())
+	}
+}
+
