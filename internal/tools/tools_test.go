@@ -145,6 +145,54 @@ func TestReadAndGrepShowOneRevisionPerFile(t *testing.T) {
 		t.Fatalf("grep = %q", r.Content)
 	}
 }
+
+func TestEditWithFileRevisionAndLineNumbers(t *testing.T) {
+	d := t.TempDir()
+	p := filepath.Join(d, "a.txt")
+	if e := os.WriteFile(p, []byte("alpha\nbeta\ngamma\n"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	s := New(d)
+	req := session.Request{CWD: d, Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}
+	read := toolByName(t, s, req, "read")
+	edit := toolByName(t, s, req, "edit")
+
+	r, e := read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.txt"}`})
+	if e != nil || r.IsError {
+		t.Fatalf("read=%+v err=%v", r, e)
+	}
+	rev1 := revision([]byte("alpha\nbeta\ngamma\n"))
+	if !strings.Contains(r.Content, "[a.txt#"+rev1+"]\n1:alpha\n2:beta\n3:gamma\n") {
+		t.Fatalf("unexpected read output: %q", r.Content)
+	}
+
+	// Single-line edit using file revision + start line.
+	r, e = edit.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.txt","revision":"` + rev1 + `","start":2,"content":"BETA"}`})
+	if e != nil || r.IsError || !strings.Contains(r.Content, "revision ") {
+		t.Fatalf("edit=%+v err=%v", r, e)
+	}
+	got, _ := os.ReadFile(p)
+	if string(got) != "alpha\nBETA\ngamma\n" {
+		t.Fatalf("after single-line edit = %q", string(got))
+	}
+
+	// Reusing old revision must be rejected as stale.
+	r, e = edit.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.txt","revision":"` + rev1 + `","start":2,"content":"FAIL"}`})
+	if e != nil || !r.IsError || !strings.Contains(r.Content, "stale file revision") {
+		t.Fatalf("expected stale revision error, got %+v err=%v", r, e)
+	}
+
+	// Multi-line range delete using new revision.
+	rev2 := revision(got)
+	r, e = edit.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.txt","revision":"` + rev2 + `","start":1,"end":2,"content":""}`})
+	if e != nil || r.IsError {
+		t.Fatalf("delete edit=%+v err=%v", r, e)
+	}
+	got, _ = os.ReadFile(p)
+	if string(got) != "gamma\n" {
+		t.Fatalf("after range delete = %q", string(got))
+	}
+}
 func TestReadableHTMLBoundsAndSkipsScript(t *testing.T) {
 	s := readableHTML([]byte(`<html><script>secret()</script><body><h1>Hello</h1><p>world</p></body></html>`))
 	if s != "Hello world" {
