@@ -3,7 +3,7 @@
 Command output over 8 KiB is kept in a workspace-relative `.rla-outputs` file;
 the result includes the byte count and 4 KiB head and tail previews, including
 when the command fails. Smaller outputs are returned inline. `read` limits each
-response to 200 lines or approximately 16 KiB and reports the next `start` line
+response to 2000 lines or 50 KiB and reports total lines plus the next `start` line
 or `byte_offset`; `byte_limit` can be used with `byte_offset` for long lines.
 Search output is bounded and reports truncation when the search must be narrowed.
 

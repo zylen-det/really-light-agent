@@ -265,7 +265,7 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		}
 		return nil
 	}
-	read := fantasy.NewAgentTool("read", "Read a UTF-8 file inside the session workspace; output starts with [path#revision] followed by numbered lines", func(ctx context.Context, in pathInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	read := fantasy.NewAgentTool("read", "Read a UTF-8 file (up to 2000 lines or 50KB); returns [path#revision] and numbered lines. Use start/end or byte_offset/byte_limit to continue.", func(ctx context.Context, in pathInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		p, e := work.path(in.Path)
 		if e != nil && e.Error() != "exit status 1" {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
@@ -296,16 +296,25 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 			}
 			return fantasy.NewTextResponse(out), nil
 		}
+		lines := splitFileLines(b)
 		start, end := in.Start, in.End
 		if start < 1 {
 			start = 1
 		}
-		lines := strings.Split(string(b), "\n")
+		if len(lines) == 0 && in.Start > 1 {
+			return fantasy.NewTextErrorResponse(fmt.Sprintf("start line %d is beyond end of file (0 lines total)", in.Start)), nil
+		}
+		if len(lines) > 0 && start > len(lines) {
+			return fantasy.NewTextErrorResponse(fmt.Sprintf("start line %d is beyond end of file (%d lines total)", start, len(lines))), nil
+		}
+		if end > 0 && end < start {
+			return fantasy.NewTextErrorResponse(fmt.Sprintf("invalid line range %d-%d (end < start)", start, end)), nil
+		}
 		if end <= 0 || end > len(lines) {
 			end = len(lines)
 		}
 		tag := revision(b)
-		if in.Revision != "" && in.Revision == tag && req.ReadRevision != nil && req.ReadRevision(in.Path, tag, start, end) {
+		if len(lines) > 0 && in.Revision != "" && in.Revision == tag && req.ReadRevision != nil && req.ReadRevision(in.Path, tag, start, end) {
 			return fantasy.NewTextResponse("unchanged"), nil
 		}
 		return fantasy.NewTextResponse(formatReadRange(lines, in.Path, tag, start, end)), nil
@@ -364,7 +373,7 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		cmd := exec.CommandContext(ctx, "rg", args...)
 		cmd.Dir = work.root
 		var b, stderr bytes.Buffer
-		matches := &limitedWriter{w: &b, n: maxReadBytes}
+		matches := &limitedWriter{w: &b, n: maxSearchBytes}
 		cmd.Stdout = matches
 		cmd.Stderr = &limitedWriter{w: &stderr, n: 4096}
 		e := cmd.Run()
@@ -493,8 +502,9 @@ func parallel(t fantasy.AgentTool) {
 const (
 	commandInlineBytes  = 8 * 1024
 	commandPreviewBytes = 4 * 1024
-	maxReadBytes        = 16 * 1024
-	maxReadLines        = 200
+	maxReadBytes        = 50 * 1024
+	maxReadLines        = 2000
+	maxSearchBytes      = 16 * 1024
 )
 
 func artifactPreview(f *os.File, head []byte) string {
@@ -511,22 +521,33 @@ func artifactPreview(f *os.File, head []byte) string {
 	return fmt.Sprintf("head:\n%s\ntail:\n%s", strings.ToValidUTF8(string(head), "?"), strings.ToValidUTF8(string(tail[:n]), "?"))
 }
 func revision(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:8]) }
+func splitFileLines(b []byte) []string {
+	if len(b) == 0 {
+		return nil
+	}
+	return strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+}
+
 func formatReadRange(lines []string, path, tag string, start, end int) string {
 	var out strings.Builder
 	fmt.Fprintf(&out, "[%s#%s]\n", path, tag)
+	total := len(lines)
+	if total == 0 {
+		return out.String()
+	}
 	if start < 1 {
 		start = 1
 	}
-	if end > len(lines) {
-		end = len(lines)
+	if end > total {
+		end = total
 	}
 	offset := 0
-	for i := 0; i < start-1 && i < len(lines); i++ {
+	for i := 0; i < start-1 && i < total; i++ {
 		offset += len(lines[i]) + 1
 	}
 	for i := start; i <= end; i++ {
 		if i-start >= maxReadLines {
-			fmt.Fprintf(&out, "[output truncated; continue with start=%d]\n", i)
+			fmt.Fprintf(&out, "[output truncated; showing lines %d-%d of %d (%d-line limit); continue with start=%d]\n", start, i-1, total, maxReadLines, i)
 			break
 		}
 		prefix := fmt.Sprintf("%d:", i)
@@ -540,9 +561,9 @@ func formatReadRange(lines []string, path, tag string, start, end int) string {
 				for count > 0 && count < len(line) && !utf8.RuneStart(line[count]) {
 					count--
 				}
-				fmt.Fprintf(&out, "%s%s\n[output truncated; continue with byte_offset=%d]\n", prefix, strings.ToValidUTF8(line[:count], "?"), offset+count)
+				fmt.Fprintf(&out, "%s%s\n[output truncated; showing line %d of %d (50KB limit); continue with byte_offset=%d]\n", prefix, strings.ToValidUTF8(line[:count], "?"), i, total, offset+count)
 			} else {
-				fmt.Fprintf(&out, "[output truncated; continue with start=%d]\n", i)
+				fmt.Fprintf(&out, "[output truncated; showing lines %d-%d of %d (50KB limit); continue with start=%d]\n", start, i-1, total, i)
 			}
 			break
 		}

@@ -59,7 +59,7 @@ func TestSearchAuthorizationAndOutputLimit(t *testing.T) {
 	}
 	allowed = true
 	result, err = tool.Run(context.Background(), fantasy.ToolCall{Input: `{"query":"test"}`})
-	if err != nil || result.IsError || !called || len(result.Content) > maxReadBytes+50 || !strings.Contains(result.Content, "[search output truncated]") {
+	if err != nil || result.IsError || !called || len(result.Content) > maxSearchBytes+50 || !strings.Contains(result.Content, "[search output truncated]") {
 		t.Fatalf("output len=%d error=%v", len(result.Content), err)
 	}
 }

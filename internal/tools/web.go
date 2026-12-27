@@ -76,8 +76,8 @@ func webTools(req session.Request, browser *browserState, adapter SearchAdapter,
 		if e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
-		if len(b) > maxReadBytes {
-			b = strings.ToValidUTF8(b[:maxReadBytes], "?") + "\n[search output truncated]"
+		if len(b) > maxSearchBytes {
+			b = strings.ToValidUTF8(b[:maxSearchBytes], "?") + "\n[search output truncated]"
 		}
 		return fantasy.NewTextResponse(b), nil
 	})

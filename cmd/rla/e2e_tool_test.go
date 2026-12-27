@@ -899,3 +899,195 @@ func TestGeminiBatchEditToolEndToEnd(t *testing.T) {
 		}
 	}
 }
+
+func TestReadLargeChunkTruncationAndContinuationE2E(t *testing.T) {
+	var reqs []string
+	var step int
+	var firstRev string
+	var nextWideStart int
+	extractToolResult := func(body string, marker string) string {
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(body), &payload); err != nil {
+			t.Fatalf("unmarshal request: %v", err)
+		}
+		contents, _ := payload["contents"].([]any)
+		for i := len(contents) - 1; i >= 0; i-- {
+			c, _ := contents[i].(map[string]any)
+			parts, _ := c["parts"].([]any)
+			for _, p := range parts {
+				pm, _ := p.(map[string]any)
+				if fr, ok := pm["functionResponse"].(map[string]any); ok {
+					resp, _ := fr["response"].(map[string]any)
+					if s, ok := resp["result"].(string); ok && (marker == "" || strings.Contains(s, marker)) {
+						return s
+					}
+					if s, ok := resp["output"].(string); ok && (marker == "" || strings.Contains(s, marker)) {
+						return s
+					}
+					raw, _ := json.Marshal(fr)
+					if marker == "" || strings.Contains(string(raw), marker) {
+						return string(raw)
+					}
+				}
+			}
+		}
+		return body
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		reqs = append(reqs, string(body))
+		step++
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch step {
+		case 1:
+			// 1) Read small file in full.
+			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"small.txt\"}}}]},\"finishReason\":\"STOP\"}]}\n\n")
+		case 2:
+			smallOut := extractToolResult(string(body), "[small.txt#")
+			if !strings.Contains(smallOut, "1:alpha\n2:beta\n") || strings.Contains(smallOut, "[output truncated;") {
+				t.Fatalf("small file unexpected output: %q", smallOut)
+			}
+			// 2) Default read of 2500-line file.
+			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"big.txt\"}}}]},\"finishReason\":\"STOP\"}]}\n\n")
+		case 3:
+			big1 := extractToolResult(string(body), "[big.txt#")
+			idx := strings.Index(big1, "[big.txt#")
+			rest := big1[idx+len("[big.txt#"):]
+			firstRev = rest[:strings.IndexByte(rest, ']')]
+			if !strings.Contains(big1, "2000:line-2000\n[output truncated; showing lines 1-2000 of 2500 (2000-line limit); continue with start=2001]") || strings.Contains(big1, "2001:line-2001") {
+				t.Fatalf("big.txt first chunk unexpected: tail=%q", big1[max(0, len(big1)-200):])
+			}
+			// 3) Follow continuation offset start=2001.
+			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"big.txt\",\"start\":2001}}}]},\"finishReason\":\"STOP\"}]}\n\n")
+		case 4:
+			big2 := extractToolResult(string(body), "2001:line-2001")
+			if !strings.Contains(big2, "2500:line-2500\n") || strings.Contains(big2, "[output truncated;") {
+				t.Fatalf("big.txt second chunk unexpected: tail=%q", big2[max(0, len(big2)-200):])
+			}
+			// 4) Edit line 2499 using whole-file revision from the first truncated read.
+			fmt.Fprintf(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"edit\",\"args\":{\"path\":\"big.txt\",\"revision\":%q,\"start\":2499,\"content\":\"edited-2499\"}}}]},\"finishReason\":\"STOP\"}]}\n\n", firstRev)
+		case 5:
+			editOut := extractToolResult(string(body), "edited (start line 2499")
+			if !strings.Contains(editOut, "edited (start line 2499") {
+				t.Fatalf("edit after truncated read failed: %q", editOut)
+			}
+			// 5) Default read of wide.txt (>50KB in <2000 lines).
+			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"wide.txt\"}}}]},\"finishReason\":\"STOP\"}]}\n\n")
+		case 6:
+			wide1 := extractToolResult(string(body), "[wide.txt#")
+			if !strings.Contains(wide1, "of 600 (50KB limit); continue with start=") {
+				t.Fatalf("wide.txt first chunk missing 50KB notice: tail=%q", wide1[max(0, len(wide1)-200):])
+			}
+			const marker = "continue with start="
+			pos := strings.LastIndex(wide1, marker)
+			if pos < 0 {
+				t.Fatalf("missing start= in %q", wide1)
+			}
+			tail := wide1[pos+len(marker):]
+			if end := strings.IndexByte(tail, ']'); end > 0 {
+				tail = tail[:end]
+			}
+			if _, err := fmt.Sscanf(tail, "%d", &nextWideStart); err != nil || nextWideStart <= 1 || nextWideStart >= 600 {
+				t.Fatalf("bad nextWideStart from %q: %v", tail, err)
+			}
+			fmt.Fprintf(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"wide.txt\",\"start\":%d}}}]},\"finishReason\":\"STOP\"}]}\n\n", nextWideStart)
+		default:
+			wide2 := extractToolResult(string(body), "600:")
+			if !strings.Contains(wide2, fmt.Sprintf("%d:", nextWideStart)) || !strings.Contains(wide2, "600:") || strings.Contains(wide2, "[output truncated;") {
+				t.Fatalf("wide.txt continuation unexpected: tail=%q", wide2[max(0, len(wide2)-200):])
+			}
+			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"All reads verified.\"}]},\"finishReason\":\"STOP\"}]}\n\n")
+		}
+	}))
+	defer srv.Close()
+
+	root := t.TempDir()
+	workDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workDir, "small.txt"), []byte("alpha\nbeta\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var bigBuf strings.Builder
+	for i := 1; i <= 2500; i++ {
+		fmt.Fprintf(&bigBuf, "line-%d\n", i)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "big.txt"), []byte(bigBuf.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	wideLine := strings.Repeat("w", 140) + "\n"
+	if err := os.WriteFile(filepath.Join(workDir, "wide.txt"), []byte(strings.Repeat(wideLine, 600)), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	blob, err := json.Marshal(map[string]engine.ProviderConfig{
+		"gemini": {ID: "gemini", Name: "gemini", Protocol: "completions", BaseURL: srv.URL + "/v1beta", Connected: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "providers.json"), blob, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := engine.OpenCatalog(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds, err := engine.OpenCredentials(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RLA_API_KEY_GEMINI", "test-key")
+
+	ts := tools.New(root)
+	defer ts.Close()
+	r := engine.New(root, engine.Config{
+		Catalog: cat, Credentials: creds, Factory: engine.DefaultFactory(creds, cat),
+		Tools: ts.Tools, SkillLookup: ts.SkillContent,
+	})
+	mgr, err := session.New(filepath.Join(root, "sessions"), r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	snap, err := mgr.Create(workDir, "gemini/gemini-2.5-flash", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.SetPermissionMode(snap.ID, "yolo"); err != nil {
+		t.Fatal(err)
+	}
+	_, events, cancelSub, err := mgr.Subscribe(snap.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancelSub()
+
+	if _, err := mgr.Submit(snap.ID, "req-read-e2e", "verify read chunking", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.After(5 * time.Second)
+	for turnDone := false; !turnDone; {
+		select {
+		case ev := <-events:
+			if ev.Type == "error" {
+				t.Fatalf("unexpected error event: %s", ev.Text)
+			}
+			if ev.Type == "turn_end" {
+				turnDone = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for turn_end")
+		}
+	}
+
+	edited, err := os.ReadFile(filepath.Join(workDir, "big.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(edited), "line-2498\nedited-2499\nline-2500\n") {
+		t.Fatalf("big.txt edit not applied properly")
+	}
+	_ = reqs
+}

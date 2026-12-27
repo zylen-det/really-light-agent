@@ -60,17 +60,27 @@ func TestLongCommandOutputStoredAndReadable(t *testing.T) {
 	}
 }
 
-func TestReadLimitsLinesAndReportsContinuation(t *testing.T) {
+func TestReadExplicitRangeRespectsLineAndByteCaps(t *testing.T) {
 	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "lines.txt"), []byte(strings.Repeat("line\n", 300)), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "lines.txt"), []byte(strings.Repeat("line\n", 2500)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	wideLine := strings.Repeat("w", 140) + "\n"
+	if err := os.WriteFile(filepath.Join(root, "wide.txt"), []byte(strings.Repeat(wideLine, 600)), 0600); err != nil {
 		t.Fatal(err)
 	}
 	set := New(root)
 	defer set.Close()
 	read := toolByName(t, set, session.Request{CWD: root}, "read")
-	result, err := read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"lines.txt"}`})
-	if err != nil || result.IsError || !strings.Contains(result.Content, "200:line\n[output truncated; continue with start=201]") || strings.Contains(result.Content, "201:line") {
-		t.Fatalf("result=%q err=%v", result.Content, err)
+
+	result, err := read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"lines.txt","start":100,"end":2500}`})
+	if err != nil || result.IsError || !strings.Contains(result.Content, "2099:line\n[output truncated; showing lines 100-2099 of 2500 (2000-line limit); continue with start=2100]") || strings.Contains(result.Content, "2100:line") {
+		t.Fatalf("explicit line cap result=%q err=%v", result.Content, err)
+	}
+
+	byteRes, err := read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"wide.txt","start":10,"end":600}`})
+	if err != nil || byteRes.IsError || !strings.Contains(byteRes.Content, "of 600 (50KB limit); continue with start=") || len(byteRes.Content) > maxReadBytes+200 {
+		t.Fatalf("explicit byte cap len=%d err=%v tail=%q", len(byteRes.Content), err, byteRes.Content[max(0, len(byteRes.Content)-120):])
 	}
 }
 

@@ -61,7 +61,10 @@ func (r *revisionState) Read(path, revision string, start, end int) bool {
 	if hex.EncodeToString(h[:8]) != revision {
 		return false
 	}
-	lineCount := len(strings.Split(string(b), "\n"))
+	lineCount := 0
+	if len(b) > 0 {
+		lineCount = len(strings.Split(strings.TrimSuffix(string(b), "\n"), "\n"))
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	ids := map[string]bool{}
