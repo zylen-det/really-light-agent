@@ -437,7 +437,10 @@ func (h *EditorAdapter) Handle(ctx context.Context, r Request) (any, error) {
 					// buffered history event because replayInitial treats its after
 					// argument as the event cursor.
 					first := h.replayInitial(ctx, p.SessionID, 0, ch)
-					go func() { defer closeFn(); h.forwardFrom(ctx, p.SessionID, startSnap.TurnID, ch, first, true, startSnap.Seq) }()
+					go func() {
+						defer closeFn()
+						h.forwardFrom(ctx, p.SessionID, startSnap.TurnID, ch, first, true, startSnap.Seq)
+					}()
 				case "recent":
 					recent, ch, closeFn, se := h.Manager.SubscribeRecent(p.SessionID, spec.Limit)
 					if se != nil {
@@ -1036,6 +1039,12 @@ func buildSessionUpdate(ev session.Event, protocolVersion uint32, replay bool) (
 		_ = json.Unmarshal(ev.Data, &usage)
 		update["used"] = usage.ContextUsed
 		update["size"] = usage.ContextMax
+		if len(ev.Data) > 0 {
+			var detail any
+			if json.Unmarshal(ev.Data, &detail) == nil {
+				rlaMeta["usage"] = detail
+			}
+		}
 	case "tool_call_update":
 		rlaMeta["messageId"] = messageID
 		for key, value := range toolCallUpdate(ev) {

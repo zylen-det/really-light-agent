@@ -236,7 +236,22 @@ export interface SessionSnapshot {
   title?: string;
   updatedAt?: string;
   compactCount: number;
-  contextUsage?: { context_used?: number; context_max?: number };
+  contextUsage?: {
+    context_used?: number;
+    context_max?: number;
+    input?: number;
+    input_total?: number;
+    cache_read?: number;
+    cache_write?: number;
+    output?: number;
+    reasoning?: number;
+    total?: number;
+    input_known?: boolean;
+    cache_known?: boolean;
+    output_known?: boolean;
+    reasoning_known?: boolean;
+    total_known?: boolean;
+  };
   contextUsageKnown: boolean;
 }
 
@@ -319,6 +334,18 @@ export interface PendingElicitation {
 export interface UsageUpdate {
   used: number;
   size: number;
+  input?: number;
+  inputTotal?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  output?: number;
+  reasoning?: number;
+  total?: number;
+  inputKnown?: boolean;
+  cacheKnown?: boolean;
+  outputKnown?: boolean;
+  reasoningKnown?: boolean;
+  totalKnown?: boolean;
   cost?: { amount: number; currency: string };
 }
 

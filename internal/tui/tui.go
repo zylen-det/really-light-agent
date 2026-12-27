@@ -245,6 +245,7 @@ type Model struct {
 	herdr                 *herdrReporter
 }
 type usage struct {
+	seen      bool
 	tps       float64
 	ttft      int64
 	used, max int64
@@ -252,10 +253,18 @@ type usage struct {
 	maxKnown  bool
 	// Cumulative prompt-token counts for the cache hit rate: input counts
 	// non-cached prompt tokens, so the rate is cacheRead/(input+cacheRead+cacheWrite).
-	input      int64
-	cacheRead  int64
-	cacheWrite int64
-	cacheKnown bool
+	input          int64
+	inputTotal     int64
+	cacheRead      int64
+	cacheWrite     int64
+	output         int64
+	reasoning      int64
+	total          int64
+	inputKnown     bool
+	cacheKnown     bool
+	outputKnown    bool
+	reasoningKnown bool
+	totalKnown     bool
 }
 type eventsMsg struct {
 	events    []session.Event
@@ -1436,10 +1445,12 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.model != v.model {
 			m.reasoning = ""
 			m.contextMax = 0
+			m.metrics.seen = false
 			m.metrics.used, m.metrics.usedKnown = 0, false
 			m.metrics.max, m.metrics.maxKnown = 0, false
-			m.metrics.input, m.metrics.cacheRead, m.metrics.cacheWrite = 0, 0, 0
-			m.metrics.cacheKnown = false
+			m.metrics.input, m.metrics.inputTotal, m.metrics.cacheRead, m.metrics.cacheWrite = 0, 0, 0, 0
+			m.metrics.output, m.metrics.reasoning, m.metrics.total = 0, 0, 0
+			m.metrics.inputKnown, m.metrics.cacheKnown, m.metrics.outputKnown, m.metrics.reasoningKnown, m.metrics.totalKnown = false, false, false, false, false
 		}
 		m.model = v.model
 		m.modelDialog.close()
@@ -2646,6 +2657,9 @@ func (m *Model) View() tea.View {
 	if rate := formatCacheRate(m.metrics); rate != "" {
 		contextStatus += " · " + rate
 	}
+	if m.metrics.reasoningKnown && m.metrics.reasoning > 0 {
+		contextStatus += " · Reason " + formatCount(m.metrics.reasoning)
+	}
 	status := contextStatus
 	if m.permissionMode == "ask" {
 		status = "ASK · " + contextStatus
@@ -2964,9 +2978,11 @@ func (m *Model) applySnapshotContext(snapshot session.Snapshot) {
 	if !snapshot.ContextUsageKnown {
 		return
 	}
+	m.metrics.seen = false
 	m.metrics.used, m.metrics.usedKnown = 0, false
-	m.metrics.input, m.metrics.cacheRead, m.metrics.cacheWrite = 0, 0, 0
-	m.metrics.cacheKnown = false
+	m.metrics.input, m.metrics.inputTotal, m.metrics.cacheRead, m.metrics.cacheWrite = 0, 0, 0, 0
+	m.metrics.output, m.metrics.reasoning, m.metrics.total = 0, 0, 0
+	m.metrics.inputKnown, m.metrics.cacheKnown, m.metrics.outputKnown, m.metrics.reasoningKnown, m.metrics.totalKnown = false, false, false, false, false
 	if len(snapshot.ContextUsage) > 0 {
 		m.metrics = mergeUsage(m.metrics, snapshot.ContextUsage, m.contextMax)
 	}
@@ -3036,14 +3052,22 @@ func wrap(s string, width int) []string {
 }
 func decodeUsage(raw []byte, max int64) usage {
 	var x struct {
-		TPS        float64 `json:"tps"`
-		TTFT       int64   `json:"ttft_ms"`
-		Used       int64   `json:"context_used"`
-		Max        int64   `json:"context_max"`
-		Input      int64   `json:"input"`
-		CacheRead  int64   `json:"cache_read"`
-		CacheWrite int64   `json:"cache_write"`
-		CacheKnown bool    `json:"cache_known"`
+		TPS            float64 `json:"tps"`
+		TTFT           int64   `json:"ttft_ms"`
+		Used           int64   `json:"context_used"`
+		Max            int64   `json:"context_max"`
+		Input          int64   `json:"input"`
+		InputTotal     int64   `json:"input_total"`
+		CacheRead      int64   `json:"cache_read"`
+		CacheWrite     int64   `json:"cache_write"`
+		Output         int64   `json:"output"`
+		Reasoning      int64   `json:"reasoning"`
+		Total          int64   `json:"total"`
+		InputKnown     bool    `json:"input_known"`
+		CacheKnown     bool    `json:"cache_known"`
+		OutputKnown    bool    `json:"output_known"`
+		ReasoningKnown bool    `json:"reasoning_known"`
+		TotalKnown     bool    `json:"total_known"`
 	}
 	_ = json.Unmarshal(raw, &x)
 	var fields map[string]json.RawMessage
@@ -3066,12 +3090,37 @@ func decodeUsage(raw []byte, max int64) usage {
 	} else if xmax <= 0 {
 		maxKnown = maxKnown || max > 0
 	}
-	return usage{tps: x.TPS, ttft: x.TTFT, used: x.Used, max: xmax, usedKnown: usedKnown, maxKnown: maxKnown,
-		input: x.Input, cacheRead: x.CacheRead, cacheWrite: x.CacheWrite, cacheKnown: x.CacheKnown}
+	return usage{
+		seen:           len(fields) > 0,
+		tps:            x.TPS,
+		ttft:           x.TTFT,
+		used:           x.Used,
+		max:            xmax,
+		usedKnown:      usedKnown,
+		maxKnown:       maxKnown,
+		input:          x.Input,
+		inputTotal:     x.InputTotal,
+		cacheRead:      x.CacheRead,
+		cacheWrite:     x.CacheWrite,
+		output:         x.Output,
+		reasoning:      x.Reasoning,
+		total:          x.Total,
+		inputKnown:     x.InputKnown,
+		cacheKnown:     x.CacheKnown,
+		outputKnown:    x.OutputKnown,
+		reasoningKnown: x.ReasoningKnown,
+		totalKnown:     x.TotalKnown,
+	}
 }
 
 func mergeUsage(previous usage, raw []byte, fallbackMax int64) usage {
 	next := decodeUsage(raw, fallbackMax)
+	if !previous.seen {
+		return next
+	}
+	if !next.seen {
+		return previous
+	}
 	if next.tps == 0 && previous.tps != 0 {
 		next.tps = previous.tps
 	}
@@ -3084,15 +3133,21 @@ func mergeUsage(previous usage, raw []byte, fallbackMax int64) usage {
 	if !next.maxKnown && previous.maxKnown {
 		next.max, next.maxKnown = previous.max, true
 	}
-	// Cache counters accumulate across every LLM call in the scope so the
-	// reported rate covers the whole turn (or session), not just the last
-	// call.
+	// Accumulate counters across every LLM call in the scope; propagate
+	// unknown strictly so an aggregate never claims full knowledge if any step
+	// lacked a field.
+	next.inputKnown = previous.inputKnown && next.inputKnown
+	next.cacheKnown = previous.cacheKnown && next.cacheKnown
+	next.outputKnown = previous.outputKnown && next.outputKnown
+	next.reasoningKnown = previous.reasoningKnown && next.reasoningKnown
+	next.totalKnown = previous.totalKnown && next.totalKnown
 	next.input += previous.input
+	next.inputTotal += previous.inputTotal
 	next.cacheRead += previous.cacheRead
 	next.cacheWrite += previous.cacheWrite
-	if !next.cacheKnown && previous.cacheKnown {
-		next.cacheKnown = true
-	}
+	next.output += previous.output
+	next.reasoning += previous.reasoning
+	next.total += previous.total
 	return next
 }
 

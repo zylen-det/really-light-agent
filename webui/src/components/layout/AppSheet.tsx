@@ -726,6 +726,36 @@ export const AppSheet: FC<AppSheetProps> = ({
             value={`${(usage.used / 1000).toFixed(1)}k / ${usage.size > 0 ? `${(usage.size / 1000).toFixed(0)}k` : "—"}`}
             percentage={usage.size === 0 ? 0 : Math.round((usage.used / usage.size) * 100)}
           />
+          {usage.cacheKnown && (() => {
+            const uncached = usage.input ?? 0;
+            const cached = usage.cacheRead ?? 0;
+            const cacheWrite = usage.cacheWrite ?? 0;
+            const promptTotal = uncached + cached + cacheWrite;
+            const hitPct = promptTotal > 0 ? Math.round((cached / promptTotal) * 100) : 0;
+            return (
+              <UsageMetric
+                label="Cache hit"
+                value={`${hitPct}% · ${cached.toLocaleString()} cached / ${uncached.toLocaleString()} uncached`}
+                percentage={hitPct}
+              />
+            );
+          })()}
+          {usage.inputKnown && !usage.cacheKnown && (
+            <div className="sheet-section">
+              Input · {(usage.inputTotal ?? usage.input ?? 0).toLocaleString()} tokens
+            </div>
+          )}
+          {usage.outputKnown && (
+            <div className="sheet-section">
+              Output · {(usage.output ?? 0).toLocaleString()} tokens
+              {usage.reasoningKnown ? ` (${(usage.reasoning ?? 0).toLocaleString()} reasoning)` : ""}
+            </div>
+          )}
+          {!usage.outputKnown && usage.reasoningKnown && (
+            <div className="sheet-section">
+              Reasoning · {(usage.reasoning ?? 0).toLocaleString()} tokens
+            </div>
+          )}
           {usage.cost && (
             <div className="sheet-section">
               Cumulative cost · {usage.cost.amount.toFixed(3)} {usage.cost.currency}

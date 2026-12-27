@@ -13,18 +13,134 @@ import (
 	"github.com/mattn/go-runewidth"
 )
 
-func encodeContextUsage(used, max, input, cacheRead, cacheWrite int64, cacheKnown bool) json.RawMessage {
-	data := map[string]any{"context_used": used}
-	if max > 0 {
-		data["context_max"] = max
+type usageEventPayload struct {
+	Model          string `json:"usage_model"`
+	Used           *int64 `json:"context_used"`
+	Max            int64  `json:"context_max"`
+	Input          int64  `json:"input"`
+	InputTotal     int64  `json:"input_total"`
+	CacheRead      int64  `json:"cache_read"`
+	CacheWrite     int64  `json:"cache_write"`
+	Output         int64  `json:"output"`
+	Reasoning      int64  `json:"reasoning"`
+	Total          int64  `json:"total"`
+	InputKnown     bool   `json:"input_known"`
+	CacheKnown     bool   `json:"cache_known"`
+	OutputKnown    bool   `json:"output_known"`
+	ReasoningKnown bool   `json:"reasoning_known"`
+	TotalKnown     bool   `json:"total_known"`
+}
+
+// usageAggregate accumulates session-level usage across steps/turns since the
+// last compaction summary. Known flags use strict all-known propagation: if any
+// usage event in the scope has a field unknown, the aggregate keeps it unknown
+// rather than claiming full knowledge or fabricating zeros.
+type usageAggregate struct {
+	seen           bool
+	used           int64
+	max            int64
+	input          int64
+	inputTotal     int64
+	cacheRead      int64
+	cacheWrite     int64
+	output         int64
+	reasoning      int64
+	total          int64
+	inputKnown     bool
+	cacheKnown     bool
+	outputKnown    bool
+	reasoningKnown bool
+	totalKnown     bool
+}
+
+func (a *usageAggregate) reset() {
+	*a = usageAggregate{}
+}
+
+func (a *usageAggregate) add(u usageEventPayload, updateContext bool) {
+	if u.Used == nil || *u.Used <= 0 {
+		return
 	}
-	if cacheKnown {
-		data["cache_read"] = cacheRead
-		data["cache_write"] = cacheWrite
-		if input > 0 {
-			data["input"] = input
+	if !a.seen {
+		a.seen = true
+		a.used = *u.Used
+		a.max = u.Max
+		a.inputKnown = u.InputKnown
+		a.cacheKnown = u.CacheKnown
+		a.outputKnown = u.OutputKnown
+		a.reasoningKnown = u.ReasoningKnown
+		a.totalKnown = u.TotalKnown
+	} else {
+		if updateContext {
+			a.used = *u.Used
+			a.max = u.Max
+		}
+		a.inputKnown = a.inputKnown && u.InputKnown
+		a.cacheKnown = a.cacheKnown && u.CacheKnown
+		a.outputKnown = a.outputKnown && u.OutputKnown
+		a.reasoningKnown = a.reasoningKnown && u.ReasoningKnown
+		a.totalKnown = a.totalKnown && u.TotalKnown
+	}
+	if u.CacheKnown {
+		a.input += u.Input
+		a.cacheRead += u.CacheRead
+		a.cacheWrite += u.CacheWrite
+	}
+	if u.InputKnown {
+		if u.InputTotal > 0 || (u.Input == 0 && u.CacheRead == 0 && u.CacheWrite == 0) {
+			a.inputTotal += u.InputTotal
+		} else {
+			a.inputTotal += u.Input + u.CacheRead + u.CacheWrite
+		}
+		if !u.CacheKnown {
+			a.input += u.Input
+		}
+	}
+	if u.OutputKnown {
+		a.output += u.Output
+	}
+	if u.ReasoningKnown {
+		a.reasoning += u.Reasoning
+	}
+	if u.TotalKnown {
+		a.total += u.Total
+	}
+}
+
+func (a usageAggregate) encode() json.RawMessage {
+	if !a.seen {
+		return nil
+	}
+	data := map[string]any{"context_used": a.used}
+	if a.max > 0 {
+		data["context_max"] = a.max
+	}
+	if a.cacheKnown {
+		data["cache_read"] = a.cacheRead
+		data["cache_write"] = a.cacheWrite
+		if a.input > 0 || a.inputKnown {
+			data["input"] = a.input
 		}
 		data["cache_known"] = true
+	}
+	if a.inputKnown {
+		data["input_total"] = a.inputTotal
+		if !a.cacheKnown && a.input > 0 {
+			data["input"] = a.input
+		}
+		data["input_known"] = true
+	}
+	if a.outputKnown {
+		data["output"] = a.output
+		data["output_known"] = true
+	}
+	if a.reasoningKnown {
+		data["reasoning"] = a.reasoning
+		data["reasoning_known"] = true
+	}
+	if a.totalKnown {
+		data["total"] = a.total
+		data["total_known"] = true
 	}
 	encoded, _ := json.Marshal(data)
 	return encoded
@@ -49,13 +165,7 @@ func latestContextUsage(path, leaf, model string) (json.RawMessage, error) {
 	remaining := info.Size()
 	var carry []byte
 	first := true
-	var (
-		usageSeen             bool
-		usageUsed, usageMax   int64
-		cacheSeen             bool
-		cacheInput, cacheRead int64
-		cacheWrite            int64
-	)
+	var agg usageAggregate
 	failedTurns := make(map[string]bool)
 	for remaining > 0 {
 		size := min(int64(64*1024), remaining)
@@ -95,25 +205,14 @@ func latestContextUsage(path, leaf, model string) (json.RawMessage, error) {
 				continue
 			}
 			if event.Type == "summary" {
-				// Cache counters accumulated since the last compaction stay
-				// unknown across it; report context usage without them.
-				if !cacheSeen && usageSeen {
-					return encodeContextUsage(usageUsed, usageMax, 0, 0, 0, false), nil
-				}
-				return nil, nil
+				// Counters accumulated since the last compaction stay unknown
+				// across it; return whatever was accumulated after the summary.
+				return agg.encode(), nil
 			}
 			if event.Type != "usage" {
 				continue
 			}
-			var u struct {
-				Model      string `json:"usage_model"`
-				Used       *int64 `json:"context_used"`
-				Max        int64  `json:"context_max"`
-				Input      int64  `json:"input"`
-				CacheRead  int64  `json:"cache_read"`
-				CacheWrite int64  `json:"cache_write"`
-				CacheKnown bool   `json:"cache_known"`
-			}
+			var u usageEventPayload
 			if json.Unmarshal(event.Data, &u) != nil {
 				continue
 			}
@@ -124,15 +223,8 @@ func latestContextUsage(path, leaf, model string) (json.RawMessage, error) {
 				continue
 			}
 			// Remember the newest context usage; keep scanning toward the
-			// start of history to accumulate the session-level cache
-			// counters (capped by the tail scan window).
-			usageUsed, usageMax, usageSeen = *u.Used, u.Max, true
-			if u.CacheKnown {
-				cacheSeen = true
-				cacheInput += u.Input
-				cacheRead += u.CacheRead
-				cacheWrite += u.CacheWrite
-			}
+			// start of history to accumulate session-level counters.
+			agg.add(u, false)
 		}
 		if remaining > 0 {
 			carry = append(carry[:0], parts[0]...)
@@ -141,10 +233,7 @@ func latestContextUsage(path, leaf, model string) (json.RawMessage, error) {
 			}
 		}
 	}
-	if usageSeen {
-		return encodeContextUsage(usageUsed, usageMax, cacheInput, cacheRead, cacheWrite, cacheSeen), nil
-	}
-	return nil, nil
+	return agg.encode(), nil
 }
 
 // recentWindow reads backward in fixed-sized chunks and stops once the

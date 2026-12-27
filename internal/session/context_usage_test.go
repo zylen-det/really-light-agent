@@ -143,3 +143,56 @@ func TestSnapshotAccumulatesSessionCacheRate(t *testing.T) {
 		t.Fatalf("accumulated cache usage %s", got.ContextUsage)
 	}
 }
+
+func TestSnapshotStrictUnknownPropagationAndLegacyLoad(t *testing.T) {
+	root := t.TempDir()
+	m, err := New(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := m.Create(root, "codex/gpt-6-luna", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, _ := m.state(snap.ID)
+	state.mu.Lock()
+	// Turn 1: all fields known (including explicit 0 cache_read).
+	state.appendLocked(Entry{Type: "usage", Data: json.RawMessage(`{"context_used":500,"context_max":272000,"usage_model":"codex/gpt-6-luna","input":500,"input_total":500,"cache_read":0,"output":40,"reasoning":20,"total":540,"input_known":true,"cache_known":true,"output_known":true,"reasoning_known":true,"total_known":true}`)})
+	// Turn 2: reasoning_known is false -> aggregate must drop reasoning_known to false,
+	// while keeping cache_known/input_known/output_known/total_known true.
+	state.appendLocked(Entry{Type: "usage", Data: json.RawMessage(`{"context_used":800,"context_max":272000,"usage_model":"codex/gpt-6-luna","input":300,"input_total":800,"cache_read":500,"output":30,"total":830,"input_known":true,"cache_known":true,"output_known":true,"reasoning_known":false,"total_known":true}`)})
+	state.mu.Unlock()
+	m.Close()
+
+	m, err = New(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	got, err := m.Get(snap.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var u struct {
+		Used           int64 `json:"context_used"`
+		Input          int64 `json:"input"`
+		InputTotal     int64 `json:"input_total"`
+		CacheRead      int64 `json:"cache_read"`
+		Output         int64 `json:"output"`
+		Total          int64 `json:"total"`
+		InputKnown     bool  `json:"input_known"`
+		CacheKnown     bool  `json:"cache_known"`
+		OutputKnown    bool  `json:"output_known"`
+		ReasoningKnown bool  `json:"reasoning_known"`
+		TotalKnown     bool  `json:"total_known"`
+	}
+	if err = json.Unmarshal(got.ContextUsage, &u); err != nil {
+		t.Fatal(err)
+	}
+	if !u.CacheKnown || !u.InputKnown || !u.OutputKnown || !u.TotalKnown || u.ReasoningKnown {
+		t.Fatalf("unexpected known propagation: %s", got.ContextUsage)
+	}
+	if u.Used != 800 || u.Input != 800 || u.InputTotal != 1300 || u.CacheRead != 500 || u.Output != 70 || u.Total != 1370 {
+		t.Fatalf("unexpected aggregated totals: %s", got.ContextUsage)
+	}
+}

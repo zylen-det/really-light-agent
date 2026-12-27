@@ -192,10 +192,8 @@ type sessionState struct {
 	// turnStartedAt marks when the current turn began; finish reports the
 	// total turn duration (LLM plus tool execution) to frontends.
 	turnStartedAt time.Time
-	// Accumulated prompt-token cache counters back the session-level cache
-	// hit rate reported in the context usage snapshot.
-	cacheInput, cacheRead, cacheWrite int64
-	cacheKnown                        bool
+	// Accumulated session-level usage counters back the context usage snapshot.
+	usageAgg usageAggregate
 	// toolStarts tracks in-flight tool call ids so tool durations can be
 	// accumulated into turnToolMS while the turn is running.
 	toolStarts map[string]time.Time
@@ -1763,7 +1761,7 @@ func (s *sessionState) appendPersistedOnlyLocked(e Entry) (Event, bool) {
 	}
 	if e.Type == "summary" {
 		s.contextUsage, s.contextUsageKnown = nil, true
-		s.cacheInput, s.cacheRead, s.cacheWrite, s.cacheKnown = 0, 0, 0, false
+		s.usageAgg.reset()
 		s.ensureCompactCountLocked()
 		s.compactCount++
 		var data map[string]json.RawMessage
@@ -1778,28 +1776,10 @@ func (s *sessionState) appendPersistedOnlyLocked(e Entry) (Event, bool) {
 		}
 	}
 	if e.Type == "usage" {
-		var u struct {
-			Model      string `json:"usage_model"`
-			Used       *int64 `json:"context_used"`
-			Max        int64  `json:"context_max"`
-			Input      int64  `json:"input"`
-			CacheRead  int64  `json:"cache_read"`
-			CacheWrite int64  `json:"cache_write"`
-			CacheKnown bool   `json:"cache_known"`
-		}
+		var u usageEventPayload
 		if json.Unmarshal(e.Data, &u) == nil && u.Used != nil && *u.Used > 0 && (u.Model == "" || u.Model == s.model) {
-			if u.CacheKnown {
-				// The cache hit rate is session-level, so cache counters
-				// accumulate across the whole session, not just the latest
-				// usage event.
-				s.cacheInput += u.Input
-				s.cacheRead += u.CacheRead
-				s.cacheWrite += u.CacheWrite
-				s.cacheKnown = true
-				s.contextUsage = encodeContextUsage(*u.Used, u.Max, s.cacheInput, s.cacheRead, s.cacheWrite, s.cacheKnown)
-			} else {
-				s.contextUsage = encodeContextUsage(*u.Used, u.Max, 0, 0, 0, false)
-			}
+			s.usageAgg.add(u, true)
+			s.contextUsage = s.usageAgg.encode()
 			s.contextUsageKnown = true
 		}
 	}
@@ -1978,13 +1958,9 @@ func (m *Manager) Switch(id, leaf string) error {
 
 func (s *sessionState) recomputeContextUsageLocked() {
 	s.contextUsage, s.contextUsageKnown = nil, true
-	s.cacheInput, s.cacheRead, s.cacheWrite, s.cacheKnown = 0, 0, 0, false
+	s.usageAgg.reset()
 	chain := s.activeChain()
 	failedTurns := failedTurnsFromChain(chain)
-	var (
-		usageSeen           bool
-		usageUsed, usageMax int64
-	)
 	for i := len(chain) - 1; i >= 0; i-- {
 		ev := chain[i].Event()
 		if ev.TurnID != "" && failedTurns[ev.TurnID] {
@@ -1994,39 +1970,22 @@ func (s *sessionState) recomputeContextUsageLocked() {
 			continue
 		}
 		if ev.Type == "summary" {
-			usageSeen = false
-			usageUsed, usageMax = 0, 0
-			s.cacheInput, s.cacheRead, s.cacheWrite, s.cacheKnown = 0, 0, 0, false
-			continue
+			break
 		}
 		if ev.Type != "usage" {
 			continue
 		}
-		var u struct {
-			Model      string `json:"usage_model"`
-			Used       *int64 `json:"context_used"`
-			Max        int64  `json:"context_max"`
-			Input      int64  `json:"input"`
-			CacheRead  int64  `json:"cache_read"`
-			CacheWrite int64  `json:"cache_write"`
-			CacheKnown bool   `json:"cache_known"`
-		}
+		var u usageEventPayload
 		if json.Unmarshal(ev.Data, &u) != nil || u.Used == nil || *u.Used <= 0 {
 			continue
 		}
 		if u.Model != "" && s.model != "" && u.Model != s.model {
 			continue
 		}
-		usageUsed, usageMax, usageSeen = *u.Used, u.Max, true
-		if u.CacheKnown {
-			s.cacheInput += u.Input
-			s.cacheRead += u.CacheRead
-			s.cacheWrite += u.CacheWrite
-			s.cacheKnown = true
-		}
+		s.usageAgg.add(u, false)
 	}
-	if usageSeen {
-		s.contextUsage = encodeContextUsage(usageUsed, usageMax, s.cacheInput, s.cacheRead, s.cacheWrite, s.cacheKnown)
+	if s.usageAgg.seen {
+		s.contextUsage = s.usageAgg.encode()
 	}
 }
 func (m *Manager) Fork(id, leaf string) (Snapshot, error) {

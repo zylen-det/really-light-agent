@@ -107,24 +107,6 @@ func (r *revisionState) Read(path, revision string, start, end int) bool {
 	return true
 }
 
-// Usage is deliberately provider-neutral and is safe to expose in events.
-type Usage struct {
-	Input          int64   `json:"input,omitempty"`
-	Output         int64   `json:"output,omitempty"`
-	Total          int64   `json:"total,omitempty"`
-	Reasoning      int64   `json:"reasoning,omitempty"`
-	CacheRead      int64   `json:"cache_read,omitempty"`
-	CacheWrite     int64   `json:"cache_write,omitempty"`
-	TTFTMS         int64   `json:"ttft_ms,omitempty"`
-	TPS            float64 `json:"tps,omitempty"`
-	ContextUsed    int64   `json:"context_used,omitempty"`
-	ContextMax     int64   `json:"context_max,omitempty"`
-	InputKnown     bool    `json:"input_known"`
-	OutputKnown    bool    `json:"output_known"`
-	ReasoningKnown bool    `json:"reasoning_known"`
-	CacheKnown     bool    `json:"cache_known"`
-}
-
 // ModelFactory constructs a model lazily. Implementations should read the
 // credential store only while constructing the model; secrets never enter an
 // event or catalog response.
@@ -689,6 +671,10 @@ func DefaultFactory(creds *CredentialStore, catalog *Catalog) ModelFactory {
 func defaultFactoryWithClient(creds *CredentialStore, catalog *Catalog, client *http.Client) ModelFactory {
 	if client == nil {
 		client = sharedHTTPClient()
+	} else {
+		c := *client
+		c.Transport = wrapUsageTransport(c.Transport)
+		client = &c
 	}
 	return func(ctx context.Context, cfg ModelConfig) (fantasy.LanguageModel, error) {
 		if strings.EqualFold(cfg.Provider, "codex") {
@@ -878,16 +864,19 @@ func validateEndpoint(raw string) error {
 }
 
 func sharedHTTPClient() *http.Client {
-	return &http.Client{Timeout: 2 * time.Minute, CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if len(via) == 0 {
+	return &http.Client{
+		Timeout:   2 * time.Minute,
+		Transport: wrapUsageTransport(nil),
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) == 0 {
+				return nil
+			}
+			prev := via[len(via)-1].URL
+			if req.URL.Scheme != prev.Scheme || req.URL.Host != prev.Host {
+				return http.ErrUseLastResponse
+			}
 			return nil
-		}
-		prev := via[len(via)-1].URL
-		if req.URL.Scheme != prev.Scheme || req.URL.Host != prev.Host {
-			return http.ErrUseLastResponse
-		}
-		return nil
-	}}
+		}}
 }
 
 func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session.Event)) error {
@@ -1454,6 +1443,8 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, proto string, 
 		// subsequent PrepareStep calls.
 		return append([]fantasy.Message(nil), steerHistory...)
 	}
+	ucap := &usageCapture{}
+	ctx = withUsageCapture(ctx, ucap)
 	result, err := agent.Stream(ctx, fantasy.AgentStreamCall{
 		Messages:        msgs,
 		ProviderOptions: providerOptions,
@@ -1558,6 +1549,10 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, proto string, 
 			metricMu.Lock()
 			known := providerUsage
 			metricMu.Unlock()
+			built := buildUsage(u, ucap, known, f.Sub(s).Milliseconds(), tps, contextMax)
+			if decode > 0 && built.OutputKnown {
+				built.TPS = float64(built.Output) / decode
+			}
 			abnormalFinish := finishReason == fantasy.FinishReasonLength ||
 				finishReason == fantasy.FinishReasonError ||
 				finishReason == fantasy.FinishReasonContentFilter ||
@@ -1565,8 +1560,8 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, proto string, 
 			mu.Lock()
 			hadPrior := !policy.cache.LastRequest.IsZero()
 			policy.cache.LastRequest = time.Now()
-			if known && (u.InputTokens > 0 || u.CacheReadTokens > 0 || u.CacheCreationTokens > 0) {
-				if u.CacheReadTokens > 0 || u.CacheCreationTokens > 0 {
+			if built.InputKnown {
+				if built.CacheKnown && (built.CacheRead > 0 || built.CacheWrite > 0) {
 					policy.cache.LastCacheKnown = true
 					policy.cache.LastCacheHit = true
 				} else if hadPrior {
@@ -1574,15 +1569,15 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, proto string, 
 					policy.cache.LastCacheHit = false
 				}
 			}
-			compaction.lastUsed = u.InputTokens + u.CacheReadTokens + u.CacheCreationTokens
+			compaction.lastUsed = built.ContextUsed
 			closeNow := stepOpen && (expectedToolCalls == 0 || abnormalFinish)
 			if closeNow {
 				stepOpen = false
 			}
 			mu.Unlock()
-			emitStep(session.Event{Type: "usage", Data: mustJSON(Usage{Input: u.InputTokens, Output: u.OutputTokens, Total: u.TotalTokens, Reasoning: u.ReasoningTokens, CacheRead: u.CacheReadTokens, CacheWrite: u.CacheCreationTokens, TTFTMS: f.Sub(s).Milliseconds(), TPS: tps, ContextUsed: u.InputTokens + u.CacheReadTokens + u.CacheCreationTokens, ContextMax: contextMax, InputKnown: known && (u.InputTokens > 0 || u.CacheReadTokens > 0 || u.CacheCreationTokens > 0), OutputKnown: known && u.OutputTokens > 0, ReasoningKnown: known && u.ReasoningTokens > 0, CacheKnown: known && (u.CacheReadTokens > 0 || u.CacheCreationTokens > 0)})})
-			if u.ReasoningTokens > 0 && len(stepReasoningIDs) == 1 {
-				emitStep(session.Event{Type: "reasoning_usage", Data: mustJSON(map[string]any{"id": stepReasoningIDs[0], "tokens": u.ReasoningTokens})})
+			emitStep(session.Event{Type: "usage", Data: mustJSON(built)})
+			if built.Reasoning > 0 && len(stepReasoningIDs) == 1 {
+				emitStep(session.Event{Type: "reasoning_usage", Data: mustJSON(map[string]any{"id": stepReasoningIDs[0], "tokens": built.Reasoning})})
 			}
 			if closeNow {
 				curStep := int(stepIndex.Load())

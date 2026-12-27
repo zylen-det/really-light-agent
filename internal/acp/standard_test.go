@@ -986,3 +986,24 @@ func TestPermissionSurvivesFrontendDisconnectAndSecondFrontendAnswers(t *testing
 		t.Fatal("timed out waiting for frontend 2 to resolve pending permission")
 	}
 }
+
+func TestUsageUpdateIncludesDetailedRLAMeta(t *testing.T) {
+	ev := session.Event{
+		Type: "usage",
+		Seq:  7,
+		Data: json.RawMessage(`{"input":200,"input_total":1000,"cache_read":800,"output":50,"reasoning":20,"total":1050,"context_used":1000,"context_max":272000,"input_known":true,"output_known":true,"reasoning_known":true,"cache_known":true,"total_known":true}`),
+	}
+	method, update, ok := buildSessionUpdate(ev, 2, false)
+	if !ok || method != "session/update" {
+		t.Fatalf("buildSessionUpdate ok=%v method=%q", ok, method)
+	}
+	if update["sessionUpdate"] != "usage_update" || update["used"] != int64(1000) || update["size"] != int64(272000) {
+		t.Fatalf("unexpected usage_update: %+v", update)
+	}
+	meta, _ := update["_meta"].(map[string]any)
+	rla, _ := meta["rla"].(map[string]any)
+	detail, _ := rla["usage"].(map[string]any)
+	if detail["cache_known"] != true || detail["reasoning_known"] != true || detail["cache_read"] != float64(800) {
+		t.Fatalf("unexpected _meta.rla.usage: %+v", detail)
+	}
+}

@@ -38,6 +38,7 @@ import type {
   SessionConfigOption,
   SessionEvent,
   SessionInfo,
+  SessionSnapshot,
   TerminalView,
   TrackedToolCall,
   UsageUpdate,
@@ -326,7 +327,10 @@ export const App: FC<AppProps> = ({ client }) => {
         }
         case "delta":
         case "text":
+          upsertMessage("assistant", { messageId, content: { type: "text", text: ev.text ?? "" } }, true);
+          break;
         case "summary":
+          setUsage(undefined);
           upsertMessage("assistant", { messageId, content: { type: "text", text: ev.text ?? "" } }, true);
           break;
         case "reasoning_delta": {
@@ -493,8 +497,50 @@ export const App: FC<AppProps> = ({ client }) => {
           break;
         }
         case "usage": {
-          const u = (ev.data ?? {}) as { context_used?: number; context_max?: number };
-          setUsage({ used: u.context_used ?? 0, size: u.context_max ?? 0 });
+          const u = (ev.data ?? {}) as NonNullable<SessionSnapshot["contextUsage"]>;
+          setUsage((prev) => {
+            const nextUsed = u.context_used ?? prev?.used ?? 0;
+            const nextSize = u.context_max && u.context_max > 0 ? u.context_max : (prev?.size ?? 0);
+            if (!prev) {
+              return {
+                used: nextUsed,
+                size: nextSize,
+                input: u.input ?? 0,
+                inputTotal: u.input_total ?? 0,
+                cacheRead: u.cache_read ?? 0,
+                cacheWrite: u.cache_write ?? 0,
+                output: u.output ?? 0,
+                reasoning: u.reasoning ?? 0,
+                total: u.total ?? 0,
+                inputKnown: Boolean(u.input_known),
+                cacheKnown: Boolean(u.cache_known),
+                outputKnown: Boolean(u.output_known),
+                reasoningKnown: Boolean(u.reasoning_known),
+                totalKnown: Boolean(u.total_known),
+              };
+            }
+            const inputKnown = Boolean(prev.inputKnown && u.input_known);
+            const cacheKnown = Boolean(prev.cacheKnown && u.cache_known);
+            const outputKnown = Boolean(prev.outputKnown && u.output_known);
+            const reasoningKnown = Boolean(prev.reasoningKnown && u.reasoning_known);
+            const totalKnown = Boolean(prev.totalKnown && u.total_known);
+            return {
+              used: nextUsed,
+              size: nextSize,
+              input: (prev.input ?? 0) + (u.input ?? 0),
+              inputTotal: (prev.inputTotal ?? 0) + (u.input_total ?? 0),
+              cacheRead: (prev.cacheRead ?? 0) + (u.cache_read ?? 0),
+              cacheWrite: (prev.cacheWrite ?? 0) + (u.cache_write ?? 0),
+              output: (prev.output ?? 0) + (u.output ?? 0),
+              reasoning: (prev.reasoning ?? 0) + (u.reasoning ?? 0),
+              total: (prev.total ?? 0) + (u.total ?? 0),
+              inputKnown,
+              cacheKnown,
+              outputKnown,
+              reasoningKnown,
+              totalKnown,
+            };
+          });
           break;
         }
       }
@@ -522,7 +568,23 @@ export const App: FC<AppProps> = ({ client }) => {
           if (snap.id === currentSessionIdRef.current) {
             setAgentState(snap.active ? "running" : "idle");
             if (snap.contextUsageKnown && snap.contextUsage) {
-              setUsage({ used: snap.contextUsage.context_used ?? 0, size: snap.contextUsage.context_max ?? 0 });
+              const cu = snap.contextUsage;
+              setUsage({
+                used: cu.context_used ?? 0,
+                size: cu.context_max ?? 0,
+                input: cu.input,
+                inputTotal: cu.input_total,
+                cacheRead: cu.cache_read,
+                cacheWrite: cu.cache_write,
+                output: cu.output,
+                reasoning: cu.reasoning,
+                total: cu.total,
+                inputKnown: Boolean(cu.input_known),
+                cacheKnown: Boolean(cu.cache_known),
+                outputKnown: Boolean(cu.output_known),
+                reasoningKnown: Boolean(cu.reasoning_known),
+                totalKnown: Boolean(cu.total_known),
+              });
             }
           }
           setSessions((current) =>
