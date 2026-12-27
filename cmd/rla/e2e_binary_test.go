@@ -564,3 +564,137 @@ func intFromAny(v any) int {
 		return 0
 	}
 }
+
+func TestBinaryCommandOutputCapE2E(t *testing.T) {
+	bin := buildRLABinary(t)
+
+	var mu sync.Mutex
+	var requests [][]byte
+	step := 0
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"test-model"}]}`))
+		case "/v1/chat/completions":
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			requests = append(requests, body)
+			step++
+			curStep := step
+			mu.Unlock()
+
+			w.Header().Set("Content-Type", "text/event-stream")
+			if curStep == 1 {
+				fmt.Fprint(w, "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_cmd\",\"type\":\"function\",\"function\":{\"name\":\"command\",\"arguments\":\"{\\\"command\\\":\\\"awk '{print FILENAME \\\\\\\":\\\\\\\" NR \\\\\\\":\\\\\\\" $0}' corpus/*.txt\\\"}\"}}]},\"finish_reason\":null}]}\n\n")
+				fmt.Fprint(w, "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n")
+				fmt.Fprint(w, "data: [DONE]\n\n")
+				return
+			}
+			fmt.Fprint(w, "data: {\"id\":\"2\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"capped-ok\"},\"finish_reason\":null}]}\n\n")
+			fmt.Fprint(w, "data: {\"id\":\"2\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13}}\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer llm.Close()
+
+	stateDir := t.TempDir()
+	workDir := t.TempDir()
+	urlFile := filepath.Join(t.TempDir(), "daemon.url")
+	token := "e2e-cap-token"
+
+	corpus := filepath.Join(workDir, "corpus")
+	if err := os.MkdirAll(corpus, 0700); err != nil {
+		t.Fatal(err)
+	}
+	line := "MATCH_TOKEN_" + strings.Repeat("x", 90) + "\n"
+	chunk := strings.Repeat(line, 1000)
+	for i := range 30 {
+		if err := os.WriteFile(filepath.Join(corpus, fmt.Sprintf("f%02d.txt", i)), []byte(chunk), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	provJSON := fmt.Sprintf(`{"local":{"id":"local","name":"local","protocol":"openai-compatible","base_url":%q,"connected":true,"models":[{"id":"test-model"}]}}`, llm.URL+"/v1")
+	if err := os.WriteFile(filepath.Join(stateDir, "providers.json"), []byte(provJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	daemonCmd := exec.CommandContext(ctx, bin,
+		"--state", stateDir,
+		"--serve", "127.0.0.1:0",
+		"--url-file", urlFile,
+		"--token", token,
+	)
+	daemonOut, err := daemonCmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := daemonCmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = daemonCmd.Process.Kill()
+		_ = daemonCmd.Wait()
+	}()
+	go func() { _, _ = io.Copy(io.Discard, daemonOut) }()
+
+	var daemonURL string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(urlFile); err == nil && strings.TrimSpace(string(b)) != "" {
+			daemonURL = strings.TrimSpace(string(b))
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if daemonURL == "" {
+		t.Fatal("daemon did not write url-file in time")
+	}
+
+	run := exec.CommandContext(ctx, bin,
+		"--connect", daemonURL,
+		"--token", token,
+		"--model", "local/test-model",
+		"--json",
+		"search corpus",
+	)
+	run.Dir = workDir
+	out, err := run.CombinedOutput()
+	if err != nil {
+		t.Fatalf("rla run failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "capped-ok") {
+		t.Fatalf("output missing final response:\n%s", out)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(requests) < 2 {
+		t.Fatalf("expected >= 2 LLM requests, got %d", len(requests))
+	}
+	secondReq := string(requests[1])
+	if !strings.Contains(secondReq, "output exceeded 1048576-byte cap") || !strings.Contains(secondReq, "Narrow the command") {
+		t.Fatalf("second LLM request missing truncation notice: %.500s", secondReq)
+	}
+
+	logs, err := filepath.Glob(filepath.Join(workDir, ".rla-outputs", "command-*.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(logs) != 1 {
+		t.Fatalf("expected 1 command log file, got %v", logs)
+	}
+	info, err := os.Stat(logs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() > 1<<20 {
+		t.Fatalf("command log size=%d exceeds 1 MiB cap", info.Size())
+	}
+}

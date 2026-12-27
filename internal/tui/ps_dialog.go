@@ -305,6 +305,9 @@ func (d *psDialog) lines(width, height int) []string {
 				}
 				state = fmt.Sprintf("exit %d", bg.ExitCode)
 			}
+			if bg.Truncated {
+				state += " (log truncated)"
+			}
 			elapsed := formatElapsedCompact(endAt.Sub(bg.StartedAt))
 			cmd := strings.Join(strings.Fields(sanitize(bg.Command)), " ")
 			row := fmt.Sprintf("%s%s · %s · %s · %s", prefix, bg.ID, state, elapsed, cmd)

@@ -91,3 +91,78 @@ func TestLimitedWriterAcceptsFullWritesAfterTruncation(t *testing.T) {
 		t.Fatalf("n=%d err=%v content=%q", n, err, b.String())
 	}
 }
+
+func TestCommandNormalSmallOutputUnaffected(t *testing.T) {
+	root := t.TempDir()
+	set := New(root)
+	defer set.Close()
+	req := session.Request{CWD: root, Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}
+	command := toolByName(t, set, req, "command")
+	args, _ := json.Marshal(map[string]string{"command": "printf 'hello\\nworld\\n'"})
+	result, err := command.Run(context.Background(), fantasy.ToolCall{Input: string(args)})
+	if err != nil || result.IsError {
+		t.Fatalf("err=%v isError=%v content=%q", err, result.IsError, result.Content)
+	}
+	if result.Content != "hello\nworld\n" {
+		t.Fatalf("unexpected content=%q", result.Content)
+	}
+	entries, _ := filepath.Glob(filepath.Join(root, ".rla-outputs", "command-*.log"))
+	if len(entries) != 0 {
+		t.Fatalf("expected no command log file for small output, got %v", entries)
+	}
+}
+
+func TestCommandOutputCapKillsProducerAndBoundsDiskAndResult(t *testing.T) {
+	root := t.TempDir()
+	corpus := filepath.Join(root, "corpus")
+	if err := os.MkdirAll(corpus, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// ~3 MiB recursive grep corpus (30 files x 100 KiB each).
+	line := "MATCH_TOKEN_" + strings.Repeat("x", 90) + "\n"
+	chunk := strings.Repeat(line, 1000)
+	for i := range 30 {
+		if err := os.WriteFile(filepath.Join(corpus, fmt.Sprintf("f%02d.txt", i)), []byte(chunk), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	set := New(root)
+	defer set.Close()
+	req := session.Request{CWD: root, Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}
+	command := toolByName(t, set, req, "command")
+	args, _ := json.Marshal(map[string]string{"command": `awk '{print FILENAME ":" NR ":" $0}' corpus/*.txt`})
+	result, err := command.Run(context.Background(), fantasy.ToolCall{Input: string(args)})
+	if err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+	if !result.IsError {
+		t.Fatalf("expected IsError=true when output cap exceeded, got content=%.200s", result.Content)
+	}
+	for _, want := range []string{
+		fmt.Sprintf("output exceeded %d-byte cap", maxCommandLogBytes),
+		"saw >=",
+		"kept file=",
+		"Narrow the command",
+		"head:",
+		"tail:",
+	} {
+		if !strings.Contains(result.Content, want) {
+			t.Fatalf("missing %q in result: %.400s", want, result.Content)
+		}
+	}
+	if len(result.Content) > 9500 {
+		t.Fatalf("result content too large: %d", len(result.Content))
+	}
+	match := regexp.MustCompile(`file=([^ ]+) size=([0-9]+) bytes`).FindStringSubmatch(result.Content)
+	if len(match) != 3 {
+		t.Fatalf("missing file/size in result: %.400s", result.Content)
+	}
+	info, err := os.Stat(filepath.Join(root, match[1]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() > maxCommandLogBytes {
+		t.Fatalf("disk log size=%d exceeds cap=%d", info.Size(), maxCommandLogBytes)
+	}
+}

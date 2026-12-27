@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -383,7 +384,9 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 			}
 			return fantasy.NewTextResponse("background command started: " + id + "\nmanage with /ps; output log: .rla-outputs/background/" + id + ".log"), nil
 		}
-		cmd := process.Shell(ctx, in.Command)
+		cmdCtx, cancelCmd := context.WithCancel(ctx)
+		defer cancelCmd()
+		cmd := process.Shell(cmdCtx, in.Command)
 		cmd.Dir = work.root
 		cmd.Env = os.Environ()
 		process.Configure(cmd)
@@ -402,7 +405,15 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		defer artifact.Close()
 		var b bytes.Buffer
 		preview := &limitedWriter{w: &b, n: commandInlineBytes}
-		writer := io.MultiWriter(artifact, preview)
+		// Kill the producer process group when disk output exceeds maxCommandLogBytes so
+		// runaway commands (e.g. recursive grep) cannot fill disk or waste CPU draining pipes.
+		diskLog := &limitedWriter{
+			w:          artifact,
+			n:          maxCommandLogBytes,
+			onLimit:    cancelCmd,
+			errOnLimit: errCommandOutputLimit,
+		}
+		writer := io.MultiWriter(preview, diskLog)
 		cmd.Stdout, cmd.Stderr = writer, writer
 		runErr := cmd.Run()
 		info, statErr := artifact.Stat()
@@ -410,7 +421,7 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 			return fantasy.NewTextErrorResponse("cannot inspect command output: " + statErr.Error()), nil
 		}
 		out := strings.ToValidUTF8(b.String(), "?")
-		if info.Size() > commandInlineBytes {
+		if diskLog.truncated || info.Size() > commandInlineBytes {
 			root, err := filepath.Abs(work.root)
 			if err != nil {
 				return fantasy.NewTextErrorResponse("cannot resolve workspace: " + err.Error()), nil
@@ -418,6 +429,13 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 			path, err := filepath.Rel(root, artifact.Name())
 			if err != nil {
 				return fantasy.NewTextErrorResponse("cannot resolve command output path: " + err.Error()), nil
+			}
+			if diskLog.truncated {
+				msg := fmt.Sprintf(
+					"command terminated: output exceeded %d-byte cap (saw >=%d bytes; kept file=%s size=%d bytes). Narrow the command (e.g. add head, a more specific rg pattern, or --max-count).\n%s",
+					maxCommandLogBytes, diskLog.seen, path, info.Size(), artifactPreview(artifact, b.Bytes()),
+				)
+				return fantasy.NewTextErrorResponse(msg), nil
 			}
 			out = fmt.Sprintf("output truncated; file=%s size=%d bytes\n%s", path, info.Size(), artifactPreview(artifact, b.Bytes()))
 		} else {
@@ -462,10 +480,13 @@ func parallel(t fantasy.AgentTool) {
 const (
 	commandInlineBytes  = 8 * 1024
 	commandPreviewBytes = 4 * 1024
+	maxCommandLogBytes  = 1 << 20
 	maxReadBytes        = 50 * 1024
 	maxReadLines        = 2000
 	maxSearchBytes      = 16 * 1024
 )
+
+var errCommandOutputLimit = errors.New("command output cap exceeded")
 
 func artifactPreview(f *os.File, head []byte) string {
 	if len(head) > commandPreviewBytes {
@@ -568,27 +589,56 @@ func (s *Set) path(p string) (string, error) {
 }
 
 type limitedWriter struct {
-	w         *bytes.Buffer
-	n         int64
-	truncated bool
+	w          io.Writer
+	n          int64
+	seen       int64
+	written    int64
+	truncated  bool
+	onLimit    func()
+	errOnLimit error
+	limited    bool
 }
 
 func (l *limitedWriter) Write(p []byte) (int, error) {
 	original := len(p)
+	l.seen += int64(original)
 	if l.n <= 0 {
 		if original > 0 {
 			l.truncated = true
+			l.triggerLimit()
+			if l.errOnLimit != nil {
+				return 0, l.errOnLimit
+			}
 		}
 		return original, nil
 	}
+	hitLimit := false
 	if int64(len(p)) > l.n {
 		l.truncated = true
+		hitLimit = true
 		p = p[:l.n]
 	}
 	n, e := l.w.Write(p)
 	l.n -= int64(n)
+	l.written += int64(n)
 	if e != nil {
 		return n, e
 	}
+	if hitLimit {
+		l.triggerLimit()
+		if l.errOnLimit != nil {
+			return n, l.errOnLimit
+		}
+	}
 	return original, nil
+}
+
+func (l *limitedWriter) triggerLimit() {
+	if l.limited {
+		return
+	}
+	l.limited = true
+	if l.onLimit != nil {
+		l.onLimit()
+	}
 }

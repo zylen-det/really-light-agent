@@ -1,8 +1,10 @@
 # Native tools
 
-Command output over 8 KiB is kept in a workspace-relative `.rla-outputs` file;
-the result includes the byte count and 4 KiB head and tail previews, including
-when the command fails. Smaller outputs are returned inline. `read` limits each
+Command output over 8 KiB is kept in a workspace-relative `.rla-outputs` file
+up to a 1 MiB cap; the result includes the byte count and 4 KiB head and tail
+previews, including when the command fails. Output exceeding 1 MiB terminates
+the command and reports the cap with narrowing guidance. Background commands
+rotate logs within a 1 MiB cap. Smaller outputs are returned inline. `read` limits each
 response to 2000 lines or 50 KiB and reports total lines plus the next `start` line
 or `byte_offset`; `byte_limit` can be used with `byte_offset` for long lines.
 `web_search` output is bounded and reports truncation when exceeded.
