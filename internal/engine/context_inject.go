@@ -67,8 +67,8 @@ func DiscoverAgentMD(cwd string) string {
 }
 
 // builtinToolPrompt directs content search and file discovery through command
-// using rg and fd.
-const builtinToolPrompt = "Search file contents and find files via command using rg and fd, batching multiple searches into one compound command."
+// using rg and fd, and encourages batching independent tool calls.
+const builtinToolPrompt = "Search file contents and find files via command using rg and fd, batching multiple searches into one compound command. Batch independent tool calls in one step to run in parallel; only sequence calls that depend on earlier results."
 
 // systemContext combines global and project context into a single system
 // prompt string. Returns empty if neither source has content.
