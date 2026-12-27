@@ -95,7 +95,7 @@ func (r *revisionState) Read(path, revision string, start, end int) bool {
 	for _, m := range r.messages {
 		for _, p := range m.Content {
 			if x, ok := p.(fantasy.ToolResultPart); ok && ids[x.ToolCallID] {
-				if t, ok := x.Output.(fantasy.ToolResultOutputContentText); ok && !strings.HasPrefix(t.Text, "[Output truncated - ~") && !strings.Contains(t.Text, "[output truncated;") {
+				if t, ok := x.Output.(fantasy.ToolResultOutputContentText); ok && !isPrunedToolOutput(t.Text) && !strings.Contains(t.Text, "[output truncated;") {
 					matched = true
 				}
 			}
@@ -1004,6 +1004,7 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 		var summary string
 		digest := summaryDigest(preparation.material())
 		policy.cache.Pruned = nil
+		policy.cache.PrunedCalls = nil
 		newSummary := false
 		if persisted := persistedSummary(req.History, digest); persisted != "" {
 			summary = persisted
@@ -1562,7 +1563,17 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, proto string, 
 				finishReason == fantasy.FinishReasonContentFilter ||
 				finishReason == fantasy.FinishReasonUnknown
 			mu.Lock()
+			hadPrior := !policy.cache.LastRequest.IsZero()
 			policy.cache.LastRequest = time.Now()
+			if known && (u.InputTokens > 0 || u.CacheReadTokens > 0 || u.CacheCreationTokens > 0) {
+				if u.CacheReadTokens > 0 || u.CacheCreationTokens > 0 {
+					policy.cache.LastCacheKnown = true
+					policy.cache.LastCacheHit = true
+				} else if hadPrior {
+					policy.cache.LastCacheKnown = true
+					policy.cache.LastCacheHit = false
+				}
+			}
 			compaction.lastUsed = u.InputTokens + u.CacheReadTokens + u.CacheCreationTokens
 			closeNow := stepOpen && (expectedToolCalls == 0 || abnormalFinish)
 			if closeNow {

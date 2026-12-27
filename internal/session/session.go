@@ -96,9 +96,12 @@ type Event struct {
 // PromptCache tracks only the model-facing view. A session runs one turn at
 // a time. Neither these hints nor pruned results enter the JSONL history.
 type PromptCache struct {
-	Model       string
-	LastRequest time.Time
-	Pruned      map[uint64]bool
+	Model          string
+	LastRequest    time.Time
+	LastCacheKnown bool
+	LastCacheHit   bool
+	Pruned         map[uint64]bool
+	PrunedCalls    map[string]bool
 }
 
 // CheckpointCoverage identifies the summarized history prefix and any tool

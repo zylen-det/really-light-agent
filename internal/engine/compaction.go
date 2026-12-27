@@ -625,7 +625,7 @@ func (c *compactor) prepare(ctx context.Context, lm fantasy.LanguageModel, raw, 
 	}
 	previousCut := c.cut
 	seqs := c.initialSeqs[min(c.cut, len(c.initialSeqs)):]
-	if c.window > 0 && (used*5 >= c.window*3 || len(policy.cache.Pruned) > 0) {
+	if c.window > 0 {
 		pruned := policy.prune(view[prefix:], seqs, c.window, used, time.Now())
 		copy(view[prefix:], pruned)
 		used = c.usage(view)
@@ -640,6 +640,7 @@ func (c *compactor) prepare(ctx context.Context, lm fantasy.LanguageModel, raw, 
 			for _, seq := range c.initialSeqs[:min(c.cut, len(c.initialSeqs))] {
 				delete(policy.cache.Pruned, seq)
 			}
+			policy.cache.PrunedCalls = nil
 			tail := view[prefix+c.cut-previousCut:]
 			view = append(c.view(raw[:c.cut]), tail...)
 			used = c.usage(view)
