@@ -108,6 +108,7 @@ func (s *Set) browserFor(id string) *browserState {
 	}
 	return b
 }
+
 // EvictSession closes and removes per-session browser and warning state,
 // and forwards the eviction to the underlying ecosystem manager.
 func (s *Set) EvictSession(sessionID string) {
@@ -211,9 +212,9 @@ func (s *Set) SetHome(home string) {
 	}
 }
 func (s *Set) InstallSkill(source, name string) error       { return s.eco.InstallSkill(source, name) }
-func (s *Set) RemoveSkill(name string) error               { return s.eco.RemoveSkill(name) }
+func (s *Set) RemoveSkill(name string) error                { return s.eco.RemoveSkill(name) }
 func (s *Set) RegisterMCP(server ecosystem.MCPServer) error { return s.eco.RegisterMCP(server) }
-func (s *Set) RemoveMCP(name string) error                 { return s.eco.RemoveMCP(name) }
+func (s *Set) RemoveMCP(name string) error                  { return s.eco.RemoveMCP(name) }
 func (s *Set) RefreshMCP(ctx context.Context, sessionID, name string) error {
 	if s == nil || s.eco == nil {
 		return nil
@@ -232,15 +233,6 @@ type pathInput struct {
 type writeInput struct {
 	Path    string `json:"path"`
 	Content string `json:"content"`
-}
-type editInput struct {
-	Path     string  `json:"path"`
-	Revision string  `json:"revision,omitempty"`
-	Start    int     `json:"start,omitempty"`
-	End      int     `json:"end,omitempty"`
-	Content  *string `json:"content,omitempty"`
-	Old      string  `json:"old,omitempty"`
-	New      string  `json:"new,omitempty"`
 }
 type grepInput struct {
 	Pattern string `json:"pattern"`
@@ -334,7 +326,7 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		}
 		return fantasy.NewTextResponse("written"), nil
 	})
-	edit := fantasy.NewAgentTool("edit", "Edit lines in a file using the file revision hash from [path#revision] and 1-based line numbers (revision, start, optional end, content). Omit end to replace one line; set content=\"\" to delete.", func(ctx context.Context, in editInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	edit := fantasy.NewAgentTool("edit", editToolDescription, func(ctx context.Context, in editInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		if e := guard(ctx, "edit "+in.Path); e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
@@ -346,58 +338,18 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		if e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
-		if in.Revision != "" && in.Revision != revision(b) {
-			return fantasy.NewTextErrorResponse("stale file revision; reread before editing"), nil
+		out, smallestStart, diff, errMsg := applyEdits(b, in)
+		if errMsg != "" {
+			return fantasy.NewTextErrorResponse(errMsg), nil
 		}
-		if in.Start > 0 || in.Old == "" {
-			if in.Start < 1 {
-				return fantasy.NewTextErrorResponse("start line (>= 1) is required"), nil
-			}
-			if in.Revision == "" {
-				return fantasy.NewTextErrorResponse("revision is required when editing by line number; pass the hash from [path#revision]"), nil
-			}
-			content := ""
-			hasContent := in.Content != nil
-			if hasContent {
-				content = *in.Content
-			} else if in.New != "" {
-				content = in.New
-				hasContent = true
-			}
-			if !hasContent {
-				return fantasy.NewTextErrorResponse("content is required"), nil
-			}
-			endLine := in.End
-			if endLine == 0 {
-				endLine = in.Start
-			}
-			lines := strings.Split(string(b), "\n")
-			if endLine < in.Start || endLine > len(lines) {
-				return fantasy.NewTextErrorResponse(fmt.Sprintf("line range %d-%d out of bounds (1-%d)", in.Start, endLine, len(lines))), nil
-			}
-			var repl []string
-			if content != "" {
-				repl = strings.Split(content, "\n")
-			}
-			updated := make([]string, 0, len(lines)-(endLine-in.Start+1)+len(repl))
-			updated = append(updated, lines[:in.Start-1]...)
-			updated = append(updated, repl...)
-			updated = append(updated, lines[endLine:]...)
-			out := []byte(strings.Join(updated, "\n"))
-			if e = os.WriteFile(p, out, 0600); e != nil {
-				return fantasy.NewTextErrorResponse(e.Error()), nil
-			}
-			return fantasy.NewTextResponse(fmt.Sprintf("edited (start line %d, revision %s)", in.Start, revision(out))), nil
-		}
-		if bytes.Count(b, []byte(in.Old)) != 1 {
-			return fantasy.NewTextErrorResponse("old text must occur exactly once"), nil
-		}
-		startLine := 1 + bytes.Count(b[:bytes.Index(b, []byte(in.Old))], []byte("\n"))
-		b = bytes.Replace(b, []byte(in.Old), []byte(in.New), 1)
-		if e = os.WriteFile(p, b, 0600); e != nil {
+		if e = os.WriteFile(p, out, 0600); e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
-		return fantasy.NewTextResponse(fmt.Sprintf("edited (start line %d, revision %s)", startLine, revision(b))), nil
+		resp := fmt.Sprintf("edited (start line %d, revision %s)", smallestStart, revision(out))
+		if diff != "" {
+			resp += "\n" + diff
+		}
+		return fantasy.NewTextResponse(resp), nil
 	})
 	grep := fantasy.NewAgentTool("grep", "Search text recursively inside the session workspace", func(ctx context.Context, in grepInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		p := work.root

@@ -773,3 +773,129 @@ func TestGeminiTurnQueueBTWSteerNoPrematureCompactionE2E(t *testing.T) {
 	}
 	t.Fatalf("expected main final reply and queued reply in view:\n%s", model.View().Content)
 }
+
+func TestGeminiBatchEditToolEndToEnd(t *testing.T) {
+	step := 0
+	var readRev, editRespBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		step++
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch step {
+		case 1:
+			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"notes.txt\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5,\"totalTokenCount\":15}}\n\n")
+		case 2:
+			s := string(body)
+			const prefix = "[notes.txt#"
+			idx := strings.Index(s, prefix)
+			if idx < 0 {
+				t.Fatalf("step 2 request missing read header %q", prefix)
+			}
+			rest := s[idx+len(prefix):]
+			end := strings.IndexByte(rest, ']')
+			if end <= 0 {
+				t.Fatalf("step 2 malformed read revision header in %q", rest)
+			}
+			rev := rest[:end]
+			readRev = rev
+			fmt.Fprintf(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"edit\",\"args\":{\"path\":\"notes.txt\",\"revision\":%q,\"edits\":[{\"start\":7,\"content\":\"\"},{\"start\":1,\"content\":\"ONE\\nONE_B\"}]}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":10,\"totalTokenCount\":30}}\n\n", rev)
+		default:
+			editRespBody = string(body)
+			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Edited notes.txt.\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":30,\"candidatesTokenCount\":5,\"totalTokenCount\":35}}\n\n")
+		}
+	}))
+	defer srv.Close()
+
+	root := t.TempDir()
+	workDir := t.TempDir()
+	notesPath := filepath.Join(workDir, "notes.txt")
+	if err := os.WriteFile(notesPath, []byte("one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	blob, err := json.Marshal(map[string]engine.ProviderConfig{
+		"gemini": {ID: "gemini", Name: "gemini", Protocol: "completions", BaseURL: srv.URL + "/v1beta", Connected: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "providers.json"), blob, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := engine.OpenCatalog(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds, err := engine.OpenCredentials(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RLA_API_KEY_GEMINI", "test-key")
+
+	ts := tools.New(root)
+	defer ts.Close()
+	r := engine.New(root, engine.Config{
+		Catalog: cat, Credentials: creds, Factory: engine.DefaultFactory(creds, cat),
+		Tools: ts.Tools, SkillLookup: ts.SkillContent,
+	})
+	mgr, err := session.New(filepath.Join(root, "sessions"), r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	snap, err := mgr.Create(workDir, "gemini/gemini-2.5-flash", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.SetPermissionMode(snap.ID, "yolo"); err != nil {
+		t.Fatal(err)
+	}
+	_, events, cancelSub, err := mgr.Subscribe(snap.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancelSub()
+
+	if _, err := mgr.Submit(snap.ID, "req-1", "read and batch edit notes.txt", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.After(5 * time.Second)
+	for turnDone := false; !turnDone; {
+		select {
+		case ev := <-events:
+			if ev.Type == "error" {
+				t.Fatalf("unexpected error event: %s", ev.Text)
+			}
+			if ev.Type == "turn_end" {
+				turnDone = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for turn_end")
+		}
+	}
+
+	got, err := os.ReadFile(notesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "ONE\nONE_B\ntwo\nthree\nfour\nfive\nsix\neight\n"
+	if string(got) != want {
+		t.Fatalf("notes.txt = %q, want %q", string(got), want)
+	}
+	// Verify the model received the edit result containing diff hunks and new revision.
+	if readRev == "" || strings.Contains(editRespBody, "revision "+readRev+")") {
+		t.Fatalf("expected new revision different from %q in:\n%s", readRev, editRespBody)
+	}
+	for _, wantSub := range []string{
+		"edited (start line 1, revision ",
+		"@@ -1,3 +1,4 @@",
+		"-one\\n+ONE\\n+ONE_B",
+		"@@ -5,5 +6,4 @@",
+		"-seven\\n",
+	} {
+		if !strings.Contains(editRespBody, wantSub) {
+			t.Fatalf("step 3 request missing %q in:\n%s", wantSub, editRespBody)
+		}
+	}
+}
