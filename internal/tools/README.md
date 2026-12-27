@@ -5,7 +5,7 @@ the result includes the byte count and 4 KiB head and tail previews, including
 when the command fails. Smaller outputs are returned inline. `read` limits each
 response to 2000 lines or 50 KiB and reports total lines plus the next `start` line
 or `byte_offset`; `byte_limit` can be used with `byte_offset` for long lines.
-Search output is bounded and reports truncation when the search must be narrowed.
+`web_search` output is bounded and reports truncation when exceeded.
 
 Browser operations use owned, per-session chromedp contexts. Remote attach is
 operator opt-in, restricted to an explicit loopback websocket endpoint, and

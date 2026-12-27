@@ -5,11 +5,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -234,13 +232,6 @@ type writeInput struct {
 	Path    string `json:"path"`
 	Content string `json:"content"`
 }
-type grepInput struct {
-	Pattern string `json:"pattern"`
-	Path    string `json:"path,omitempty"`
-}
-type globInput struct {
-	Pattern string `json:"pattern"`
-}
 type commandInput struct {
 	Command    string `json:"command"`
 	Background bool   `json:"background,omitempty"`
@@ -360,48 +351,6 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		}
 		return fantasy.NewTextResponse(resp), nil
 	})
-	grep := fantasy.NewAgentTool("grep", "Search text recursively inside the session workspace", func(ctx context.Context, in grepInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
-		p := work.root
-		if in.Path != "" {
-			var e error
-			p, e = work.path(in.Path)
-			if e != nil {
-				return fantasy.NewTextErrorResponse(e.Error()), nil
-			}
-		}
-		args := []string{"--json", "--no-follow", "--color", "never", in.Pattern, p}
-		cmd := exec.CommandContext(ctx, "rg", args...)
-		cmd.Dir = work.root
-		var b, stderr bytes.Buffer
-		matches := &limitedWriter{w: &b, n: maxSearchBytes}
-		cmd.Stdout = matches
-		cmd.Stderr = &limitedWriter{w: &stderr, n: 4096}
-		e := cmd.Run()
-		if e != nil && b.Len() == 0 && e.Error() != "exit status 1" {
-			return fantasy.NewTextErrorResponse(strings.TrimSpace(stderr.String() + "\n" + e.Error())), nil
-		}
-		out := formatRGJSON(b.Bytes(), work.root)
-		if matches.truncated {
-			out += "[output truncated; narrow the search path or pattern]\n"
-		}
-		if e != nil {
-			return fantasy.NewTextErrorResponse(e.Error()), nil
-		}
-		return fantasy.NewTextResponse(out), nil
-	})
-	glob := fantasy.NewAgentTool("glob", "Find files by pattern inside the session workspace", func(ctx context.Context, in globInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
-		if filepath.IsAbs(in.Pattern) || strings.Contains(in.Pattern, "..") && strings.Contains(filepath.Clean(in.Pattern), "..") {
-			return fantasy.NewTextErrorResponse("invalid pattern"), nil
-		}
-		ms, e := filepath.Glob(filepath.Join(work.root, in.Pattern))
-		if e != nil {
-			return fantasy.NewTextErrorResponse(e.Error()), nil
-		}
-		for i := range ms {
-			ms[i], _ = filepath.Rel(work.root, ms[i])
-		}
-		return fantasy.NewTextResponse(strings.Join(ms, "\n")), nil
-	})
 	command := fantasy.NewAgentTool("command", "Run a local shell command in the session workspace. Set background=true for long-running commands: it returns immediately with a background ID that the user manages via /ps", func(ctx context.Context, in commandInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		description := "Run command in " + work.root + ": " + in.Command
 		if note := permissionNote(ctx); note != "" {
@@ -466,8 +415,6 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		return fantasy.NewTextResponse(out), nil
 	})
 	parallel(read)
-	parallel(grep)
-	parallel(glob)
 	parallel(command)
 	extra := webTools(req, s.browserFor(req.SessionID), s.searchAdapter, filepath.Join(s.root, "screenshots"))
 	for _, x := range extra {
@@ -475,7 +422,7 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 			parallel(x)
 		}
 	}
-	all := append([]fantasy.AgentTool{read, write, edit, grep, glob, command}, extra...)
+	all := append([]fantasy.AgentTool{read, write, edit, command}, extra...)
 	usedNames := make(map[string]bool, len(all))
 	for _, t := range all {
 		usedNames[t.Info().Name] = true
@@ -569,59 +516,6 @@ func formatReadRange(lines []string, path, tag string, start, end int) string {
 		}
 		fmt.Fprintf(&out, "%s%s\n", prefix, strings.ToValidUTF8(line, "?"))
 		offset += len(line) + 1
-	}
-	return out.String()
-}
-func formatRGJSON(raw []byte, root string) string {
-	type matchGroup struct {
-		path, tag string
-		lines     []string
-	}
-	var groups []*matchGroup
-	byPath := make(map[string]*matchGroup)
-	for _, line := range bytes.Split(raw, []byte("\n")) {
-		var x struct {
-			Type string `json:"type"`
-			Data struct {
-				Path struct {
-					Text string `json:"text"`
-				} `json:"path"`
-				Lines struct {
-					Text string `json:"text"`
-				} `json:"lines"`
-				Line int `json:"line_number"`
-			} `json:"data"`
-		}
-		if json.Unmarshal(line, &x) != nil || x.Type != "match" {
-			continue
-		}
-		p := x.Data.Path.Text
-		if !filepath.IsAbs(p) {
-			p = filepath.Join(root, p)
-		}
-		group := byPath[p]
-		if group == nil {
-			b, e := os.ReadFile(p)
-			if e != nil {
-				continue
-			}
-			display := p
-			if rel, err := filepath.Rel(root, p); err == nil {
-				display = rel
-			}
-			group = &matchGroup{path: display, tag: revision(b)}
-			byPath[p] = group
-			groups = append(groups, group)
-		}
-		group.lines = append(group.lines, fmt.Sprintf("%d:%s", x.Data.Line, strings.TrimSuffix(x.Data.Lines.Text, "\n")))
-	}
-	var out strings.Builder
-	for _, group := range groups {
-		fmt.Fprintf(&out, "[%s#%s]\n", group.path, group.tag)
-		for _, line := range group.lines {
-			out.WriteString(line)
-			out.WriteByte('\n')
-		}
 	}
 	return out.String()
 }

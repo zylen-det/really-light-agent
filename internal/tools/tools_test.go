@@ -36,7 +36,10 @@ func TestIndependentToolsMarkedParallel(t *testing.T) {
 		t.Fatal(e)
 	}
 	for _, x := range xs {
-		if x.Info().Name == "read" || x.Info().Name == "grep" || x.Info().Name == "glob" || x.Info().Name == "command" || x.Info().Name == "web_fetch" || x.Info().Name == "web_search" {
+		switch x.Info().Name {
+		case "grep", "glob":
+			t.Errorf("removed tool %s should not be registered", x.Info().Name)
+		case "read", "command", "web_fetch", "web_search":
 			if !x.Info().Parallel {
 				t.Errorf("%s not parallel", x.Info().Name)
 			}
@@ -131,29 +134,11 @@ func TestCommandConsentIncludesExactCommand(t *testing.T) {
 	}
 }
 
-func TestGrepUsesRevisionAnchors(t *testing.T) {
+func TestReadShowsFileRevisionAndRange(t *testing.T) {
 	d := t.TempDir()
-	if e := os.WriteFile(filepath.Join(d, "a.txt"), []byte("zero\nneedle\n"), 0600); e != nil {
-		t.Fatal(e)
-	}
-	s := New(d)
-	req := session.Request{CWD: d}
-	g := toolByName(t, s, req, "grep")
-	r, e := g.Run(context.Background(), fantasy.ToolCall{Input: `{"pattern":"needle"}`})
-	if e != nil {
-		t.Fatal(e)
-	}
-	if r.IsError || !strings.Contains(r.Content, "[a.txt#"+revision([]byte("zero\nneedle\n"))+"]\n2:needle") {
-		t.Fatalf("grep=%+v", r)
-	}
-}
-
-func TestReadAndGrepShowOneRevisionPerFile(t *testing.T) {
-	d := t.TempDir()
-	for path, body := range map[string]string{"a.txt": "match one\nmatch two\n", "b.txt": "match three\n"} {
-		if err := os.WriteFile(filepath.Join(d, path), []byte(body), 0600); err != nil {
-			t.Fatal(err)
-		}
+	body := "match one\nmatch two\n"
+	if err := os.WriteFile(filepath.Join(d, "a.txt"), []byte(body), 0600); err != nil {
+		t.Fatal(err)
 	}
 	s := New(d)
 	req := session.Request{CWD: d}
@@ -162,17 +147,9 @@ func TestReadAndGrepShowOneRevisionPerFile(t *testing.T) {
 	if err != nil || r.IsError {
 		t.Fatalf("read=%+v err=%v", r, err)
 	}
-	tag := revision([]byte("match one\nmatch two\n"))
+	tag := revision([]byte(body))
 	if want := "[a.txt#" + tag + "]\n2:match two\n"; r.Content != want {
 		t.Fatalf("read = %q, want %q", r.Content, want)
-	}
-	grep := toolByName(t, s, req, "grep")
-	r, err = grep.Run(context.Background(), fantasy.ToolCall{Input: `{"pattern":"match"}`})
-	if err != nil || r.IsError {
-		t.Fatalf("grep=%+v err=%v", r, err)
-	}
-	if strings.Count(r.Content, "[a.txt#"+tag+"]") != 1 || !strings.Contains(r.Content, "1:match one\n2:match two\n") || !strings.Contains(r.Content, "[b.txt#"+revision([]byte("match three\n"))+"]\n1:match three\n") {
-		t.Fatalf("grep = %q", r.Content)
 	}
 }
 

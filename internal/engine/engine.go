@@ -1023,10 +1023,34 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 		msgs = append([]fantasy.Message{fantasy.NewUserMessage(formatCompactionSummary(summary))}, msgs...)
 		msgSeqs = append([]uint64{0}, msgSeqs...)
 	}
-	// Inject system context (global system.md + project AGENT.md) as a leading
-	// system message. Placed after compaction so instructions come first.
-	if sys := systemContext(r.root, req.CWD); sys != "" {
-		sysMsg := fantasy.Message{Role: fantasy.MessageRoleSystem, Content: []fantasy.MessagePart{fantasy.TextPart{Text: sys}}}
+	var ts []fantasy.AgentTool
+	if r.tools != nil {
+		if req.Warn == nil {
+			req.Warn = func(msg string) {
+				emit(session.Event{Type: "status", Text: msg})
+			}
+		}
+		var e error
+		ts, e = r.tools(ctx, req)
+		if e != nil {
+			return e
+		}
+	}
+	// Inject builtin tool guidance + system context (global system.md + project
+	// AGENT.md) as a leading system message. Placed after compaction so
+	// instructions come first.
+	var sysParts []string
+	for _, t := range ts {
+		if t.Info().Name == "command" {
+			sysParts = append(sysParts, builtinToolPrompt)
+			break
+		}
+	}
+	if userSys := systemContext(r.root, req.CWD); userSys != "" {
+		sysParts = append(sysParts, userSys)
+	}
+	if len(sysParts) > 0 {
+		sysMsg := fantasy.Message{Role: fantasy.MessageRoleSystem, Content: []fantasy.MessagePart{fantasy.TextPart{Text: strings.Join(sysParts, "\n\n")}}}
 		msgs = append([]fantasy.Message{sysMsg}, msgs...)
 		msgSeqs = append([]uint64{0}, msgSeqs...)
 	}
@@ -1056,15 +1080,6 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 	}
 	var runErr error
 	if r.tools != nil {
-		if req.Warn == nil {
-			req.Warn = func(msg string) {
-				emit(session.Event{Type: "status", Text: msg})
-			}
-		}
-		ts, e := r.tools(ctx, req)
-		if e != nil {
-			return e
-		}
 		agent := fantasy.NewAgent(lm, fantasy.WithTools(ts...), fantasy.WithOnRetry(onRetry))
 		runErr = sanitizeProviderError(provider, modelName, r.stream(ctx, agent, proto, req, msgs, compaction, contextMax, policy, providerOptions, revisions, discoverContext, &stepIndex, &retryAttempt, resetRetryAttempt, &onRetryReset, emit))
 	} else {

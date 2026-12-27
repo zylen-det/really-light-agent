@@ -138,8 +138,6 @@ Use `--idle-timeout DURATION` to shut down after a period of inactivity, and
 | `read` | Read files |
 | `write` | Write files |
 | `edit` | Edit files |
-| `grep` | Search file contents |
-| `glob` | Find files by pattern |
 | `command` | Run shell commands (auto-accelerated via `rtk` if present) |
 | `web_fetch` | Fetch web pages |
 | `web_search` | Search the web |

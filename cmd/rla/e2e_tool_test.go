@@ -1089,5 +1089,44 @@ func TestReadLargeChunkTruncationAndContinuationE2E(t *testing.T) {
 	if !strings.Contains(string(edited), "line-2498\nedited-2499\nline-2500\n") {
 		t.Fatalf("big.txt edit not applied properly")
 	}
-	_ = reqs
+
+	// Verify model-visible tool list excludes grep/glob and system prompt includes rg/fd guidance.
+	var firstReq struct {
+		SystemInstruction struct {
+			Parts []struct {
+				Text string `json:"text"`
+			} `json:"parts"`
+		} `json:"systemInstruction"`
+		Tools []struct {
+			FunctionDeclarations []struct {
+				Name string `json:"name"`
+			} `json:"functionDeclarations"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal([]byte(reqs[0]), &firstReq); err != nil {
+		t.Fatalf("unmarshal reqs[0]: %v", err)
+	}
+	var sysText string
+	for _, p := range firstReq.SystemInstruction.Parts {
+		sysText += p.Text
+	}
+	if !strings.Contains(sysText, "rg and fd") || !strings.Contains(sysText, "command") {
+		t.Fatalf("systemInstruction missing rg/fd command guidance: %q", sysText)
+	}
+	toolNames := make(map[string]bool)
+	for _, tg := range firstReq.Tools {
+		for _, fn := range tg.FunctionDeclarations {
+			toolNames[fn.Name] = true
+		}
+	}
+	for _, gone := range []string{"grep", "glob"} {
+		if toolNames[gone] {
+			t.Fatalf("removed tool %q still exposed to model: %v", gone, toolNames)
+		}
+	}
+	for _, want := range []string{"read", "write", "edit", "command"} {
+		if !toolNames[want] {
+			t.Fatalf("expected tool %q missing from model tools: %v", want, toolNames)
+		}
+	}
 }
