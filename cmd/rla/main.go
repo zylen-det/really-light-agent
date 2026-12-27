@@ -60,6 +60,7 @@ func runtime(root string, ecoPath string) (*session.Manager, *tools.Set, error) 
 		var cfg struct {
 			Skills []string              `json:"skills"`
 			MCP    []ecosystem.MCPServer `json:"mcp"`
+			Hooks  *tools.HooksConfig    `json:"hooks,omitempty"`
 		}
 		b, e := os.ReadFile(ecoPath)
 		if e != nil {
@@ -71,8 +72,18 @@ func runtime(root string, ecoPath string) (*session.Manager, *tools.Set, error) 
 			return nil, nil, e
 		}
 		ts.Configure(cfg.Skills, cfg.MCP)
+		if cfg.Hooks != nil {
+			if e = ts.ConfigureHooks(*cfg.Hooks); e != nil {
+				_ = ts.Close()
+				return nil, nil, e
+			}
+		}
 	}
-	r := engine.New(root, engine.Config{Tools: ts.Tools, SkillLookup: ts.SkillContent})
+	var turnHooks []engine.TurnEndHook
+	for _, fn := range ts.TurnEndHooks() {
+		turnHooks = append(turnHooks, fn)
+	}
+	r := engine.New(root, engine.Config{Tools: ts.Tools, SkillLookup: ts.SkillContent, TurnEndHooks: turnHooks})
 	m, e := session.New(filepath.Join(root, "sessions"), r)
 	if e != nil {
 		_ = ts.Close()

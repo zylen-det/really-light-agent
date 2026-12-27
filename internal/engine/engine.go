@@ -627,6 +627,9 @@ func (c *Catalog) saveLocked() error {
 // ToolFactory supplies session-scoped tools. A nil factory means no tools.
 type ToolFactory func(context.Context, session.Request) ([]fantasy.AgentTool, error)
 
+// TurnEndHook runs at the end of a turn after streaming finishes or fails.
+type TurnEndHook func(ctx context.Context, req session.Request, err error)
+
 type Config struct {
 	Factory         ModelFactory
 	Tools           ToolFactory
@@ -635,17 +638,19 @@ type Config struct {
 	Catalog         *Catalog
 	// SkillLookup resolves @skill references in prompts to SKILL.md content.
 	// Unknown or disabled skills report false and are left untouched.
-	SkillLookup func(name string) (string, bool)
+	SkillLookup  func(name string) (string, bool)
+	TurnEndHooks []TurnEndHook
 }
 
 type Runner struct {
-	factory     ModelFactory
-	tools       ToolFactory
-	maxHistory  int
-	catalog     *Catalog
-	credentials *CredentialStore
-	skills      func(name string) (string, bool)
-	root        string
+	factory      ModelFactory
+	tools        ToolFactory
+	maxHistory   int
+	catalog      *Catalog
+	credentials  *CredentialStore
+	skills       func(name string) (string, bool)
+	turnEndHooks []TurnEndHook
+	root         string
 }
 
 func New(root string, cfg Config) *Runner {
@@ -660,13 +665,14 @@ func New(root string, cfg Config) *Runner {
 		cfg.Factory = DefaultFactory(cfg.Credentials, cfg.Catalog)
 	}
 	return &Runner{
-		factory:     cfg.Factory,
-		tools:       cfg.Tools,
-		maxHistory:  max,
-		catalog:     cfg.Catalog,
-		credentials: cfg.Credentials,
-		skills:      cfg.SkillLookup,
-		root:        root,
+		factory:      cfg.Factory,
+		tools:        cfg.Tools,
+		maxHistory:   max,
+		catalog:      cfg.Catalog,
+		credentials:  cfg.Credentials,
+		skills:       cfg.SkillLookup,
+		turnEndHooks: append([]TurnEndHook(nil), cfg.TurnEndHooks...),
+		root:         root,
 	}
 }
 
@@ -1055,6 +1061,7 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 		emit(messageResetEvent(curStep, newAttempt, fantasy.DefaultRetryOptions().MaxRetries, err, delay, peTools))
 		emit(retryStatusEvent(curStep, retryNum, newAttempt, fantasy.DefaultRetryOptions().MaxRetries, err, delay))
 	}
+	var runErr error
 	if r.tools != nil {
 		if req.Warn == nil {
 			req.Warn = func(msg string) {
@@ -1066,9 +1073,14 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 			return e
 		}
 		agent := fantasy.NewAgent(lm, fantasy.WithTools(ts...), fantasy.WithOnRetry(onRetry))
-		return sanitizeProviderError(provider, modelName, r.stream(ctx, agent, proto, req, msgs, compaction, contextMax, policy, providerOptions, revisions, discoverContext, &stepIndex, &retryAttempt, resetRetryAttempt, &onRetryReset, emit))
+		runErr = sanitizeProviderError(provider, modelName, r.stream(ctx, agent, proto, req, msgs, compaction, contextMax, policy, providerOptions, revisions, discoverContext, &stepIndex, &retryAttempt, resetRetryAttempt, &onRetryReset, emit))
+	} else {
+		runErr = sanitizeProviderError(provider, modelName, r.stream(ctx, fantasy.NewAgent(lm, fantasy.WithOnRetry(onRetry)), proto, req, msgs, compaction, contextMax, policy, providerOptions, revisions, discoverContext, &stepIndex, &retryAttempt, resetRetryAttempt, &onRetryReset, emit))
 	}
-	return sanitizeProviderError(provider, modelName, r.stream(ctx, fantasy.NewAgent(lm, fantasy.WithOnRetry(onRetry)), proto, req, msgs, compaction, contextMax, policy, providerOptions, revisions, discoverContext, &stepIndex, &retryAttempt, resetRetryAttempt, &onRetryReset, emit))
+	for _, h := range r.turnEndHooks {
+		h(ctx, req, runErr)
+	}
+	return runErr
 }
 
 func messageResetEvent(stepIdx, newAttempt, maxRetries int, err *fantasy.ProviderError, delay time.Duration, providerExecutedTools []string) session.Event {

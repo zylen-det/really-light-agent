@@ -72,6 +72,28 @@ func (m *Manager) enabled(kind, name string) bool {
 	c, e := m.loadManaged()
 	return e == nil && !c.Disabled[kind+":"+name]
 }
+
+// IsEnabled reports whether kind/name is enabled in ecosystem.json.
+func (m *Manager) IsEnabled(kind, name string) bool {
+	return m.enabled(kind, name)
+}
+
+// SetExtensionEnabled persists the enabled/disabled state of a named
+// extension/hook in ecosystem.json.
+func (m *Manager) SetExtensionEnabled(name string, enabled bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, err := m.loadManaged()
+	if err != nil {
+		return err
+	}
+	if enabled {
+		delete(c.Disabled, "extension:"+name)
+	} else {
+		c.Disabled["extension:"+name] = true
+	}
+	return m.saveManaged(c)
+}
 func (m *Manager) ManagedList(ctx context.Context, kind string) ([]ManagedItem, error) {
 	c, err := m.loadManaged()
 	if err != nil {

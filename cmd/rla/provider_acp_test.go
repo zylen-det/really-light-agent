@@ -285,6 +285,51 @@ func TestSlashBackendSessionValidationAndErrorMapping(t *testing.T) {
 	}
 }
 
+func TestProviderACPEcosystemExtensionManage(t *testing.T) {
+	root := t.TempDir()
+	m, e := session.New(filepath.Join(root, "sessions"), nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer m.Close()
+	snap, e := m.Create("", root, "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	p := &providerExtension{manager: m, toolset: tools.New(root)}
+
+	v, e := p.Handle(context.Background(), acp.Request{
+		Method: "rla/ecosystem/manage",
+		Params: json.RawMessage(`{"sessionId":"` + snap.ID + `","kind":"extension","action":"list"}`),
+	})
+	if e != nil {
+		t.Fatalf("list extensions failed: %v", e)
+	}
+	raw, _ := json.Marshal(v)
+	if !strings.Contains(string(raw), `"rtk"`) {
+		t.Fatalf("expected builtin rtk extension in %s", string(raw))
+	}
+
+	_, e = p.Handle(context.Background(), acp.Request{
+		Method: "rla/ecosystem/manage",
+		Params: json.RawMessage(`{"sessionId":"` + snap.ID + `","kind":"extension","action":"toggle","name":"rtk","enabled":false,"confirmed":true}`),
+	})
+	if e != nil {
+		t.Fatalf("toggle extension failed: %v", e)
+	}
+	v, e = p.Handle(context.Background(), acp.Request{
+		Method: "rla/ecosystem/manage",
+		Params: json.RawMessage(`{"sessionId":"` + snap.ID + `","kind":"extension","action":"list"}`),
+	})
+	if e != nil {
+		t.Fatalf("list extensions after toggle failed: %v", e)
+	}
+	raw, _ = json.Marshal(v)
+	if !strings.Contains(string(raw), `"enabled":false`) {
+		t.Fatalf("expected rtk disabled after toggle, got %s", string(raw))
+	}
+}
+
 func TestModelCatalogOnlyShowsConnectedProviders(t *testing.T) {
 	root := t.TempDir()
 	var template engine.ProviderConfig

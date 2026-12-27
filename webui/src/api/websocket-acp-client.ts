@@ -342,7 +342,7 @@ export class WebSocketAcpClient implements AcpClient {
     await this.#request("rla/provider/remove", { id });
   }
 
-  async listEcosystem(sessionId: string, kind: "mcp" | "skill"): Promise<EcosystemManagedItem[]> {
+  async listEcosystem(sessionId: string, kind: "mcp" | "skill" | "extension"): Promise<EcosystemManagedItem[]> {
     const res = await this.#request<{ items?: EcosystemManagedItem[] }>("rla/ecosystem/manage", {
       sessionId,
       kind,
@@ -353,7 +353,7 @@ export class WebSocketAcpClient implements AcpClient {
 
   async manageEcosystem(params: {
     sessionId: string;
-    kind: "mcp" | "skill";
+    kind: "mcp" | "skill" | "extension";
     action: "toggle" | "install" | "connect" | "remove";
     name?: string;
     source?: string;

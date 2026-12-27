@@ -2182,13 +2182,15 @@ func (m *Model) runSlashCommand(p string) tea.Cmd {
 			return m.openSettingsDialog()
 		case "ps":
 			return m.openPSDialog()
-		case "skill", "skills", "mcp":
+		case "skill", "skills", "mcp", "extension", "extensions":
 			if _, ok := client.(EcosystemControls); !ok && method != "skill" {
 				break
 			}
 			kind := method
 			if kind == "skills" {
 				kind = "skill"
+			} else if kind == "extensions" {
+				kind = "extension"
 			}
 			arg := strings.TrimSpace(strings.TrimPrefix(p, parts[0]))
 			return m.ecosystemCommand(kind, arg)

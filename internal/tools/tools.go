@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -14,7 +13,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
 	"unicode/utf8"
 
 	"charm.land/fantasy"
@@ -30,6 +28,10 @@ type Set struct {
 	warned        map[string]map[string]bool
 	eco           *ecosystem.Manager
 	searchAdapter SearchAdapter
+	preHooks      []PreToolHook
+	postHooks     []PostToolHook
+	turnEndHooks  []func(context.Context, session.Request, error)
+	extensions    []extensionInfo
 }
 type SearchAdapter func(context.Context, string, int) (string, error)
 
@@ -55,11 +57,45 @@ func (s *Set) SkillContent(name string) (string, bool) {
 	return s.eco.SkillContent(name)
 }
 func New(root string) *Set {
-	s := &Set{root: root, browsers: make(map[string]*browserState), eco: ecosystem.New(root)}
+	s := &Set{
+		root:     root,
+		browsers: make(map[string]*browserState),
+		eco:      ecosystem.New(root),
+	}
 	if endpoint := os.Getenv("RLA_SEARCH_URL"); endpoint != "" {
 		s.searchAdapter = customSearchAdapter(endpoint, os.Getenv("RLA_SEARCH_API_KEY"))
 	}
+	s.registerBuiltinRTKHook()
+	if root != "" {
+		if cfg, err := LoadHooksFile(filepath.Join(root, "hooks.json")); err == nil {
+			_ = s.ConfigureHooks(cfg)
+		}
+	}
 	return s
+}
+
+func (s *Set) TurnEndHooks() []func(context.Context, session.Request, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append(([]func(context.Context, session.Request, error))(nil), s.turnEndHooks...)
+}
+
+func (s *Set) AddPreToolHook(h PreToolHook) {
+	if h == nil {
+		return
+	}
+	s.mu.Lock()
+	s.preHooks = append(s.preHooks, h)
+	s.mu.Unlock()
+}
+
+func (s *Set) AddPostToolHook(h PostToolHook) {
+	if h == nil {
+		return
+	}
+	s.mu.Lock()
+	s.postHooks = append(s.postHooks, h)
+	s.mu.Unlock()
 }
 
 func (s *Set) browserFor(id string) *browserState {
@@ -124,9 +160,20 @@ func (s *Set) Discover(ctx context.Context, req session.Request) ([]ecosystem.It
 }
 
 func (s *Set) ManagedList(ctx context.Context, kind string) ([]ecosystem.ManagedItem, error) {
+	if kind == "extension" {
+		return s.extensionList(), nil
+	}
 	return s.eco.ManagedList(ctx, kind)
 }
 func (s *Set) SetEcosystemEnabled(kind, name string, enabled bool) error {
+	if kind == "extension" {
+		if !s.hasExtension(name) {
+			return os.ErrNotExist
+		}
+		// Persist extension enabled/disabled state via ecosystem.json using
+		// SetDisabled directly since extensions are registered in tools.Set.
+		return s.eco.SetExtensionEnabled(name, enabled)
+	}
 	if kind == "mcp" {
 		s.mu.Lock()
 		s.warned = nil
@@ -374,10 +421,9 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		return fantasy.NewTextResponse(strings.Join(ms, "\n")), nil
 	})
 	command := fantasy.NewAgentTool("command", "Run a local shell command in the session workspace. Set background=true for long-running commands: it returns immediately with a background ID that the user manages via /ps", func(ctx context.Context, in commandInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
-		actual := rewriteCommand(ctx, work.root, in.Command)
 		description := "Run command in " + work.root + ": " + in.Command
-		if actual != in.Command {
-			description += "\nRTK executes: " + actual
+		if note := permissionNote(ctx); note != "" {
+			description += "\n" + note
 		}
 		if e := guard(ctx, description); e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
@@ -386,13 +432,13 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 			if req.StartBackground == nil {
 				return fantasy.NewTextErrorResponse("background commands are unavailable in this runtime"), nil
 			}
-			id, e := req.StartBackground(actual)
+			id, e := req.StartBackground(in.Command)
 			if e != nil {
 				return fantasy.NewTextErrorResponse("cannot start background command: " + e.Error()), nil
 			}
 			return fantasy.NewTextResponse("background command started: " + id + "\nmanage with /ps; output log: .rla-outputs/background/" + id + ".log"), nil
 		}
-		cmd := process.Shell(ctx, actual)
+		cmd := process.Shell(ctx, in.Command)
 		cmd.Dir = work.root
 		cmd.Env = os.Environ()
 		process.Configure(cmd)
@@ -453,39 +499,18 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		usedNames[t.Info().Name] = true
 	}
 	all = append(all, s.mcpTools(ctx, req, usedNames)...)
+	s.mu.Lock()
+	pre := append([]PreToolHook(nil), s.preHooks...)
+	post := append([]PostToolHook(nil), s.postHooks...)
+	s.mu.Unlock()
+	if len(pre) > 0 || len(post) > 0 {
+		for i, t := range all {
+			all[i] = &hookedTool{inner: t, req: req, pre: pre, post: post}
+		}
+	}
 	return all, nil
 }
 
-// rewriteCommand uses an installed RTK as an optional command optimizer.
-// RTK's permission verdict never grants authorization to execute a command.
-func rewriteCommand(ctx context.Context, dir, command string) string {
-	if os.Getenv("RTK_DISABLED") == "1" {
-		return command
-	}
-	path, err := exec.LookPath("rtk")
-	if err != nil {
-		return command
-	}
-	rewriteCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(rewriteCtx, path, "rewrite", command)
-	cmd.Dir = dir
-	cmd.Env = os.Environ()
-	var output bytes.Buffer
-	cmd.Stdout = &limitedWriter{w: &output, n: 64 * 1024}
-	err = cmd.Run()
-	if err != nil {
-		var exit *exec.ExitError
-		if !errors.As(err, &exit) || exit.ExitCode() != 3 {
-			return command
-		}
-	}
-	result := strings.TrimSuffix(output.String(), "\n")
-	if result == "" || output.Len() >= 64*1024 {
-		return command
-	}
-	return result
-}
 func parallel(t fantasy.AgentTool) {
 	if x, ok := t.(interface{ SetParallel(bool) }); ok {
 		x.SetParallel(true)

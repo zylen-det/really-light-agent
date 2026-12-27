@@ -63,10 +63,10 @@ interface AppSheetProps {
     apiKey?: string;
   }) => Promise<void>;
   onRemoveProvider?: (id: string) => Promise<void>;
-  ecosystemTab?: "mcp" | "skill";
-  onChangeEcosystemTab?: (tab: "mcp" | "skill") => void;
+  ecosystemTab?: "mcp" | "skill" | "extension";
+  onChangeEcosystemTab?: (tab: "mcp" | "skill" | "extension") => void;
   ecosystemItems?: readonly EcosystemManagedItem[];
-  onRefreshEcosystem?: (kind: "mcp" | "skill") => void;
+  onRefreshEcosystem?: (kind: "mcp" | "skill" | "extension") => void;
   onToggleEcosystem?: (item: EcosystemManagedItem) => Promise<void>;
   onRemoveEcosystem?: (item: EcosystemManagedItem) => Promise<void>;
   onAddEcosystem?: (params: {
@@ -98,7 +98,7 @@ const titleFor = (kind: SheetKind) =>
     session: "Session",
     create: "New session",
     tool: "Tool call",
-    ecosystem: "MCP & Skills",
+    ecosystem: "Extensions",
     providers: "Providers & Keys",
   })[kind ?? "config"];
 
@@ -110,7 +110,7 @@ const descriptionFor = (kind: SheetKind) =>
     session: "Actions for the active session.",
     create: "Start an rla session in an existing directory.",
     tool: "",
-    ecosystem: "Manage MCP servers and skills, inspect health, or remove entries.",
+    ecosystem: "Manage MCP servers, skills, and hooks/extensions.",
     providers: "Connect model providers with an API key or custom endpoint.",
   })[kind ?? "config"];
 
@@ -422,8 +422,8 @@ const UsageMetric: FC<{ label: string; value: string; percentage: number }> = ({
 );
 
 const EcosystemPanel: FC<{
-  tab: "mcp" | "skill";
-  onChangeTab: (tab: "mcp" | "skill") => void;
+  tab: "mcp" | "skill" | "extension";
+  onChangeTab: (tab: "mcp" | "skill" | "extension") => void;
   items: readonly EcosystemManagedItem[];
   hasActiveSession: boolean;
   onToggle: (item: EcosystemManagedItem) => Promise<void>;
@@ -457,10 +457,19 @@ const EcosystemPanel: FC<{
         >
           Skills
         </button>
+        <button
+          type="button"
+          className={["sheet-tab", tab === "extension" && "active"].filter(Boolean).join(" ")}
+          onClick={() => onChangeTab("extension")}
+        >
+          Extensions
+        </button>
       </div>
       <div className="eco-list">
         {items.length === 0 ? (
-          <div className="empty-sessions">No {tab === "mcp" ? "MCP servers" : "skills"} configured</div>
+          <div className="empty-sessions">
+            No {tab === "mcp" ? "MCP servers" : tab === "skill" ? "skills" : "extensions"} configured
+          </div>
         ) : (
           items.map((item) => {
             const healthLabel =
@@ -514,6 +523,7 @@ const EcosystemPanel: FC<{
           })
         )}
       </div>
+      {tab !== "extension" && (
       <form
         className="create-session-form"
         onSubmit={(event) => {
@@ -562,6 +572,7 @@ const EcosystemPanel: FC<{
           {busy ? "Working…" : tab === "mcp" ? "Connect MCP" : "Install skill"}
         </button>
       </form>
+      )}
     </>
   );
 };
@@ -804,8 +815,8 @@ export const AppSheet: FC<AppSheetProps> = ({
                 <ModelIcon />
               </div>
               <div className="option-main">
-                <div className="option-title">MCP &amp; Skills</div>
-                <div className="option-desc">Inspect health, toggle, connect, or delete (/mcp, /skill)</div>
+                <div className="option-title">Extensions (MCP, Skills &amp; Hooks)</div>
+                <div className="option-desc">Inspect health, toggle, connect, or delete (/mcp, /skill, /extension)</div>
               </div>
             </button>
             <button className="option-row" type="button" onClick={() => onOpenSheet("providers")}>

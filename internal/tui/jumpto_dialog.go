@@ -201,6 +201,10 @@ func (d *jumptoDialog) lines(width, height int) []string {
 		title = "Global skills"
 		placeholder = "filter skills"
 		loadingText = "Loading skills…"
+	case d.ecosystem == "extension":
+		title = "Extensions & hooks"
+		placeholder = "filter extensions"
+		loadingText = "Loading extensions…"
 	case d.ecosystem == "confirm":
 		title = "Confirm action"
 		placeholder = "filter options"
@@ -230,6 +234,8 @@ func (d *jumptoDialog) lines(width, height int) []string {
 			lines = append(lines, line("No global MCP servers configured · add one with /mcp connect"))
 		} else if d.ecosystem == "skill" {
 			lines = append(lines, line("No global skills installed · install one with /skill install"))
+		} else if d.ecosystem == "extension" {
+			lines = append(lines, line("No extensions or hooks configured"))
 		} else if d.ecosystem != "" {
 			lines = append(lines, line("No items found"))
 		} else if d.tree {

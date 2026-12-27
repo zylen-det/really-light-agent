@@ -127,6 +127,8 @@ func (m *Model) ecosystemCommand(kind, arg string) tea.Cmd {
 	if source == "" {
 		if kind == "mcp" {
 			m.recordError(fmt.Errorf("usage: /mcp [list | connect NAME stdio|http SOURCE | remove NAME]"))
+		} else if kind == "extension" {
+			m.recordError(fmt.Errorf("usage: /extension [list]"))
 		} else {
 			m.recordError(fmt.Errorf("usage: /skill [list | install ABSOLUTE_PATH [NAME] | remove NAME]"))
 		}

@@ -103,7 +103,7 @@ Web search 採統一 provider interface，支援 Exa、TinyFish、自訂 provide
 
 MCP startup 載入設定；已啟用的 trusted server 於啟用或 Session 啟動時連線、分頁取得 `ListTools` schema 並快取，停用時關閉連線並從模型工具注入移除。已建立連線依 server state 與安全性重用，保持專案/Session 隔離。專案提供的配置與可執行內容需先取得信任/授權，MCP tool 呼叫在 ask mode 下統一經過使用者授權。
 
-目前不提供 plugin 系統或 native plugin hook runtime。
+支援輕量級 Go 生命週期 Hooks（`PreTool`、`PostTool`、`TurnEnd`），以零閒置記憶體與零額外 context token 為前提在 Runtime 內執行（例如內建 `rtk` 命令最佳化即透過 `PreTool` hook 掛載）；不提供外部語言或動態載入的 native plugin hook runtime。
 
 ## 10. TUI 與 CLI
 
@@ -165,7 +165,7 @@ Headless CLI 為一等使用方式：支援直接傳入 prompt、結構化輸出
 前面討論中的 Fantasy/ACP API 能力屬於靜態研究結論，尚未完成本專案的編譯與整合驗證；ACP v2/remote transport 版本演進、OMP 具體 URI 與演算法、Plugins manifest、Provider 支援等需實作時核對上游。若發現實際 API 差異，優先保留本文件已定案的產品行為並採最小修正，不為此重新引入不必要的架構。只有真正影響產品功能、效能目標或跨 Client 行為的取捨才需要重新決策。
 
 目前實作狀態（Implemented vs Target）：
-- **已實作**：Shared Go daemon、ACP v2 WebSocket/stdio、TUI（Bubble Tea v2）、Web UI（React/Vite，可透過 `-tags webui` 內嵌於執行檔）、Headless CLI（`--json` / `--resume`）、Skills（`SKILL.md`）與 MCP（stdio / Streamable HTTP）、Codex 與 Fantasy providers、Queue/Steer/Tree/Fork/Compaction。
-- **目標 / 尚未實作**：獨立 Mobile Client、Native Plugin Hook Runtime（見第 9 節與第 13 節）、Web UI 的部分進階指令（`/tree`、`/jumpto`、`/btw`、`/steer`、`/queue`、`/theme`、`/clear`）。
+- **已實作**：Shared Go daemon、ACP v2 WebSocket/stdio、TUI（Bubble Tea v2）、Web UI（React/Vite，可透過 `-tags webui` 內嵌於執行檔）、Headless CLI（`--json` / `--resume`）、Skills（`SKILL.md`）與 MCP（stdio / Streamable HTTP）、輕量級 Go Hooks（`PreTool` / `PostTool` / `TurnEnd` 與內建 `rtk` hook）、Codex 與 Fantasy providers、Queue/Steer/Tree/Fork/Compaction。
+- **目標 / 尚未實作**：獨立 Mobile Client、外部 Native Plugin Hook Runtime（見第 9 節與第 13 節）、Web UI 的部分進階指令（`/tree`、`/jumpto`、`/btw`、`/steer`、`/queue`、`/theme`、`/clear`）。
 
 明確不做：第二套 Native Remote API、ACP SDK 依賴、通用 RPC framework、全歷史常駐索引、自動檔案回滾、工具結果專用資料庫、通用資源管理框架、預配置 worker pool、額外 Agent-managed Notes、Code Mode runtime、自建 native plugin hook 生態，以及沒有實際需求的背景工作。保持 Runtime、Context、Protocol 和 UI 都簡單且可驗證。

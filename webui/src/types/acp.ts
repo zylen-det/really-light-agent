@@ -386,10 +386,10 @@ export interface AcpClient {
     apiKey?: string;
   }): Promise<{ id: string; models: string[] }>;
   removeProvider?(id: string): Promise<void>;
-  listEcosystem?(sessionId: string, kind: "mcp" | "skill"): Promise<EcosystemManagedItem[]>;
+  listEcosystem?(sessionId: string, kind: "mcp" | "skill" | "extension"): Promise<EcosystemManagedItem[]>;
   manageEcosystem?(params: {
     sessionId: string;
-    kind: "mcp" | "skill";
+    kind: "mcp" | "skill" | "extension";
     action: "toggle" | "install" | "connect" | "remove";
     name?: string;
     source?: string;

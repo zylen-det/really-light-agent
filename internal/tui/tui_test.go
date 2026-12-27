@@ -168,6 +168,46 @@ func TestSlashCommandRoutesBackendCommands(t *testing.T) {
 	}
 }
 
+type ecoFake struct {
+	fakeClient
+	lastKind   string
+	lastAction string
+	items      []EcosystemItem
+}
+
+func (e *ecoFake) Ecosystem(_ context.Context, _, kind, action, name, _, _ string, enabled, _ bool) ([]EcosystemItem, error) {
+	e.lastKind = kind
+	e.lastAction = action
+	if action == "toggle" {
+		for i := range e.items {
+			if e.items[i].Name == name {
+				e.items[i].Enabled = enabled
+			}
+		}
+	}
+	return e.items, nil
+}
+
+func TestExtensionSlashCommand(t *testing.T) {
+	f := &ecoFake{
+		fakeClient: fakeClient{ch: make(chan session.Event, 1)},
+		items:      []EcosystemItem{{Name: "rtk", Description: "PreToolUse (sh): rewrite shell commands via rtk", Enabled: true, Health: "enabled"}},
+	}
+	m := New(Options{Client: f, SessionID: "s"})
+	m.input = "/extension"
+	cmd := m.commandInput()
+	if cmd == nil {
+		t.Fatal("/extension command returned nil")
+	}
+	m.Update(cmd())
+	if f.lastKind != "extension" || f.lastAction != "list" {
+		t.Fatalf("expected extension list, got kind=%q action=%q", f.lastKind, f.lastAction)
+	}
+	if !m.jumptoDialog.open || m.jumptoDialog.ecosystem != "extension" || len(m.jumptoDialog.items) != 1 || m.jumptoDialog.items[0].id != "rtk" {
+		t.Fatalf("unexpected extension dialog state: open=%v eco=%q items=%+v", m.jumptoDialog.open, m.jumptoDialog.ecosystem, m.jumptoDialog.items)
+	}
+}
+
 func TestLongUnicodeHistoryResizeAndJump(t *testing.T) {
 	f := &fakeClient{ch: make(chan session.Event, 1)}
 	m := New(Options{Client: f, SessionID: "s"})

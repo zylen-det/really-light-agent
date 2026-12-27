@@ -160,7 +160,7 @@ export const App: FC<AppProps> = ({ client }) => {
   const [createError, setCreateError] = useState("");
   const [creatingSession, setCreatingSession] = useState(false);
   const [providers, setProviders] = useState<ProviderSummary[]>([]);
-  const [ecosystemTab, setEcosystemTab] = useState<"mcp" | "skill">("mcp");
+  const [ecosystemTab, setEcosystemTab] = useState<"mcp" | "skill" | "extension">("mcp");
   const [ecosystemItems, setEcosystemItems] = useState<EcosystemManagedItem[]>([]);
   const [attachments, setAttachments] = useState<File[]>([]);
   const [timeline, setTimeline] = useState<ConversationItem[]>([]);
@@ -771,7 +771,7 @@ export const App: FC<AppProps> = ({ client }) => {
   }, [client, showToast]);
 
   const refreshEcosystem = useCallback(
-    async (kind: "mcp" | "skill") => {
+    async (kind: "mcp" | "skill" | "extension") => {
       if (typeof client.listEcosystem !== "function" || !activeSessionIdRef.current) {
         setEcosystemItems([]);
         return;
@@ -1042,6 +1042,11 @@ export const App: FC<AppProps> = ({ client }) => {
               setEcosystemTab("skill");
               setSheet("ecosystem");
               return;
+            case "extension":
+            case "extensions":
+              setEcosystemTab("extension");
+              setSheet("ecosystem");
+              return;
             case "connect":
               setSheet("providers");
               return;
@@ -1050,10 +1055,10 @@ export const App: FC<AppProps> = ({ client }) => {
               setSheet("create");
               return;
             case "help":
-              showToast("Commands: /fork, /compact, /model [id], /mcp, /skill, /connect, /new");
+              showToast("Commands: /fork, /compact, /model [id], /mcp, /skill, /extension, /connect, /new");
               return;
             default:
-              showToast(`Unknown command /${cmd}. Try /fork, /compact, /model, /mcp, /skill, /connect, /new`);
+              showToast(`Unknown command /${cmd}. Try /fork, /compact, /model, /mcp, /skill, /extension, /connect, /new`);
               return;
           }
         }

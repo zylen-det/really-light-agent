@@ -295,7 +295,7 @@ func (p *providerExtension) Handle(ctx context.Context, r acp.Request) (any, err
 			Enabled   bool   `json:"enabled"`
 			Confirmed bool   `json:"confirmed"`
 		}
-		if err := json.Unmarshal(r.Params, &x); err != nil || x.SessionID == "" || (x.Kind != "skill" && x.Kind != "mcp") {
+		if err := json.Unmarshal(r.Params, &x); err != nil || x.SessionID == "" || (x.Kind != "skill" && x.Kind != "mcp" && x.Kind != "extension") {
 			return nil, &acp.Error{Code: acp.InvalidParams, Message: "sessionId and valid kind required"}
 		}
 		if _, err := p.manager.Get(x.SessionID); err != nil {

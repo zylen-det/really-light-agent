@@ -1018,3 +1018,49 @@ func TestSanitizeDefaultHeadersAcrossProtocolsAndLocalNoKey(t *testing.T) {
 		t.Fatalf("sanitized=%#v, want only X-Custom=keep", sanitized)
 	}
 }
+
+func TestTurnEndHookRunsAfterTurn(t *testing.T) {
+	dir := t.TempDir()
+	cat, err := OpenCatalog(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds, err := OpenCredentials(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"local-m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+	if err := cat.Add(ProviderConfig{
+		ID:       "local-llm",
+		Protocol: "openai-compatible",
+		BaseURL:  srv.URL + "/v1",
+		Models:   []ModelInfo{{ID: "local-m"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var hookCalls int
+	var hookPrompt string
+	var hookErr error
+	runner := New(dir, Config{
+		Catalog:     cat,
+		Credentials: creds,
+		Factory:     DefaultFactory(creds, cat),
+		TurnEndHooks: []TurnEndHook{
+			func(_ context.Context, req session.Request, err error) {
+				hookCalls++
+				hookPrompt = req.Prompt
+				hookErr = err
+			},
+		},
+	})
+	if err := runner.Run(context.Background(), session.Request{Model: "local-llm/local-m", Prompt: "hi"}, func(session.Event) {}); err != nil {
+		t.Fatalf("run failed: %v", err)
+	}
+	if hookCalls != 1 || hookPrompt != "hi" || hookErr != nil {
+		t.Fatalf("unexpected TurnEndHook state: calls=%d prompt=%q err=%v", hookCalls, hookPrompt, hookErr)
+	}
+}

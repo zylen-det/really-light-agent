@@ -40,6 +40,7 @@ var paletteItems = []paletteItem{
 	{name: "image", description: "attach an image file"},
 	{name: "mcp", description: "manage global MCP servers"},
 	{name: "skill", description: "manage global skills (/skills alias)"},
+	{name: "extension", description: "manage extensions and hooks (/extensions alias)"},
 	{name: "connect", description: "connect a model provider"},
 	{name: "backend", description: "connect to another ACP backend"},
 	{name: "disconnect", description: "detach from daemon (session keeps running)"},
@@ -52,7 +53,9 @@ var paletteItems = []paletteItem{
 var paletteSubcommands = map[string][]paletteItem{
 	"skill":  {{name: "list", description: "list and toggle skills"}, {name: "install", description: "install a local skill"}},
 	"skills": {{name: "list", description: "list and toggle skills"}, {name: "install", description: "install a local skill"}},
-	"mcp":    {{name: "list", description: "list and toggle MCP servers"}, {name: "connect", description: "register an MCP server"}},
+	"mcp":        {{name: "list", description: "list and toggle MCP servers"}, {name: "connect", description: "register an MCP server"}},
+	"extension":  {{name: "list", description: "list and toggle extensions and hooks"}},
+	"extensions": {{name: "list", description: "list and toggle extensions and hooks"}},
 	"theme":  {{name: "list", description: "list and select themes"}, {name: "install", description: "install a local theme"}},
 }
 
