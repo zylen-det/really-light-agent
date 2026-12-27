@@ -19,6 +19,7 @@ import (
 	"really-light-agent/internal/tui"
 	"really-light-agent/internal/version"
 	rtmetrics "runtime/metrics"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -89,6 +90,12 @@ func runtime(root string, ecoPath string) (*session.Manager, *tools.Set, error) 
 		_ = ts.Close()
 		return nil, nil, e
 	}
+	if raw := strings.TrimSpace(os.Getenv("RLA_MAX_RESIDENT_SESSIONS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			m.SetMaxResident(n)
+		}
+	}
+	m.OnEvict(ts.EvictSession)
 	return m, ts, nil
 }
 func main() {

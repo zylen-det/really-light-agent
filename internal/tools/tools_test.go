@@ -42,6 +42,35 @@ func TestIndependentToolsMarkedParallel(t *testing.T) {
 		}
 	}
 }
+
+func TestEvictSessionClearsBrowserAndWarned(t *testing.T) {
+	s := New(t.TempDir())
+	defer s.Close()
+
+	_ = s.browserFor("sess-a")
+	_ = s.browserFor("sess-b")
+	s.mu.Lock()
+	s.warned = map[string]map[string]bool{
+		"sess-a": {"srv": true},
+		"sess-b": {"srv": true},
+	}
+	s.mu.Unlock()
+
+	s.EvictSession("sess-a")
+
+	s.mu.Lock()
+	_, hasBrowserA := s.browsers["sess-a"]
+	_, hasWarnedA := s.warned["sess-a"]
+	_, hasBrowserB := s.browsers["sess-b"]
+	_, hasWarnedB := s.warned["sess-b"]
+	s.mu.Unlock()
+	if hasBrowserA || hasWarnedA {
+		t.Fatalf("sess-a state not cleared: browser=%v warned=%v", hasBrowserA, hasWarnedA)
+	}
+	if !hasBrowserB || !hasWarnedB {
+		t.Fatalf("sess-b state unexpectedly cleared: browser=%v warned=%v", hasBrowserB, hasWarnedB)
+	}
+}
 func TestEditRejectsStaleRevision(t *testing.T) {
 	d := t.TempDir()
 	p := filepath.Join(d, "a.txt")

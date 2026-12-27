@@ -207,6 +207,9 @@ type sessionState struct {
 	seen       map[string]string
 	pending    map[string]*permissionWait
 	runner     Runner
+	mgr        *Manager
+	resident   bool
+	lastUsed   uint64
 	wg         sync.WaitGroup
 	writeErr   error
 }
@@ -238,12 +241,21 @@ type permissionWait struct {
 	ch chan bool
 }
 
+// DefaultMaxResidentSessions bounds how many idle sessions keep open
+// history FDs and per-session subsystem state in memory. 32 leaves comfortable
+// headroom above typical ~20-window interactive use while preventing FD
+// exhaustion (1024 ulimit) and linear RSS growth.
+const DefaultMaxResidentSessions = 32
+
 type Manager struct {
-	mu       sync.Mutex
-	root     string
-	runner   Runner
-	sessions map[string]*sessionState
-	closed   bool
+	mu          sync.Mutex
+	root        string
+	runner      Runner
+	sessions    map[string]*sessionState
+	maxResident int
+	useSeq      uint64
+	onEvict     []func(string)
+	closed      bool
 }
 
 type sessionMeta struct {
@@ -278,7 +290,7 @@ func New(root string, runner Runner) (*Manager, error) {
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return nil, err
 	}
-	m := &Manager{root: root, runner: runner, sessions: make(map[string]*sessionState)}
+	m := &Manager{root: root, runner: runner, sessions: make(map[string]*sessionState), maxResident: DefaultMaxResidentSessions}
 	ents, _ := os.ReadDir(root)
 	for _, ent := range ents {
 		if !ent.IsDir() {
@@ -286,7 +298,7 @@ func New(root string, runner Runner) (*Manager, error) {
 		}
 		id := ent.Name()
 		hp := filepath.Join(root, id, "history.jsonl")
-		s := &sessionState{id: id, historyPath: hp, subs: make(map[uint64]chan Event), seen: make(map[string]string), pending: make(map[string]*permissionWait), runner: m.runner}
+		s := &sessionState{id: id, historyPath: hp, subs: make(map[uint64]chan Event), seen: make(map[string]string), pending: make(map[string]*permissionWait), runner: m.runner, mgr: m}
 		if b, er := os.ReadFile(filepath.Join(root, id, "session.json")); er == nil {
 			var meta sessionMeta
 			if json.Unmarshal(b, &meta) == nil {
@@ -337,14 +349,17 @@ func (m *Manager) Create(cwd, model, reasoning string) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 	dir := filepath.Join(m.root, id)
-	s := &sessionState{id: id, cwd: cwd, model: model, reasoning: reasoning, historyPath: filepath.Join(dir, "history.jsonl"), subs: make(map[uint64]chan Event), seen: make(map[string]string), pending: make(map[string]*permissionWait), runner: m.runner, compactCountKnown: true, contextUsageKnown: true}
+	s := &sessionState{id: id, cwd: cwd, model: model, reasoning: reasoning, historyPath: filepath.Join(dir, "history.jsonl"), subs: make(map[uint64]chan Event), seen: make(map[string]string), pending: make(map[string]*permissionWait), runner: m.runner, mgr: m, compactCountKnown: true, contextUsageKnown: true}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.closed {
+		m.mu.Unlock()
 		return Snapshot{}, errors.New("session: manager closed")
 	}
 	m.sessions[id] = s
-	return s.snapshot(), nil
+	snap := s.snapshot()
+	m.mu.Unlock()
+	m.touch(s)
+	return snap, nil
 }
 
 func (m *Manager) state(id string) (*sessionState, error) {
@@ -419,6 +434,9 @@ func (m *Manager) Delete(id string) error {
 	// are still attached.  Closing them immediately loses the required idle
 	// cancellation update and leaves clients waiting forever.
 	s.wg.Wait()
+	m.mu.Lock()
+	hooks := append(([]func(string))(nil), m.onEvict...)
+	m.mu.Unlock()
 	s.mu.Lock()
 	for n, ch := range s.subs {
 		delete(s.subs, n)
@@ -426,10 +444,17 @@ func (m *Manager) Delete(id string) error {
 	}
 	if s.file != nil {
 		_ = s.file.Close()
+		s.file = nil
+	}
+	s.entries = nil
+	s.promptCache = PromptCache{}
+	for _, fn := range hooks {
+		fn(id)
 	}
 	path := filepath.Dir(s.historyPath)
 	s.mu.Unlock()
 	m.mu.Lock()
+	s.resident = false
 	delete(m.sessions, id)
 	m.mu.Unlock()
 	return os.RemoveAll(path)
@@ -600,9 +625,9 @@ func (m *Manager) SubscribeWindow(id string, width, height int) (Snapshot, []Eve
 		return Snapshot{}, nil, nil, nil, err
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	events, err := recentWindowForLeaf(s.historyPath, s.leaf, s.seq > 0, width, height)
 	if err != nil {
+		s.mu.Unlock()
 		return Snapshot{}, nil, nil, nil, err
 	}
 	events = append(events, s.activeStepEventsAfterLocked(0)...)
@@ -612,13 +637,19 @@ func (m *Manager) SubscribeWindow(id string, width, height int) (Snapshot, []Eve
 	s.subs[n] = ch
 	snapshot := s.snapshot()
 	snapshot.Title = s.effectiveTitle()
+	s.mu.Unlock()
+	m.touch(s)
 	return snapshot, events, ch, func() {
 		s.mu.Lock()
 		if current := s.subs[n]; current != nil {
 			delete(s.subs, n)
 			close(current)
 		}
+		idle := s.eligibleForEvictionLocked()
 		s.mu.Unlock()
+		if idle {
+			m.evictIfNeeded()
+		}
 	}, nil
 }
 
@@ -628,8 +659,8 @@ func (m *Manager) subscribe(id string, after uint64, recent int) (Snapshot, <-ch
 		return Snapshot{}, nil, nil, e
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if e := s.loadLocked(); e != nil {
+		s.mu.Unlock()
 		return Snapshot{}, nil, nil, e
 	}
 	entries := s.activeEntries()
@@ -669,13 +700,20 @@ func (m *Manager) subscribe(id string, after uint64, recent int) (Snapshot, <-ch
 	s.nextSub++
 	n := s.nextSub
 	s.subs[n] = c
-	return s.snapshot(), c, func() {
+	snap := s.snapshot()
+	s.mu.Unlock()
+	m.touch(s)
+	return snap, c, func() {
 		s.mu.Lock()
 		if ch := s.subs[n]; ch != nil {
 			delete(s.subs, n)
 			close(ch)
 		}
+		idle := s.eligibleForEvictionLocked()
 		s.mu.Unlock()
+		if idle {
+			m.evictIfNeeded()
+		}
 	}, nil
 }
 func (s *sessionState) eventsAfter(after uint64) []Event {
@@ -726,29 +764,34 @@ func (m *Manager) SubmitImages(id, requestID, prompt, mode string, images []Imag
 		return "", e
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if e := s.ensureWritableLocked(); e != nil {
+		s.mu.Unlock()
 		return "", e
 	}
 	// A manager reconstructed from disk has no in-memory entries yet. Load the
 	// durable branch before appending the new prompt, otherwise a compacted
 	// turn after restart would receive only the new prompt as its history.
 	if e := s.loadLocked(); e != nil {
+		s.mu.Unlock()
 		return "", e
 	}
 	if requestID != "" {
 		if old := s.seen[requestID]; old != "" {
+			s.mu.Unlock()
+			m.touch(s)
 			return old, nil
 		}
 	}
 	tid, err := newID()
 	if err != nil {
+		s.mu.Unlock()
 		return "", err
 	}
 	if requestID != "" {
 		s.seen[requestID] = tid
 		if e := s.saveMeta(); e != nil {
 			delete(s.seen, requestID)
+			s.mu.Unlock()
 			return "", e
 		}
 	}
@@ -761,6 +804,7 @@ func (m *Manager) SubmitImages(id, requestID, prompt, mode string, images []Imag
 		}
 		if e := s.saveMeta(); e != nil {
 			s.queue, s.steers = s.queue[:oldQueue], s.steers[:oldSteers]
+			s.mu.Unlock()
 			return "", e
 		}
 		if len(s.queue) != oldQueue {
@@ -768,9 +812,13 @@ func (m *Manager) SubmitImages(id, requestID, prompt, mode string, images []Imag
 		} else if strings.EqualFold(mode, "steer") {
 			s.publishLocked(Event{Type: "steer_queued", SessionID: s.id, TurnID: s.turnID, Text: prompt})
 		}
+		s.mu.Unlock()
+		m.touch(s)
 		return tid, nil
 	}
 	s.startLocked(tid, prompt, images)
+	s.mu.Unlock()
+	m.touch(s)
 	return tid, nil
 }
 
@@ -781,20 +829,25 @@ func (m *Manager) ClearQueue(id string) error {
 		return err
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := s.ensureWritableLocked(); err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	if len(s.queue) == 0 {
+		s.mu.Unlock()
+		m.touch(s)
 		return nil
 	}
 	old := s.queue
 	s.queue = nil
 	if err := s.saveMeta(); err != nil {
 		s.queue = old
+		s.mu.Unlock()
 		return err
 	}
 	s.publishQueueLocked()
+	s.mu.Unlock()
+	m.touch(s)
 	return nil
 }
 
@@ -805,16 +858,20 @@ func (m *Manager) Compact(id string) (bool, error) {
 		return false, err
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := s.ensureWritableLocked(); err != nil {
+		s.mu.Unlock()
 		return false, err
 	}
 	s.forceCompact = !s.forceCompact
 	if err := s.saveMeta(); err != nil {
 		s.forceCompact = !s.forceCompact
+		s.mu.Unlock()
 		return false, err
 	}
-	return s.forceCompact, nil
+	fc := s.forceCompact
+	s.mu.Unlock()
+	m.touch(s)
+	return fc, nil
 }
 
 func (s *sessionState) ensureWritableLocked() error {
@@ -1477,7 +1534,12 @@ func (s *sessionState) finish(tid string, err error) {
 		s.releaseLocked()
 	}
 	_ = s.saveMeta()
+	idle := s.eligibleForEvictionLocked()
+	mgr := s.mgr
 	s.mu.Unlock()
+	if idle && mgr != nil {
+		mgr.evictIfNeeded()
+	}
 }
 func (s *sessionState) activeChain() []Entry {
 	byID := make(map[string][]int, len(s.entries))
@@ -1675,18 +1737,21 @@ func (m *Manager) SetPermissionMode(id, mode string) error {
 		return err
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	previous := s.permissionMode
 	if err := os.MkdirAll(filepath.Dir(s.historyPath), 0700); err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	s.permissionMode = mode
 	if err := s.saveMeta(); err != nil {
 		s.permissionMode = previous
+		s.mu.Unlock()
 		return err
 	}
 	data, _ := json.Marshal(map[string]string{"mode": mode})
 	s.publishLocked(Event{Type: "permission_mode", SessionID: id, Data: data})
+	s.mu.Unlock()
+	m.touch(s)
 	return nil
 }
 
@@ -1822,13 +1887,16 @@ func (m *Manager) Cancel(id string) error {
 		return e
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if e := s.loadLocked(); e != nil {
+		s.mu.Unlock()
 		return e
 	}
 	if s.cancel != nil {
 		s.cancel()
 	}
+	s.releaseLocked()
+	s.mu.Unlock()
+	m.touch(s)
 	return nil
 }
 func (m *Manager) Configure(id, model, reasoning string) error {
@@ -1844,6 +1912,7 @@ func (m *Manager) Configure(id, model, reasoning string) error {
 	s.reasoning = reasoning
 	_ = s.saveMeta()
 	s.mu.Unlock()
+	m.touch(s)
 	return nil
 }
 
@@ -1854,16 +1923,19 @@ func (m *Manager) SetReasoning(id, model, reasoning string) error {
 		return err
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.model != model {
+		s.mu.Unlock()
 		return errors.New("session model changed; select reasoning again")
 	}
 	old := s.reasoning
 	s.reasoning = reasoning
 	if err := s.saveMeta(); err != nil {
 		s.reasoning = old
+		s.mu.Unlock()
 		return err
 	}
+	s.mu.Unlock()
+	m.touch(s)
 	return nil
 }
 func (m *Manager) Switch(id, leaf string) error {
@@ -1872,11 +1944,12 @@ func (m *Manager) Switch(id, leaf string) error {
 		return e
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if e := s.loadLocked(); e != nil {
+		s.mu.Unlock()
 		return e
 	}
 	if s.busy {
+		s.mu.Unlock()
 		return errors.New("session: cannot switch active branch while turn is running")
 	}
 	if leaf != "" {
@@ -1888,6 +1961,8 @@ func (m *Manager) Switch(id, leaf string) error {
 			}
 		}
 		if !found {
+			s.releaseLocked()
+			s.mu.Unlock()
 			return os.ErrNotExist
 		}
 	}
@@ -1895,6 +1970,9 @@ func (m *Manager) Switch(id, leaf string) error {
 	s.recountCompactionsLocked()
 	s.recomputeContextUsageLocked()
 	_ = s.saveMeta()
+	s.releaseLocked()
+	s.mu.Unlock()
+	m.touch(s)
 	return nil
 }
 
@@ -2050,15 +2128,17 @@ func (m *Manager) ResolvePermission(id, permissionID string, allow bool) error {
 		return e
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	w := s.pending[permissionID]
 	if w == nil {
+		s.mu.Unlock()
 		return os.ErrNotExist
 	}
 	delete(s.pending, permissionID)
 	w.ch <- allow
 	data, _ := json.Marshal(map[string]string{"permissionId": permissionID})
 	s.appendLocked(Entry{Type: "permission_result", Text: fmt.Sprintf("%t", allow), Data: data})
+	s.mu.Unlock()
+	m.touch(s)
 	return nil
 }
 func (m *Manager) Busy() bool {
@@ -2128,4 +2208,135 @@ func newID() (string, error) {
 		return "", e
 	}
 	return hex.EncodeToString(b), nil
+}
+
+// OnEvict registers a callback invoked when a session is evicted from memory
+// or deleted so external subsystems can release per-session resources.
+func (m *Manager) OnEvict(fn func(sessionID string)) {
+	if fn == nil {
+		return
+	}
+	m.mu.Lock()
+	m.onEvict = append(m.onEvict, fn)
+	m.mu.Unlock()
+}
+
+// SetMaxResident sets the maximum number of idle resident sessions kept in
+// memory (n <= 0 disables eviction) and evicts excess idle sessions.
+func (m *Manager) SetMaxResident(n int) {
+	m.mu.Lock()
+	m.maxResident = n
+	m.mu.Unlock()
+	m.evictIfNeeded()
+}
+
+// ResidentCount returns the number of sessions currently resident in memory.
+func (m *Manager) ResidentCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	count := 0
+	for _, s := range m.sessions {
+		if s.resident {
+			count++
+		}
+	}
+	return count
+}
+
+func (m *Manager) touch(s *sessionState) {
+	if s == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.closed || m.sessions[s.id] != s {
+		m.mu.Unlock()
+		return
+	}
+	m.useSeq++
+	s.resident = true
+	s.lastUsed = m.useSeq
+	m.mu.Unlock()
+	m.evictIfNeeded()
+}
+
+func (m *Manager) evictIfNeeded() {
+	type evictCand struct {
+		s       *sessionState
+		seenSeq uint64
+	}
+	m.mu.Lock()
+	if m.closed || m.maxResident <= 0 {
+		m.mu.Unlock()
+		return
+	}
+	var resident int
+	var cands []evictCand
+	for _, s := range m.sessions {
+		if s.resident {
+			resident++
+			cands = append(cands, evictCand{s: s, seenSeq: s.lastUsed})
+		}
+	}
+	need := resident - m.maxResident
+	if need <= 0 {
+		m.mu.Unlock()
+		return
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		return cands[i].seenSeq < cands[j].seenSeq
+	})
+	hooks := append(([]func(string))(nil), m.onEvict...)
+	m.mu.Unlock()
+
+	evicted := 0
+	for _, c := range cands {
+		if evicted >= need {
+			break
+		}
+		if m.evictCandidate(c.s, c.seenSeq, hooks) {
+			evicted++
+		}
+	}
+}
+
+func (m *Manager) evictCandidate(cand *sessionState, seenSeq uint64, hooks []func(string)) bool {
+	cand.mu.Lock()
+	if !cand.eligibleForEvictionLocked() {
+		cand.mu.Unlock()
+		return false
+	}
+	if cand.file != nil {
+		_ = cand.file.Close()
+		cand.file = nil
+	}
+	cand.entries = nil
+	cand.promptCache = PromptCache{}
+	cand.toolStarts = nil
+	for _, fn := range hooks {
+		fn(cand.id)
+	}
+	cand.mu.Unlock()
+
+	m.mu.Lock()
+	if cand.lastUsed == seenSeq {
+		cand.resident = false
+	}
+	m.mu.Unlock()
+	return true
+}
+
+func (s *sessionState) hasRunningBackgroundLocked() bool {
+	for _, job := range s.bgs {
+		if job.bg.Running {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *sessionState) eligibleForEvictionLocked() bool {
+	return !s.stopping && !s.done && !s.busy &&
+		len(s.queue) == 0 && len(s.steers) == 0 &&
+		len(s.pending) == 0 && len(s.subs) == 0 &&
+		!s.hasRunningBackgroundLocked()
 }

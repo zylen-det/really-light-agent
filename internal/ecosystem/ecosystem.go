@@ -431,6 +431,31 @@ func safeMCPURL(raw string) (string, error) {
 	}
 	return raw, nil
 }
+// EvictSession closes and removes cached MCP clients and tool schemas for sessionID.
+func (m *Manager) EvictSession(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	prefix := sessionID + "\x00"
+	m.mu.Lock()
+	var toClose []*mcp.ClientSession
+	for key, client := range m.clients {
+		if strings.HasPrefix(key, prefix) {
+			toClose = append(toClose, client)
+			delete(m.clients, key)
+		}
+	}
+	for key := range m.toolCache {
+		if strings.HasPrefix(key, prefix) {
+			delete(m.toolCache, key)
+		}
+	}
+	m.mu.Unlock()
+	for _, client := range toClose {
+		_ = client.Close()
+	}
+}
+
 func (m *Manager) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

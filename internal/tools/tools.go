@@ -108,6 +108,27 @@ func (s *Set) browserFor(id string) *browserState {
 	}
 	return b
 }
+// EvictSession closes and removes per-session browser and warning state,
+// and forwards the eviction to the underlying ecosystem manager.
+func (s *Set) EvictSession(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	s.mu.Lock()
+	b := s.browsers[sessionID]
+	delete(s.browsers, sessionID)
+	if s.warned != nil {
+		delete(s.warned, sessionID)
+	}
+	s.mu.Unlock()
+	if b != nil {
+		b.close()
+	}
+	if s.eco != nil {
+		s.eco.EvictSession(sessionID)
+	}
+}
+
 func (s *Set) Close() error {
 	s.mu.Lock()
 	bs := make([]*browserState, 0, len(s.browsers))

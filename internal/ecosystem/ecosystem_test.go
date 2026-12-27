@@ -185,3 +185,43 @@ func TestMCPRegistrationRequiresValidURLSchemeOrCommand(t *testing.T) {
 		}
 	}
 }
+
+func TestEvictSessionClosesOnlyTargetSession(t *testing.T) {
+	ctx := context.Background()
+	m := New(t.TempDir())
+	defer m.Close()
+	m.AddMCP(MCPServer{Name: "fixture", Command: os.Args[0] + " -test.run TestMCPHelper", Env: map[string]string{"RLA_MCP_HELPER": "1"}, Trusted: true})
+
+	reqA := session.Request{SessionID: "sess-a", Authorize: func(_ context.Context, _, _ string) (bool, error) { return true, nil }}
+	reqB := session.Request{SessionID: "sess-b", Authorize: func(_ context.Context, _, _ string) (bool, error) { return true, nil }}
+	if _, _, err := m.EnabledMCPTools(ctx, reqA.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := m.EnabledMCPTools(ctx, reqB.SessionID); err != nil {
+		t.Fatal(err)
+	}
+
+	m.EvictSession(reqA.SessionID)
+
+	m.mu.Lock()
+	_, hasClientA := m.clients[reqA.SessionID+"\x00fixture"]
+	_, hasCacheA := m.toolCache[reqA.SessionID+"\x00fixture"]
+	_, hasClientB := m.clients[reqB.SessionID+"\x00fixture"]
+	_, hasCacheB := m.toolCache[reqB.SessionID+"\x00fixture"]
+	m.mu.Unlock()
+	if hasClientA || hasCacheA {
+		t.Fatalf("sess-a MCP state not cleared: client=%v cache=%v", hasClientA, hasCacheA)
+	}
+	if !hasClientB || !hasCacheB {
+		t.Fatalf("sess-b MCP state unexpectedly cleared: client=%v cache=%v", hasClientB, hasCacheB)
+	}
+
+	// Evicted session reconnects transparently on next access.
+	out, err := m.CallMCP(ctx, reqA, "fixture", "echo", map[string]any{"value": "reloaded"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Content) == 0 || out.Content[0].(*mcp.TextContent).Text != "reloaded" {
+		t.Fatalf("unexpected output after reload: %+v", out)
+	}
+}

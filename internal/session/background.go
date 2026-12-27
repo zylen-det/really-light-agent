@@ -45,7 +45,11 @@ func (m *Manager) StartBackground(id, command string) (Background, error) {
 	if err != nil {
 		return Background{}, err
 	}
-	return s.startBackground(command)
+	bg, err := s.startBackground(command)
+	if err == nil {
+		m.touch(s)
+	}
+	return bg, err
 }
 
 // Backgrounds returns the session's background commands, oldest first.
@@ -154,7 +158,12 @@ func (s *sessionState) waitForBackground(id string, cmd *exec.Cmd, log *os.File)
 	_ = log.Close()
 	b, _ := json.Marshal(job.bg)
 	s.publishLocked(Event{Type: "background", SessionID: s.id, Data: b})
+	idle := s.eligibleForEvictionLocked()
+	mgr := s.mgr
 	s.mu.Unlock()
+	if idle && mgr != nil {
+		mgr.evictIfNeeded()
+	}
 }
 
 func (s *sessionState) killBackgroundLocked(id string) error {
