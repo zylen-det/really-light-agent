@@ -39,9 +39,13 @@ func TestIndependentToolsMarkedParallel(t *testing.T) {
 		switch x.Info().Name {
 		case "grep", "glob":
 			t.Errorf("removed tool %s should not be registered", x.Info().Name)
-		case "read", "command", "web_fetch", "web_search":
+		case "read", "web_fetch", "web_search":
 			if !x.Info().Parallel {
 				t.Errorf("%s not parallel", x.Info().Name)
+			}
+		case "command":
+			if x.Info().Parallel {
+				t.Errorf("command should not be statically marked parallel")
 			}
 		}
 	}

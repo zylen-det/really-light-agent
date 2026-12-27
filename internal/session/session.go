@@ -204,6 +204,7 @@ type sessionState struct {
 	stopping   bool
 	seen       map[string]string
 	pending    map[string]*permissionWait
+	authSem    chan struct{}
 	runner     Runner
 	mgr        *Manager
 	resident   bool
@@ -296,7 +297,7 @@ func New(root string, runner Runner) (*Manager, error) {
 		}
 		id := ent.Name()
 		hp := filepath.Join(root, id, "history.jsonl")
-		s := &sessionState{id: id, historyPath: hp, subs: make(map[uint64]chan Event), seen: make(map[string]string), pending: make(map[string]*permissionWait), runner: m.runner, mgr: m}
+		s := &sessionState{id: id, historyPath: hp, subs: make(map[uint64]chan Event), seen: make(map[string]string), pending: make(map[string]*permissionWait), authSem: make(chan struct{}, 1), runner: m.runner, mgr: m}
 		if b, er := os.ReadFile(filepath.Join(root, id, "session.json")); er == nil {
 			var meta sessionMeta
 			if json.Unmarshal(b, &meta) == nil {
@@ -347,7 +348,7 @@ func (m *Manager) Create(cwd, model, reasoning string) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 	dir := filepath.Join(m.root, id)
-	s := &sessionState{id: id, cwd: cwd, model: model, reasoning: reasoning, historyPath: filepath.Join(dir, "history.jsonl"), subs: make(map[uint64]chan Event), seen: make(map[string]string), pending: make(map[string]*permissionWait), runner: m.runner, mgr: m, compactCountKnown: true, contextUsageKnown: true}
+	s := &sessionState{id: id, cwd: cwd, model: model, reasoning: reasoning, historyPath: filepath.Join(dir, "history.jsonl"), subs: make(map[uint64]chan Event), seen: make(map[string]string), pending: make(map[string]*permissionWait), authSem: make(chan struct{}, 1), runner: m.runner, mgr: m, compactCountKnown: true, contextUsageKnown: true}
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -1694,13 +1695,31 @@ func (s *sessionState) authorize(ctx context.Context, tool, description string) 
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
+	s.mu.Lock()
+	// Unconfigured sessions are fully open: only an explicit "ask" mode
+	// pauses for approval. An unset mode behaves like "yolo".
+	if s.permissionMode != "ask" {
+		s.mu.Unlock()
+		return true, nil
+	}
+	sem := s.authSem
+	s.mu.Unlock()
+	if sem != nil {
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	id, err := newID()
 	if err != nil {
 		return false, err
 	}
 	s.mu.Lock()
-	// Unconfigured sessions are fully open: only an explicit "ask" mode
-	// pauses for approval. An unset mode behaves like "yolo".
 	if s.permissionMode != "ask" {
 		s.mu.Unlock()
 		return true, nil

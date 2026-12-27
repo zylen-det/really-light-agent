@@ -235,6 +235,7 @@ type writeInput struct {
 type commandInput struct {
 	Command    string `json:"command"`
 	Background bool   `json:"background,omitempty"`
+	Parallel   bool   `json:"parallel,omitempty"`
 }
 
 func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTool, error) {
@@ -243,6 +244,19 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		base = req.CWD
 	}
 	work := &Set{root: base}
+	if req.Authorize != nil {
+		origAuth := req.Authorize
+		authSem := make(chan struct{}, 1)
+		req.Authorize = func(ctx context.Context, tool, description string) (bool, error) {
+			select {
+			case authSem <- struct{}{}:
+				defer func() { <-authSem }()
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+			return origAuth(ctx, tool, description)
+		}
+	}
 	guard := func(ctx context.Context, action string) error {
 		if req.Authorize == nil {
 			return fmt.Errorf("authorization required for %s", action)
@@ -351,7 +365,7 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		}
 		return fantasy.NewTextResponse(resp), nil
 	})
-	command := fantasy.NewAgentTool("command", "Run a local shell command in the session workspace. Set background=true for long-running commands: it returns immediately with a background ID that the user manages via /ps", func(ctx context.Context, in commandInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	command := fantasy.NewAgentTool("command", "Run shell command in workspace. background=true returns /ps ID. parallel=true only for read-only queries (rg/fd/ls); omit if mutating/unsure.", func(ctx context.Context, in commandInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		description := "Run command in " + work.root + ": " + in.Command
 		if note := permissionNote(ctx); note != "" {
 			description += "\n" + note
@@ -415,7 +429,6 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		return fantasy.NewTextResponse(out), nil
 	})
 	parallel(read)
-	parallel(command)
 	extra := webTools(req, s.browserFor(req.SessionID), s.searchAdapter, filepath.Join(s.root, "screenshots"))
 	for _, x := range extra {
 		if x.Info().Name == "web_fetch" || x.Info().Name == "web_search" {

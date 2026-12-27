@@ -31,12 +31,20 @@ type mcpAgentTool struct {
 	req             session.Request
 	server          string
 	toolName        string
+	readOnly        bool
+	destructive     bool
 }
 
-func (t *mcpAgentTool) Info() fantasy.ToolInfo                    { return t.info }
-func (t *mcpAgentTool) ProviderOptions() fantasy.ProviderOptions  { return t.providerOptions }
+func (t *mcpAgentTool) Info() fantasy.ToolInfo                   { return t.info }
+func (t *mcpAgentTool) ProviderOptions() fantasy.ProviderOptions { return t.providerOptions }
 func (t *mcpAgentTool) SetProviderOptions(opts fantasy.ProviderOptions) {
 	t.providerOptions = opts
+}
+
+// MCPAnnotations reports whether this is an MCP tool along with its
+// readOnlyHint and destructiveHint metadata.
+func (t *mcpAgentTool) MCPAnnotations() (isMCP, readOnly, destructive bool) {
+	return true, t.readOnly, t.destructive
 }
 
 func (t *mcpAgentTool) Run(ctx context.Context, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
@@ -151,6 +159,13 @@ func (s *Set) mcpTools(ctx context.Context, req session.Request, usedNames map[s
 			if desc == "" {
 				desc = fmt.Sprintf("MCP tool %s from server %s", t.Name, srv.Server)
 			}
+			var readOnly, destructive bool
+			if t.Annotations != nil {
+				readOnly = t.Annotations.ReadOnlyHint
+				if t.Annotations.DestructiveHint != nil {
+					destructive = *t.Annotations.DestructiveHint
+				}
+			}
 			tool := &mcpAgentTool{
 				info: fantasy.ToolInfo{
 					Name:        name,
@@ -158,10 +173,12 @@ func (s *Set) mcpTools(ctx context.Context, req session.Request, usedNames map[s
 					Parameters:  params,
 					Required:    required,
 				},
-				eco:      s.eco,
-				req:      req,
-				server:   srv.Server,
-				toolName: t.Name,
+				eco:         s.eco,
+				req:         req,
+				server:      srv.Server,
+				toolName:    t.Name,
+				readOnly:    readOnly,
+				destructive: destructive,
 			}
 			out = append(out, tool)
 			totalTokens += estimateToolTokens(tool.info)

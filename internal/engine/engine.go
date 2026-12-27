@@ -1079,12 +1079,8 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 		emit(retryStatusEvent(curStep, retryNum, newAttempt, fantasy.DefaultRetryOptions().MaxRetries, err, delay))
 	}
 	var runErr error
-	if r.tools != nil {
-		agent := fantasy.NewAgent(lm, fantasy.WithTools(ts...), fantasy.WithOnRetry(onRetry))
-		runErr = sanitizeProviderError(provider, modelName, r.stream(ctx, agent, proto, req, msgs, compaction, contextMax, policy, providerOptions, revisions, discoverContext, &stepIndex, &retryAttempt, resetRetryAttempt, &onRetryReset, emit))
-	} else {
-		runErr = sanitizeProviderError(provider, modelName, r.stream(ctx, fantasy.NewAgent(lm, fantasy.WithOnRetry(onRetry)), proto, req, msgs, compaction, contextMax, policy, providerOptions, revisions, discoverContext, &stepIndex, &retryAttempt, resetRetryAttempt, &onRetryReset, emit))
-	}
+	providerOptions = withParallelToolCalls(providerOptions, proto, provider, providerConfig.BaseURL, len(ts) > 0)
+	runErr = sanitizeProviderError(provider, modelName, r.stream(ctx, lm, ts, onRetry, proto, req, msgs, compaction, contextMax, policy, providerOptions, revisions, discoverContext, &stepIndex, &retryAttempt, resetRetryAttempt, &onRetryReset, emit))
 	for _, h := range r.turnEndHooks {
 		h(ctx, req, runErr)
 	}
@@ -1343,6 +1339,67 @@ func withOpenAIPromptCacheKey(opts fantasy.ProviderOptions, proto, provider, ses
 	return out
 }
 
+func withParallelToolCalls(opts fantasy.ProviderOptions, proto, provider, baseURL string, hasTools bool) fantasy.ProviderOptions {
+	if !hasTools {
+		return opts
+	}
+	clone := func() fantasy.ProviderOptions {
+		out := make(fantasy.ProviderOptions, len(opts)+1)
+		for k, v := range opts {
+			out[k] = v
+		}
+		return out
+	}
+	switch {
+	case proto == "codex":
+		t := true
+		out := clone()
+		if cur, ok := out[openai.Name].(*openai.ResponsesProviderOptions); ok && cur != nil {
+			cp := *cur
+			cp.ParallelToolCalls = &t
+			out[openai.Name] = &cp
+		} else {
+			out[openai.Name] = &openai.ResponsesProviderOptions{ParallelToolCalls: &t}
+		}
+		return out
+	case proto == "openai" || (proto == "" && provider == ""):
+		t := true
+		out := clone()
+		if cur, ok := out[openai.Name].(*openai.ProviderOptions); ok && cur != nil {
+			cp := *cur
+			cp.ParallelToolCalls = &t
+			out[openai.Name] = &cp
+		} else {
+			out[openai.Name] = &openai.ProviderOptions{ParallelToolCalls: &t}
+		}
+		return out
+	case strings.EqualFold(provider, "openrouter") && (baseURL == "" || strings.TrimRight(baseURL, "/") == openrouter.DefaultURL):
+		t := true
+		out := clone()
+		if cur, ok := out[openrouter.Name].(*openrouter.ProviderOptions); ok && cur != nil {
+			cp := *cur
+			cp.ParallelToolCalls = &t
+			out[openrouter.Name] = &cp
+		} else {
+			out[openrouter.Name] = &openrouter.ProviderOptions{ParallelToolCalls: &t}
+		}
+		return out
+	case proto == "anthropic":
+		f := false
+		out := clone()
+		if cur, ok := out[anthropic.Name].(*anthropic.ProviderOptions); ok && cur != nil {
+			cp := *cur
+			cp.DisableParallelToolUse = &f
+			out[anthropic.Name] = &cp
+		} else {
+			out[anthropic.Name] = &anthropic.ProviderOptions{DisableParallelToolUse: &f}
+		}
+		return out
+	default:
+		return opts
+	}
+}
+
 func markAnthropicPromptCache(msgs []fantasy.Message) []fantasy.Message {
 	if len(msgs) == 0 {
 		return msgs
@@ -1386,7 +1443,7 @@ func markAnthropicPromptCache(msgs []fantasy.Message) []fantasy.Message {
 	return out
 }
 
-func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, proto string, req session.Request, msgs []fantasy.Message, compaction *compactor, contextMax int64, policy prunePolicy, providerOptions fantasy.ProviderOptions, revisions *revisionState, discoverContext func() int64, stepIndex, retryAttempt *atomic.Int64, resetRetryAttempt func(), onRetryReset *func() []string, emit func(session.Event)) error {
+func (r *Runner) stream(ctx context.Context, lm fantasy.LanguageModel, ts []fantasy.AgentTool, onRetry fantasy.OnRetryCallback, proto string, req session.Request, msgs []fantasy.Message, compaction *compactor, contextMax int64, policy prunePolicy, providerOptions fantasy.ProviderOptions, revisions *revisionState, discoverContext func() int64, stepIndex, retryAttempt *atomic.Int64, resetRetryAttempt func(), onRetryReset *func() []string, emit func(session.Event)) error {
 	var mu sync.Mutex
 	var metricMu sync.Mutex
 	started := time.Now()
@@ -1463,9 +1520,8 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, proto string, 
 	}
 	ucap := &usageCapture{}
 	ctx = withUsageCapture(ctx, ucap)
-	result, err := agent.Stream(ctx, fantasy.AgentStreamCall{
-		Messages:        msgs,
-		ProviderOptions: providerOptions,
+	err := runStreamSteps(ctx, lm, ts, req.CWD, msgs, providerOptions, streamStepCallbacks{
+		OnRetry: onRetry,
 		OnChunk: func(part fantasy.StreamPart) error {
 			if part.Type == fantasy.StreamPartTypeToolCall {
 				mu.Lock()
@@ -1680,7 +1736,6 @@ func (r *Runner) stream(ctx context.Context, agent fantasy.Agent, proto string, 
 			Data:   mustJSON(map[string]any{"stepIndex": curStep}),
 		})
 	}
-	_ = result
 	return nil
 }
 

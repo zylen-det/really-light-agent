@@ -425,7 +425,9 @@ type hookedTool struct {
 	post  []PostToolHook
 }
 
-func (h *hookedTool) Info() fantasy.ToolInfo { return h.inner.Info() }
+func (h *hookedTool) Info() fantasy.ToolInfo    { return h.inner.Info() }
+func (h *hookedTool) Unwrap() fantasy.AgentTool { return h.inner }
+func (h *hookedTool) HasHooks() bool            { return len(h.pre) > 0 || len(h.post) > 0 }
 func (h *hookedTool) ProviderOptions() fantasy.ProviderOptions {
 	return h.inner.ProviderOptions()
 }
@@ -438,18 +440,29 @@ func (h *hookedTool) SetParallel(p bool) {
 	}
 }
 
-func (h *hookedTool) Run(ctx context.Context, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
+// RunPre executes pre-tool hooks on call, returning the updated context and
+// call. If a pre-hook blocks execution, blockedResp is non-nil.
+func (h *hookedTool) RunPre(ctx context.Context, call fantasy.ToolCall) (context.Context, fantasy.ToolCall, *fantasy.ToolResponse) {
 	if call.Name == "" {
 		call.Name = h.inner.Info().Name
 	}
 	for _, fn := range h.pre {
 		nextCtx, err := fn(ctx, h.req, &call)
 		if err != nil {
-			return fantasy.NewTextErrorResponse(err.Error()), nil
+			resp := fantasy.NewTextErrorResponse(err.Error())
+			return ctx, call, &resp
 		}
 		if nextCtx != nil {
 			ctx = nextCtx
 		}
+	}
+	return ctx, call, nil
+}
+
+// RunInnerAndPost executes the underlying tool and post-tool hooks.
+func (h *hookedTool) RunInnerAndPost(ctx context.Context, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	if call.Name == "" {
+		call.Name = h.inner.Info().Name
 	}
 	resp, err := h.inner.Run(ctx, call)
 	for _, fn := range h.post {
@@ -458,4 +471,13 @@ func (h *hookedTool) Run(ctx context.Context, call fantasy.ToolCall) (fantasy.To
 		}
 	}
 	return resp, err
+}
+
+func (h *hookedTool) Run(ctx context.Context, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	var blocked *fantasy.ToolResponse
+	ctx, call, blocked = h.RunPre(ctx, call)
+	if blocked != nil {
+		return *blocked, nil
+	}
+	return h.RunInnerAndPost(ctx, call)
 }
