@@ -9,18 +9,18 @@ import (
 )
 
 const (
-	editToolDescription = `Edit file via edits:[{oldText,newText}]. Batch all changes to a file in one call; merge nearby, keep non-overlapping. oldText must uniquely match original (add context if duplicate; insert via surrounding lines).`
+	editToolDescription = `Edit file via edits:[{oldText,newText}] (length-1 array for one change). Batch all changes to a file in one call; merge nearby, keep non-overlapping, omit large unchanged regions. oldText must match original once (add context if duplicate; insert via surrounding lines; "" deletes).`
 	missHintMaxLines    = 12
 )
 
 type textEdit struct {
-	OldText *string `json:"oldText" description:"Unique text to replace in original file."`
-	NewText *string `json:"newText" description:"Replacement text (\"\" deletes)."`
+	OldText *string `json:"oldText"`
+	NewText *string `json:"newText"`
 }
 
 type editInput struct {
-	Path  string     `json:"path" description:"Relative file path."`
-	Edits []textEdit `json:"edits" description:"Non-overlapping edits on original file; merge nearby."`
+	Path  string     `json:"path"`
+	Edits []textEdit `json:"edits"`
 }
 
 type byteSpan struct {

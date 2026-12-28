@@ -1075,7 +1075,8 @@ func TestReadLargeChunkTruncationAndContinuationE2E(t *testing.T) {
 		} `json:"systemInstruction"`
 		Tools []struct {
 			FunctionDeclarations []struct {
-				Name string `json:"name"`
+				Name        string `json:"name"`
+				Description string `json:"description"`
 			} `json:"functionDeclarations"`
 		} `json:"tools"`
 	}
@@ -1086,14 +1087,21 @@ func TestReadLargeChunkTruncationAndContinuationE2E(t *testing.T) {
 	for _, p := range firstReq.SystemInstruction.Parts {
 		sysText += p.Text
 	}
-	if !strings.Contains(sysText, "rg and fd") || !strings.Contains(sysText, "command") {
-		t.Fatalf("systemInstruction missing rg/fd command guidance: %q", sysText)
+	if !strings.Contains(sysText, "Batch independent tool calls") {
+		t.Fatalf("systemInstruction missing parallel batching guidance: %q", sysText)
 	}
 	toolNames := make(map[string]bool)
+	var cmdDesc string
 	for _, tg := range firstReq.Tools {
 		for _, fn := range tg.FunctionDeclarations {
 			toolNames[fn.Name] = true
+			if fn.Name == "command" {
+				cmdDesc = fn.Description
+			}
 		}
+	}
+	if !strings.Contains(cmdDesc, "rg/fd") {
+		t.Fatalf("command tool description missing rg/fd guidance: %q", cmdDesc)
 	}
 	for _, gone := range []string{"grep", "glob"} {
 		if toolNames[gone] {

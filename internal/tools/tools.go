@@ -268,7 +268,7 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		}
 		return nil
 	}
-	read := fantasy.NewAgentTool("read", "Read UTF-8 file (2000 lines / 50KB default); use start/end for large files, byte_offset/byte_limit to continue.", func(ctx context.Context, in pathInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	read := fantasy.NewAgentTool("read", "Read UTF-8 file (instead of cat/sed). Defaults to whole file (2000 lines/50KB); pass start/end only for large files, byte_offset/byte_limit to continue.", func(ctx context.Context, in pathInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		p, e := work.path(in.Path)
 		if e != nil && e.Error() != "exit status 1" {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
@@ -355,7 +355,7 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		}
 		return fantasy.NewTextResponse(fmt.Sprintf("Edited %s (%d replacements)", in.Path, len(in.Edits))), nil
 	})
-	command := fantasy.NewAgentTool("command", "Run shell command in workspace. background=true returns /ps ID. parallel=true only for read-only queries (rg/fd/ls); omit if mutating/unsure.", func(ctx context.Context, in commandInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	command := fantasy.NewAgentTool("command", "Run shell command in workspace; search/find via rg/fd, batching compound commands. background=true returns /ps ID; parallel=true only for read-only queries (rg/fd/ls), omit if mutating/unsure.", func(ctx context.Context, in commandInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		description := "Run command in " + work.root + ": " + in.Command
 		if note := permissionNote(ctx); note != "" {
 			description += "\n" + note
