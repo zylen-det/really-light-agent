@@ -566,36 +566,44 @@ func formatReadRange(lines []string, path string, start, end int) string {
 	}
 	return out.String()
 }
+func isWithinBase(base, target string) bool {
+	rel, err := filepath.Rel(base, target)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
 func (s *Set) path(p string) (string, error) {
-	if p == "" || filepath.IsAbs(p) {
-		return "", fmt.Errorf("path must be relative")
+	if p == "" {
+		return "", fmt.Errorf("path is required")
 	}
 	base, e := filepath.Abs(s.root)
 	if e != nil {
 		return "", e
 	}
-	full, e := filepath.Abs(filepath.Join(base, p))
+	realBase, e := filepath.EvalSymlinks(base)
 	if e != nil {
 		return "", e
 	}
-	rel, e := filepath.Rel(base, full)
-	if e != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+	var full string
+	if filepath.IsAbs(p) {
+		full = filepath.Clean(p)
+	} else {
+		full, e = filepath.Abs(filepath.Join(base, p))
+		if e != nil {
+			return "", e
+		}
+	}
+	if !isWithinBase(base, full) && !isWithinBase(realBase, full) {
 		return "", fmt.Errorf("path escapes workspace")
 	}
 	check := full
 	if _, e := os.Lstat(check); e != nil {
 		check = filepath.Dir(check)
 	}
-	realBase, e := filepath.EvalSymlinks(base)
-	if e != nil {
-		return "", e
-	}
 	realCheck, e := filepath.EvalSymlinks(check)
 	if e != nil {
 		return "", e
 	}
-	rel, e = filepath.Rel(realBase, realCheck)
-	if e != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+	if !isWithinBase(realBase, realCheck) {
 		return "", fmt.Errorf("path escapes workspace")
 	}
 	return full, nil

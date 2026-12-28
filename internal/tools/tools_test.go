@@ -90,7 +90,155 @@ func TestPathRejectsSymlinkEscape(t *testing.T) {
 	}
 	s := New(d)
 	if _, e := s.path("link/x"); e == nil {
-		t.Fatal("symlink escape accepted")
+		t.Fatal("relative symlink escape accepted")
+	}
+	if _, e := s.path(filepath.Join(d, "link", "x")); e == nil {
+		t.Fatal("absolute symlink escape accepted")
+	}
+}
+
+func TestPathResolutionAndTraversal(t *testing.T) {
+	d := t.TempDir()
+	sub := filepath.Join(d, "sub")
+	if err := os.MkdirAll(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(sub, "a.txt")
+	if err := os.WriteFile(target, []byte("ok"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := New(d)
+
+	// Empty path rejected.
+	if _, err := s.path(""); err == nil {
+		t.Fatal("empty path accepted")
+	}
+
+	// Relative and absolute paths inside workspace normalize to the same target.
+	for _, in := range []string{
+		"sub/a.txt",
+		"sub/../sub/a.txt",
+		target,
+		filepath.Join(d, "sub", "..", "sub", "a.txt"),
+	} {
+		got, err := s.path(in)
+		if err != nil {
+			t.Fatalf("path(%q) unexpected error: %v", in, err)
+		}
+		if got != target {
+			t.Fatalf("path(%q) = %q, want %q", in, got, target)
+		}
+	}
+
+	// Root itself (relative "." and absolute workspace root).
+	for _, in := range []string{".", d, d + string(os.PathSeparator)} {
+		got, err := s.path(in)
+		if err != nil {
+			t.Fatalf("path(%q) unexpected error: %v", in, err)
+		}
+		if got != d {
+			t.Fatalf("path(%q) = %q, want %q", in, got, d)
+		}
+	}
+
+	// Non-existent file in existing parent dir (for write/edit).
+	newFile := filepath.Join(sub, "new.txt")
+	if got, err := s.path(newFile); err != nil || got != newFile {
+		t.Fatalf("path(%q) = (%q, %v), want (%q, nil)", newFile, got, err, newFile)
+	}
+
+	// Traversal and outside-root paths rejected.
+	outside := t.TempDir()
+	sibling := d + "-sibling"
+	for _, bad := range []string{
+		"../outside",
+		"sub/../../outside",
+		filepath.Join(outside, "secret.txt"),
+		filepath.Join(sibling, "a.txt"),
+	} {
+		if got, err := s.path(bad); err == nil {
+			t.Fatalf("path(%q) unexpectedly accepted: %q", bad, got)
+		}
+	}
+
+	// Symlinked workspace root accepts canonical absolute path inside workspace.
+	parent := t.TempDir()
+	realRoot := filepath.Join(parent, "real")
+	if err := os.MkdirAll(realRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	realFile := filepath.Join(realRoot, "f.txt")
+	if err := os.WriteFile(realFile, []byte("hi"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	linkRoot := filepath.Join(parent, "link")
+	if err := os.Symlink(realRoot, linkRoot); err != nil {
+		t.Skip("symlink unavailable")
+	}
+	if got, err := New(linkRoot).path(realFile); err != nil || got != realFile {
+		t.Fatalf("symlinked root path(%q) = (%q, %v), want (%q, nil)", realFile, got, err, realFile)
+	}
+}
+
+func TestAbsolutePathFileTools(t *testing.T) {
+	d := t.TempDir()
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	s := New(d)
+	req := session.Request{CWD: d, Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}
+	read := toolByName(t, s, req, "read")
+	write := toolByName(t, s, req, "write")
+	edit := toolByName(t, s, req, "edit")
+
+	absFile := filepath.Join(d, "nested", "abs.txt")
+	if err := os.MkdirAll(filepath.Dir(absFile), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Absolute write.
+	r, err := write.Run(context.Background(), fantasy.ToolCall{Input: `{"path":` + `"` + filepath.ToSlash(absFile) + `"` + `,"content":"hello\nworld\n"}`})
+	if err != nil || r.IsError {
+		t.Fatalf("abs write=%+v err=%v", r, err)
+	}
+
+	// Absolute read.
+	r, err = read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":` + `"` + filepath.ToSlash(absFile) + `"` + `}`})
+	if err != nil || r.IsError || !strings.Contains(r.Content, "hello\nworld\n") {
+		t.Fatalf("abs read=%+v err=%v", r, err)
+	}
+
+	// Absolute edit.
+	r, err = edit.Run(context.Background(), fantasy.ToolCall{Input: `{"path":` + `"` + filepath.ToSlash(absFile) + `"` + `,"edits":[{"oldText":"world","newText":"WORLD"}]}`})
+	if err != nil || r.IsError {
+		t.Fatalf("abs edit=%+v err=%v", r, err)
+	}
+	got, err := os.ReadFile(absFile)
+	if err != nil || string(got) != "hello\nWORLD\n" {
+		t.Fatalf("after abs edit = %q err=%v", string(got), err)
+	}
+
+	// Absolute outside workspace rejected for read, write, edit.
+	for name, tool := range map[string]fantasy.AgentTool{"read": read, "write": write, "edit": edit} {
+		var input string
+		switch name {
+		case "read":
+			input = `{"path":` + `"` + filepath.ToSlash(outsideFile) + `"` + `}`
+		case "write":
+			input = `{"path":` + `"` + filepath.ToSlash(outsideFile) + `"` + `,"content":"pwn"}`
+		case "edit":
+			input = `{"path":` + `"` + filepath.ToSlash(outsideFile) + `"` + `,"edits":[{"oldText":"secret","newText":"pwn"}]}`
+		}
+		r, err := tool.Run(context.Background(), fantasy.ToolCall{Input: input})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !r.IsError || !strings.Contains(r.Content, "escapes workspace") {
+			t.Fatalf("%s outside workspace = %+v, want escapes workspace error", name, r)
+		}
 	}
 }
 func TestCommandConsentIncludesExactCommand(t *testing.T) {

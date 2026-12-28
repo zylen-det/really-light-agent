@@ -1114,3 +1114,142 @@ func TestReadLargeChunkTruncationAndContinuationE2E(t *testing.T) {
 		}
 	}
 }
+
+func TestGeminiAbsolutePathReadAndEditEndToEnd(t *testing.T) {
+	workDir := t.TempDir()
+	notesPath := filepath.Join(workDir, "notes.txt")
+	if err := os.WriteFile(notesPath, []byte("alpha\nbeta\ngamma\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	step := 0
+	var editRespBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		step++
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch step {
+		case 1:
+			callJSON, _ := json.Marshal(map[string]any{
+				"candidates": []any{map[string]any{
+					"content": map[string]any{
+						"role": "model",
+						"parts": []any{map[string]any{
+							"functionCall": map[string]any{
+								"name": "read",
+								"args": map[string]any{"path": notesPath},
+							},
+						}},
+					},
+					"finishReason": "STOP",
+				}},
+			})
+			fmt.Fprintf(w, "data: %s\n\n", callJSON)
+		case 2:
+			s := string(body)
+			if !strings.Contains(s, "alpha\\nbeta\\ngamma") {
+				t.Fatalf("step 2 request missing absolute read content in %q", s)
+			}
+			callJSON, _ := json.Marshal(map[string]any{
+				"candidates": []any{map[string]any{
+					"content": map[string]any{
+						"role": "model",
+						"parts": []any{map[string]any{
+							"functionCall": map[string]any{
+								"name": "edit",
+								"args": map[string]any{
+									"path": notesPath,
+									"edits": []any{map[string]any{
+										"oldText": "beta",
+										"newText": "BETA",
+									}},
+								},
+							},
+						}},
+					},
+					"finishReason": "STOP",
+				}},
+			})
+			fmt.Fprintf(w, "data: %s\n\n", callJSON)
+		default:
+			editRespBody = string(body)
+			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Done.\"}]},\"finishReason\":\"STOP\"}]}\n\n")
+		}
+	}))
+	defer srv.Close()
+
+	root := t.TempDir()
+	blob, err := json.Marshal(map[string]engine.ProviderConfig{
+		"gemini": {ID: "gemini", Name: "gemini", Protocol: "completions", BaseURL: srv.URL + "/v1beta", Connected: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "providers.json"), blob, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := engine.OpenCatalog(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds, err := engine.OpenCredentials(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RLA_API_KEY_GEMINI", "test-key")
+
+	ts := tools.New(root)
+	defer ts.Close()
+	r := engine.New(root, engine.Config{
+		Catalog: cat, Credentials: creds, Factory: engine.DefaultFactory(creds, cat),
+		Tools: ts.Tools, SkillLookup: ts.SkillContent,
+	})
+	mgr, err := session.New(filepath.Join(root, "sessions"), r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	snap, err := mgr.Create(workDir, "gemini/gemini-2.5-flash", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.SetPermissionMode(snap.ID, "yolo"); err != nil {
+		t.Fatal(err)
+	}
+	_, events, cancelSub, err := mgr.Subscribe(snap.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancelSub()
+
+	if _, err := mgr.Submit(snap.ID, "req-1", "read and edit via absolute path", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.After(5 * time.Second)
+	for turnDone := false; !turnDone; {
+		select {
+		case ev := <-events:
+			if ev.Type == "error" {
+				t.Fatalf("unexpected error event: %s", ev.Text)
+			}
+			if ev.Type == "turn_end" {
+				turnDone = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for turn_end")
+		}
+	}
+
+	if !strings.Contains(editRespBody, "1 replacements") {
+		t.Fatalf("missing edit confirmation in model request: %q", editRespBody)
+	}
+	got, err := os.ReadFile(notesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "alpha\nBETA\ngamma\n" {
+		t.Fatalf("edited file = %q, want %q", string(got), "alpha\\nBETA\\ngamma\\n")
+	}
+}
