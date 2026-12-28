@@ -210,20 +210,7 @@ func TestSupersededToolResultsRules(t *testing.T) {
 		{Role: fantasy.MessageRoleTool, Content: []fantasy.MessagePart{
 			fantasy.ToolResultPart{ToolCallID: "r3", Output: fantasy.ToolResultOutputContentText{Text: strings.Repeat("c", 400)}},
 		}},
-		// 4. read b.go -> later read b.go returns "unchanged" => r4 must NOT be superseded
-		{Role: fantasy.MessageRoleAssistant, Content: []fantasy.MessagePart{
-			fantasy.ToolCallPart{ToolCallID: "r4", ToolName: "read", Input: `{"path":"b.go"}`},
-		}},
-		{Role: fantasy.MessageRoleTool, Content: []fantasy.MessagePart{
-			fantasy.ToolResultPart{ToolCallID: "r4", Output: fantasy.ToolResultOutputContentText{Text: strings.Repeat("d", 400)}},
-		}},
-		{Role: fantasy.MessageRoleAssistant, Content: []fantasy.MessagePart{
-			fantasy.ToolCallPart{ToolCallID: "r5", ToolName: "read", Input: `{"path":"b.go","revision":"abc"}`},
-		}},
-		{Role: fantasy.MessageRoleTool, Content: []fantasy.MessagePart{
-			fantasy.ToolResultPart{ToolCallID: "r5", Output: fantasy.ToolResultOutputContentText{Text: "unchanged"}},
-		}},
-		// 5. write c.go supersedes earlier read c.go
+		// 4. write c.go supersedes earlier read c.go
 		{Role: fantasy.MessageRoleAssistant, Content: []fantasy.MessagePart{
 			fantasy.ToolCallPart{ToolCallID: "r6", ToolName: "read", Input: `{"path":"c.go"}`},
 		}},
@@ -246,9 +233,6 @@ func TestSupersededToolResultsRules(t *testing.T) {
 	}
 	if _, ok := sup["r3"]; ok {
 		t.Fatalf("latest r3 should not be superseded, got %+v", sup)
-	}
-	if _, ok := sup["r4"]; ok {
-		t.Fatalf("r4 should not be superseded by unchanged r5, got %+v", sup)
 	}
 	if sup["r6"] != "c.go" {
 		t.Fatalf("r6 should be superseded by write w1, got %+v", sup)
@@ -407,17 +391,17 @@ func TestSupersededPruningE2ECacheMetrics(t *testing.T) {
 		script: []cacheSimStep{
 			{toolName: "read", toolArgs: func(_, _ string) string { return `{"path":"a.go"}` }},
 			{toolName: "read", toolArgs: func(_, _ string) string { return `{"path":"b.go"}` }},
-			{toolName: "edit", toolArgs: func(revA, _ string) string {
-				return fmt.Sprintf(`{"path":"a.go","revision":%q,"edits":[{"start":1,"end":1,"content":"func alpha001() int { return 999 // edited }"}]}`, revA)
+			{toolName: "edit", toolArgs: func(_, _ string) string {
+				return `{"path":"a.go","edits":[{"oldText":"func alpha001() int { return 1 // padding to simulate realistic source file }","newText":"func alpha001() int { return 999 // edited }"}]}`
 			}},
 			{toolName: "read", toolArgs: func(_, _ string) string { return `{"path":"a.go"}` }},
-			// Verify b.go was NOT pruned so revision check returns "unchanged"
-			{toolName: "read", toolArgs: func(_, revB string) string {
-				return fmt.Sprintf(`{"path":"b.go","revision":%q}`, revB)
+			// Verify b.go was NOT pruned
+			{toolName: "read", toolArgs: func(_, _ string) string {
+				return `{"path":"b.go"}`
 			}},
 			// Edit a.go again and re-read a.go to trigger a second superseded chain
-			{toolName: "edit", toolArgs: func(revA, _ string) string {
-				return fmt.Sprintf(`{"path":"a.go","revision":%q,"edits":[{"start":2,"end":2,"content":"func alpha002() int { return 888 // edited }"}]}`, revA)
+			{toolName: "edit", toolArgs: func(_, _ string) string {
+				return `{"path":"a.go","edits":[{"oldText":"func alpha002() int { return 2 // padding to simulate realistic source file }","newText":"func alpha002() int { return 888 // edited }"}]}`
 			}},
 			{toolName: "read", toolArgs: func(_, _ string) string { return `{"path":"a.go"}` }},
 		},
@@ -452,8 +436,8 @@ func TestSupersededPruningE2ECacheMetrics(t *testing.T) {
 	lm.step = len(lm.script)
 	lm.script = append(lm.script, cacheSimStep{
 		toolName: "read",
-		toolArgs: func(_, revB string) string {
-			return fmt.Sprintf(`{"path":"b.go","revision":%q}`, revB)
+		toolArgs: func(_, _ string) string {
+			return `{"path":"a.go"}`
 		},
 	})
 	// Build history from Turn 1 events + new prompt
@@ -503,10 +487,10 @@ func TestSupersededPruningE2ECacheMetrics(t *testing.T) {
 		t.Log(line)
 	}
 
-	// Verify Turn 2 (after cold TTL) pruned both earlier reads of a.go while keeping b.go unpruned
+	// Verify Turn 2 (after cold TTL) pruned earlier reads of a.go while keeping b.go's read unpruned
 	lastPrompt := lm.callPrompts[len(lm.callPrompts)-1]
 	supA := 0
-	bUnchanged := false
+	bPreserved := false
 	for _, msg := range lastPrompt {
 		for _, p := range msg.Content {
 			if tr, ok := p.(fantasy.ToolResultPart); ok {
@@ -514,8 +498,8 @@ func TestSupersededPruningE2ECacheMetrics(t *testing.T) {
 					if strings.HasPrefix(txt.Text, "[Superseded - ~") && strings.Contains(txt.Text, "a.go") {
 						supA++
 					}
-					if txt.Text == "unchanged" {
-						bUnchanged = true
+					if strings.Contains(txt.Text, "func beta001()") && !strings.HasPrefix(txt.Text, "[Superseded") {
+						bPreserved = true
 					}
 				}
 			}
@@ -524,8 +508,8 @@ func TestSupersededPruningE2ECacheMetrics(t *testing.T) {
 	if supA < 2 {
 		t.Fatalf("expected at least 2 superseded reads of a.go to be pruned, got %d", supA)
 	}
-	if !bUnchanged {
-		t.Fatal("expected b.go revision check to return unchanged (b.go must remain unpruned)")
+	if !bPreserved {
+		t.Fatal("expected b.go read to remain unpruned")
 	}
 }
 

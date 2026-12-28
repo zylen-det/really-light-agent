@@ -3,8 +3,6 @@ package engine
 import (
 	"charm.land/fantasy"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -152,45 +150,6 @@ func TestOpenCatalogRepairsPersistedPlaceholderEndpoints(t *testing.T) {
 		if !ok || strings.HasPrefix(p.BaseURL, "$") {
 			t.Fatalf("placeholder %s persisted: %+v", id, p)
 		}
-	}
-}
-
-func TestRevisionStateTracksPrunedToolResult(t *testing.T) {
-	d := t.TempDir()
-	path := "a.txt"
-	body := []byte("hello")
-	if err := os.WriteFile(filepath.Join(d, path), body, 0600); err != nil {
-		t.Fatal(err)
-	}
-	h := sha256.Sum256(body)
-	rev := hex.EncodeToString(h[:8])
-	call := fantasy.ToolCallPart{ToolCallID: "c1", ToolName: "read", Input: fmt.Sprintf(`{"path":"%s","revision":"%s"}`, path, rev)}
-	result := fantasy.ToolResultPart{ToolCallID: "c1", Output: fantasy.ToolResultOutputContentText{Text: strings.Repeat("x", 100000)}}
-	msgs := []fantasy.Message{{Role: fantasy.MessageRoleAssistant, Content: []fantasy.MessagePart{call, result}}}
-	for len(msgs) < 3 {
-		msgs = append(msgs, fantasy.Message{Role: fantasy.MessageRoleTool, Content: []fantasy.MessagePart{fantasy.ToolResultPart{ToolCallID: fmt.Sprint(len(msgs)), Output: fantasy.ToolResultOutputContentText{Text: strings.Repeat("x", 80000)}}}})
-	}
-	st := newRevisionState(msgs, d)
-	if !st.Read(path, rev, 1, 1) {
-		t.Fatal("unpruned revision was not accepted")
-	}
-	if st.Read(path, rev, 1, 2) {
-		t.Fatal("different range was accepted")
-	}
-	partial := []fantasy.Message{{Role: fantasy.MessageRoleAssistant, Content: []fantasy.MessagePart{call, fantasy.ToolResultPart{ToolCallID: "c1", Output: fantasy.ToolResultOutputContentText{Text: "part\n[output truncated; continue with start=2]"}}}}}
-	st.Set(partial)
-	if st.Read(path, rev, 1, 1) {
-		t.Fatal("truncated read was accepted as complete")
-	}
-	byteCall := call
-	byteCall.Input = fmt.Sprintf(`{"path":"%s","revision":"%s","byte_offset":0}`, path, rev)
-	st.Set([]fantasy.Message{{Role: fantasy.MessageRoleAssistant, Content: []fantasy.MessagePart{byteCall, result}}})
-	if st.Read(path, rev, 1, 1) {
-		t.Fatal("byte-range read was accepted as a complete line read")
-	}
-	st.Set(pruneCold(withRecentTurns(msgs), 32768))
-	if st.Read(path, rev, 1, 1) {
-		t.Fatal("pruned revision was accepted")
 	}
 }
 

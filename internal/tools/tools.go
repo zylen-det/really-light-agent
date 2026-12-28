@@ -3,8 +3,6 @@ package tools
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -24,7 +22,6 @@ type Set struct {
 	root          string
 	mu            sync.Mutex
 	browsers      map[string]*browserState
-	snapshots     map[string]*snapshotRegistry
 	warned        map[string]map[string]bool
 	eco           *ecosystem.Manager
 	searchAdapter SearchAdapter
@@ -109,21 +106,7 @@ func (s *Set) browserFor(id string) *browserState {
 	return b
 }
 
-func (s *Set) snapshotRegistryFor(id string) *snapshotRegistry {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.snapshots == nil {
-		s.snapshots = make(map[string]*snapshotRegistry)
-	}
-	reg := s.snapshots[id]
-	if reg == nil {
-		reg = newSnapshotRegistry(maxSessionSnapshotEntries, maxSessionSnapshotBytes)
-		s.snapshots[id] = reg
-	}
-	return reg
-}
-
-// EvictSession closes and removes per-session browser, snapshot, and warning state,
+// EvictSession closes and removes per-session browser and warning state,
 // and forwards the eviction to the underlying ecosystem manager.
 func (s *Set) EvictSession(sessionID string) {
 	if sessionID == "" {
@@ -132,9 +115,6 @@ func (s *Set) EvictSession(sessionID string) {
 	s.mu.Lock()
 	b := s.browsers[sessionID]
 	delete(s.browsers, sessionID)
-	if s.snapshots != nil {
-		delete(s.snapshots, sessionID)
-	}
 	if s.warned != nil {
 		delete(s.warned, sessionID)
 	}
@@ -154,7 +134,6 @@ func (s *Set) Close() error {
 		bs = append(bs, b)
 	}
 	s.browsers = make(map[string]*browserState)
-	s.snapshots = make(map[string]*snapshotRegistry)
 	s.mu.Unlock()
 	for _, b := range bs {
 		b.close()
@@ -242,7 +221,6 @@ func (s *Set) RefreshMCP(ctx context.Context, sessionID, name string) error {
 
 type pathInput struct {
 	Path       string `json:"path"`
-	Revision   string `json:"revision,omitempty"`
 	Start      int    `json:"start,omitempty"`
 	End        int    `json:"end,omitempty"`
 	ByteOffset *int64 `json:"byte_offset,omitempty"`
@@ -290,8 +268,7 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		}
 		return nil
 	}
-	snapshots := s.snapshotRegistryFor(req.SessionID)
-	read := fantasy.NewAgentTool("read", "Read a UTF-8 file (up to 2000 lines or 50KB); returns [path#revision] and numbered lines. Use start/end or byte_offset/byte_limit to continue.", func(ctx context.Context, in pathInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	read := fantasy.NewAgentTool("read", "Read UTF-8 file (2000 lines / 50KB default); use start/end for large files, byte_offset/byte_limit to continue.", func(ctx context.Context, in pathInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		p, e := work.path(in.Path)
 		if e != nil && e.Error() != "exit status 1" {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
@@ -300,8 +277,6 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		if e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
-		tag := revision(b)
-		snapshots.put(p, tag, string(b))
 		if in.ByteOffset != nil {
 			if *in.ByteOffset < 0 || *in.ByteOffset > int64(len(b)) {
 				return fantasy.NewTextErrorResponse("byte_offset is outside the file"), nil
@@ -318,7 +293,7 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 				end = min(int64(len(b)), *in.ByteOffset+int64(limit))
 			}
 			body := strings.ToValidUTF8(string(b[*in.ByteOffset:end]), "?")
-			out := fmt.Sprintf("[%s#%s] bytes %d-%d of %d\n%s", in.Path, tag, *in.ByteOffset, end, len(b), body)
+			out := fmt.Sprintf("[%s: bytes %d-%d of %d]\n%s", in.Path, *in.ByteOffset, end, len(b), body)
 			if end < int64(len(b)) {
 				out += fmt.Sprintf("\n[output truncated; continue with byte_offset=%d]", end)
 			}
@@ -341,10 +316,7 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		if end <= 0 || end > len(lines) {
 			end = len(lines)
 		}
-		if len(lines) > 0 && in.Revision != "" && in.Revision == tag && req.ReadRevision != nil && req.ReadRevision(in.Path, tag, start, end) {
-			return fantasy.NewTextResponse("unchanged"), nil
-		}
-		return fantasy.NewTextResponse(formatReadRange(lines, in.Path, tag, start, end)), nil
+		return fantasy.NewTextResponse(formatReadRange(lines, in.Path, start, end)), nil
 	})
 	write := fantasy.NewAgentTool("write", "Write a UTF-8 file inside the session workspace", func(ctx context.Context, in writeInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		if e := guard(ctx, "write "+in.Path); e != nil {
@@ -374,23 +346,14 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		if e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
-		out, smallestStart, warning, diff, errMsg := applyEditsWithSnapshots(b, in, p, snapshots)
+		out, errMsg := applyEdits(b, in)
 		if errMsg != "" {
 			return fantasy.NewTextErrorResponse(errMsg), nil
 		}
 		if e = os.WriteFile(p, out, 0600); e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
-		newRev := revision(out)
-		snapshots.put(p, newRev, string(out))
-		resp := fmt.Sprintf("edited (start line %d, revision %s)", smallestStart, newRev)
-		if warning != "" {
-			resp += "\n" + warning
-		}
-		if diff != "" {
-			resp += "\n" + diff
-		}
-		return fantasy.NewTextResponse(resp), nil
+		return fantasy.NewTextResponse(fmt.Sprintf("Edited %s (%d replacements)", in.Path, len(in.Edits))), nil
 	})
 	command := fantasy.NewAgentTool("command", "Run shell command in workspace. background=true returns /ps ID. parallel=true only for read-only queries (rg/fd/ls); omit if mutating/unsure.", func(ctx context.Context, in commandInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		description := "Run command in " + work.root + ": " + in.Command
@@ -477,9 +440,6 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 			}
 			return fantasy.NewTextErrorResponse(msg), nil
 		}
-		if !truncatedOutput {
-			out = augmentSearchOutput(work, snapshots, in.Command, origCmd, out)
-		}
 		if hint != "" {
 			if out != "" && !strings.HasSuffix(out, "\n") {
 				out += "\n"
@@ -543,7 +503,6 @@ func artifactPreview(f *os.File, head []byte) string {
 	n, _ := f.ReadAt(tail, start)
 	return fmt.Sprintf("head:\n%s\ntail:\n%s", strings.ToValidUTF8(string(head), "?"), strings.ToValidUTF8(string(tail[:n]), "?"))
 }
-func revision(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:8]) }
 func splitFileLines(b []byte) []string {
 	if len(b) == 0 {
 		return nil
@@ -551,12 +510,10 @@ func splitFileLines(b []byte) []string {
 	return strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
 }
 
-func formatReadRange(lines []string, path, tag string, start, end int) string {
-	var out strings.Builder
-	fmt.Fprintf(&out, "[%s#%s]\n", path, tag)
+func formatReadRange(lines []string, path string, start, end int) string {
 	total := len(lines)
 	if total == 0 {
-		return out.String()
+		return fmt.Sprintf("[%s: 0 lines]\n", path)
 	}
 	if start < 1 {
 		start = 1
@@ -568,30 +525,44 @@ func formatReadRange(lines []string, path, tag string, start, end int) string {
 	for i := 0; i < start-1 && i < total; i++ {
 		offset += len(lines[i]) + 1
 	}
+	var body strings.Builder
+	var footer string
+	shownEnd := start - 1
+	headerReserve := len(path) + 64
 	for i := start; i <= end; i++ {
 		if i-start >= maxReadLines {
-			fmt.Fprintf(&out, "[output truncated; showing lines %d-%d of %d (%d-line limit); continue with start=%d]\n", start, i-1, total, maxReadLines, i)
+			footer = fmt.Sprintf("[output truncated; showing lines %d-%d of %d (%d-line limit); continue with start=%d]\n", start, i-1, total, maxReadLines, i)
 			break
 		}
-		prefix := fmt.Sprintf("%d:", i)
-		line := lines[i-1]
-		if out.Len()+len(prefix)+len(line)+1 > maxReadBytes {
+		line := strings.ToValidUTF8(lines[i-1], "?")
+		if headerReserve+body.Len()+len(line)+1 > maxReadBytes {
 			if i == start {
-				count := max(0, maxReadBytes-out.Len()-len(prefix)-1)
+				count := max(0, maxReadBytes-headerReserve-1)
 				if count > len(line) {
 					count = len(line)
 				}
 				for count > 0 && count < len(line) && !utf8.RuneStart(line[count]) {
 					count--
 				}
-				fmt.Fprintf(&out, "%s%s\n[output truncated; showing line %d of %d (50KB limit); continue with byte_offset=%d]\n", prefix, strings.ToValidUTF8(line[:count], "?"), i, total, offset+count)
+				body.WriteString(line[:count])
+				body.WriteByte('\n')
+				shownEnd = i
+				footer = fmt.Sprintf("[output truncated; showing line %d of %d (50KB limit); continue with byte_offset=%d]\n", i, total, offset+count)
 			} else {
-				fmt.Fprintf(&out, "[output truncated; showing lines %d-%d of %d (50KB limit); continue with start=%d]\n", start, i-1, total, i)
+				footer = fmt.Sprintf("[output truncated; showing lines %d-%d of %d (50KB limit); continue with start=%d]\n", start, i-1, total, i)
 			}
 			break
 		}
-		fmt.Fprintf(&out, "%s%s\n", prefix, strings.ToValidUTF8(line, "?"))
-		offset += len(line) + 1
+		body.WriteString(line)
+		body.WriteByte('\n')
+		shownEnd = i
+		offset += len(lines[i-1]) + 1
+	}
+	var out strings.Builder
+	fmt.Fprintf(&out, "[%s: lines %d-%d of %d]\n", path, start, shownEnd, total)
+	out.WriteString(body.String())
+	if footer != "" {
+		out.WriteString(footer)
 	}
 	return out.String()
 }

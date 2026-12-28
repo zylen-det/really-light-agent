@@ -16,19 +16,49 @@ type editDiffLine struct {
 // editDiff compares the exact replacement arguments, not the surrounding file.
 func editDiff(input string) ([]editDiffLine, int, int, bool) {
 	var args struct {
-		Old *string `json:"old"`
-		New *string `json:"new"`
+		Old   *string `json:"old"`
+		New   *string `json:"new"`
+		Edits []struct {
+			OldText *string `json:"oldText"`
+			NewText *string `json:"newText"`
+		} `json:"edits"`
 	}
-	if json.Unmarshal([]byte(input), &args) != nil || args.Old == nil || args.New == nil {
+	if json.Unmarshal([]byte(input), &args) != nil {
 		return nil, 0, 0, false
 	}
+	if args.Old != nil && args.New != nil {
+		return diffPair(*args.Old, *args.New)
+	}
+	if len(args.Edits) == 0 {
+		return nil, 0, 0, false
+	}
+	var all []editDiffLine
+	totalAdd, totalRem := 0, 0
+	for _, ed := range args.Edits {
+		if ed.OldText == nil || ed.NewText == nil {
+			continue
+		}
+		lines, added, removed, ok := diffPair(*ed.OldText, *ed.NewText)
+		if ok {
+			all = append(all, lines...)
+			totalAdd += added
+			totalRem += removed
+		}
+	}
+	if len(all) == 0 {
+		return nil, 0, 0, false
+	}
+	return all, totalAdd, totalRem, true
+}
+
+func diffPair(oldText, newText string) ([]editDiffLine, int, int, bool) {
 	split := func(s string) []string {
 		if s == "" {
 			return nil
 		}
 		return strings.Split(strings.TrimSuffix(s, "\n"), "\n")
 	}
-	old, newLines := split(*args.Old), split(*args.New)
+	old, newLines := split(oldText), split(newText)
 	// Avoid expensive matching for unusually large tool arguments.
 	var ops []difflib.OpCode
 	if len(old)+len(newLines) > 2000 {

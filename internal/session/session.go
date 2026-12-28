@@ -121,7 +121,6 @@ type Request struct {
 	LastContextUsed                          int64
 	DrainSteer                               func() []string
 	Authorize                                func(context.Context, string, string) (bool, error)
-	ReadRevision                             func(path, revision string, start, end int) bool
 	StartBackground                          func(command string) (string, error)
 	Warn                                     func(string)
 }

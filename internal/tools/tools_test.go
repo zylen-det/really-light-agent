@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -80,36 +79,6 @@ func TestEvictSessionClearsBrowserAndWarned(t *testing.T) {
 		t.Fatalf("sess-b state unexpectedly cleared: browser=%v warned=%v", hasBrowserB, hasWarnedB)
 	}
 }
-func TestEditRejectsStaleRevision(t *testing.T) {
-	d := t.TempDir()
-	p := filepath.Join(d, "a.txt")
-	if e := os.WriteFile(p, []byte("one\n"), 0600); e != nil {
-		t.Fatal(e)
-	}
-	s := New(d)
-	req := session.Request{CWD: d, Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}
-	read := toolByName(t, s, req, "read")
-	r, e := read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.txt"}`})
-	if e != nil {
-		t.Fatal(e)
-	}
-	header := strings.SplitN(r.Content, "\n", 2)[0]
-	rev := strings.TrimSuffix(strings.TrimPrefix(header, "[a.txt#"), "]")
-	if rev != revision([]byte("one\n")) {
-		t.Fatalf("read header = %q", header)
-	}
-	if e := os.WriteFile(p, []byte("changed\n"), 0600); e != nil {
-		t.Fatal(e)
-	}
-	edit := toolByName(t, s, req, "edit")
-	r, e = edit.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.txt","revision":"` + rev + `","edits":[{"start":1,"content":"x"}]}`})
-	if e != nil {
-		t.Fatal(e)
-	}
-	if !r.IsError || !strings.Contains(r.Content, "stale") {
-		t.Fatalf("expected stale error: %+v", r)
-	}
-}
 func TestPathRejectsSymlinkEscape(t *testing.T) {
 	d := t.TempDir()
 	outside := t.TempDir()
@@ -139,26 +108,37 @@ func TestCommandConsentIncludesExactCommand(t *testing.T) {
 	}
 }
 
-func TestReadShowsFileRevisionAndRange(t *testing.T) {
+func TestReadPlainFormatAndRangeHeader(t *testing.T) {
 	d := t.TempDir()
-	body := "match one\nmatch two\n"
+	body := "match one\nmatch two\nmatch three\n"
 	if err := os.WriteFile(filepath.Join(d, "a.txt"), []byte(body), 0600); err != nil {
 		t.Fatal(err)
 	}
 	s := New(d)
 	req := session.Request{CWD: d}
 	read := toolByName(t, s, req, "read")
-	r, err := read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.txt","start":2,"end":2}`})
+
+	r, err := read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.txt"}`})
 	if err != nil || r.IsError {
-		t.Fatalf("read=%+v err=%v", r, err)
+		t.Fatalf("full read=%+v err=%v", r, err)
 	}
-	tag := revision([]byte(body))
-	if want := "[a.txt#" + tag + "]\n2:match two\n"; r.Content != want {
-		t.Fatalf("read = %q, want %q", r.Content, want)
+	if want := "[a.txt: lines 1-3 of 3]\n" + body; r.Content != want {
+		t.Fatalf("full read = %q, want %q", r.Content, want)
+	}
+	if strings.Contains(r.Content, "#") || strings.Contains(r.Content, "1:match") {
+		t.Fatalf("unexpected revision or line-number prefix in %q", r.Content)
+	}
+
+	r, err = read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.txt","start":2,"end":2}`})
+	if err != nil || r.IsError {
+		t.Fatalf("range read=%+v err=%v", r, err)
+	}
+	if want := "[a.txt: lines 2-2 of 3]\nmatch two\n"; r.Content != want {
+		t.Fatalf("range read = %q, want %q", r.Content, want)
 	}
 }
 
-func TestEditWithFileRevisionAndLineNumbers(t *testing.T) {
+func TestEditSchemaAndBasicOperations(t *testing.T) {
 	d := t.TempDir()
 	p := filepath.Join(d, "a.txt")
 	if e := os.WriteFile(p, []byte("alpha\nbeta\ngamma\n"), 0600); e != nil {
@@ -166,125 +146,85 @@ func TestEditWithFileRevisionAndLineNumbers(t *testing.T) {
 	}
 	s := New(d)
 	req := session.Request{CWD: d, Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}
-	read := toolByName(t, s, req, "read")
 	edit := toolByName(t, s, req, "edit")
 
-	r, e := read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.txt"}`})
-	if e != nil || r.IsError {
-		t.Fatalf("read=%+v err=%v", r, e)
-	}
-	rev1 := revision([]byte("alpha\nbeta\ngamma\n"))
-	if !strings.Contains(r.Content, "[a.txt#"+rev1+"]\n1:alpha\n2:beta\n3:gamma\n") {
-		t.Fatalf("unexpected read output: %q", r.Content)
-	}
-
-	// Verify schema requires edits array and has no top-level single-edit fields.
+	// Verify schema requires path + edits array and has no legacy/revision/block fields.
 	info := edit.Info()
-	if !slices.Contains(info.Required, "edits") {
-		t.Fatalf("edit schema Required = %v, want edits", info.Required)
+	if !slices.Contains(info.Required, "path") || !slices.Contains(info.Required, "edits") {
+		t.Fatalf("edit schema Required = %v, want [path edits]", info.Required)
 	}
-	for _, legacy := range []string{"start", "end", "content"} {
+	for _, legacy := range []string{"start", "end", "content", "revision", "block", "old", "new", "oldText", "newText"} {
 		if _, ok := info.Parameters[legacy]; ok {
 			t.Fatalf("edit schema Parameters unexpectedly contains %q", legacy)
 		}
 	}
 
-	// Single-line edit using 1-element edits array + file revision.
-	r, e = edit.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.txt","revision":"` + rev1 + `","edits":[{"start":2,"content":"BETA"}]}`})
-	if e != nil || r.IsError || !strings.Contains(r.Content, "revision ") {
+	// Single edit using 1-element edits array.
+	r, e := edit.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.txt","edits":[{"oldText":"beta","newText":"BETA"}]}`})
+	if e != nil || r.IsError || r.Content != "Edited a.txt (1 replacements)" {
 		t.Fatalf("edit=%+v err=%v", r, e)
 	}
 	got, _ := os.ReadFile(p)
 	if string(got) != "alpha\nBETA\ngamma\n" {
-		t.Fatalf("after single-line edit = %q", string(got))
+		t.Fatalf("after single edit = %q", string(got))
 	}
 
-	// Reusing old revision must be rejected as stale.
-	r, e = edit.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.txt","revision":"` + rev1 + `","edits":[{"start":2,"content":"FAIL"}]}`})
-	if e != nil || !r.IsError || !strings.Contains(r.Content, "stale file revision") {
-		t.Fatalf("expected stale revision error, got %+v err=%v", r, e)
+	// Insert via surrounding context.
+	r, e = edit.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.txt","edits":[{"oldText":"alpha\nBETA","newText":"alpha\ninserted\nBETA"}]}`})
+	if e != nil || r.IsError || r.Content != "Edited a.txt (1 replacements)" {
+		t.Fatalf("insert edit=%+v err=%v", r, e)
+	}
+	got, _ = os.ReadFile(p)
+	if string(got) != "alpha\ninserted\nBETA\ngamma\n" {
+		t.Fatalf("after insert = %q", string(got))
 	}
 
-	// Multi-line range delete using new revision.
-	rev2 := revision(got)
-	r, e = edit.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.txt","revision":"` + rev2 + `","edits":[{"start":1,"end":2,"content":""}]}`})
+	// Delete via empty newText.
+	r, e = edit.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.txt","edits":[{"oldText":"inserted\n","newText":""}]}`})
 	if e != nil || r.IsError {
 		t.Fatalf("delete edit=%+v err=%v", r, e)
 	}
 	got, _ = os.ReadFile(p)
-	if string(got) != "gamma\n" {
-		t.Fatalf("after range delete = %q", string(got))
+	if string(got) != "alpha\nBETA\ngamma\n" {
+		t.Fatalf("after delete = %q", string(got))
 	}
 }
 
-func TestEditBatchAndDiff(t *testing.T) {
+func TestEditBatchOriginalFileAndAtomicity(t *testing.T) {
 	d := t.TempDir()
 	p := filepath.Join(d, "a.txt")
-	orig := "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13\nl14\n"
+	orig := "l1\nl2\nl3\nl4\nl5\nl6\n"
 	if e := os.WriteFile(p, []byte(orig), 0600); e != nil {
 		t.Fatal(e)
 	}
 	s := New(d)
 	req := session.Request{CWD: d, Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}
 	edit := toolByName(t, s, req, "edit")
-	rev := revision([]byte(orig))
 
-	// Edits passed out of order: bottom delete, top expansion, middle replace (merges with top).
-	input := `{"path":"a.txt","revision":"` + rev + `","edits":[{"start":12,"end":13,"content":""},{"start":2,"content":"L2a\nL2b\nL2c"},{"start":5,"content":"L5"}]}`
+	// Multi-edit out of order against ORIGINAL file.
+	input := `{"path":"a.txt","edits":[{"oldText":"l5\nl6","newText":"L5\nL6"},{"oldText":"l2","newText":"L2a\nL2b"}]}`
 	r, e := edit.Run(context.Background(), fantasy.ToolCall{Input: input})
-	if e != nil || r.IsError {
+	if e != nil || r.IsError || r.Content != "Edited a.txt (2 replacements)" {
 		t.Fatalf("batch edit=%+v err=%v", r, e)
 	}
-	wantBytes := "l1\nL2a\nL2b\nL2c\nl3\nl4\nL5\nl6\nl7\nl8\nl9\nl10\nl11\nl14\n"
-	got, err := os.ReadFile(p)
-	if err != nil {
-		t.Fatal(err)
+	got, _ := os.ReadFile(p)
+	if string(got) != "l1\nL2a\nL2b\nl3\nl4\nL5\nL6\n" {
+		t.Fatalf("file = %q", string(got))
 	}
-	if string(got) != wantBytes {
-		t.Fatalf("file = %q, want %q", string(got), wantBytes)
-	}
-	newRev := revision(got)
-	lines := strings.Split(r.Content, "\n")
-	if wantFirst := "edited (start line 2, revision " + newRev + ")"; lines[0] != wantFirst {
-		t.Fatalf("first line = %q, want %q", lines[0], wantFirst)
-	}
-	for _, wantSub := range []string{
-		"@@ -1,7 +1,9 @@",
-		" l1\n-l2\n+L2a\n+L2b\n+L2c\n l3\n l4\n-l5\n+L5\n l6\n l7",
-		"@@ -10,6 +12,4 @@",
-		" l10\n l11\n-l12\n-l13\n l14",
-	} {
-		if !strings.Contains(r.Content, wantSub) {
-			t.Fatalf("diff missing %q in:\n%s", wantSub, r.Content)
-		}
-	}
-}
 
-func TestEditValidationAtomicity(t *testing.T) {
-	d := t.TempDir()
-	p := filepath.Join(d, "a.txt")
-	orig := "one\ntwo\nthree\n"
-	if e := os.WriteFile(p, []byte(orig), 0600); e != nil {
-		t.Fatal(e)
-	}
-	s := New(d)
-	req := session.Request{CWD: d, Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}
-	edit := toolByName(t, s, req, "edit")
-	rev := revision([]byte(orig))
-
+	// Atomic failure cases: file must remain unchanged.
+	cur := string(got)
 	cases := []struct {
 		name    string
 		input   string
 		wantErr string
 	}{
-		{"overlap", `{"path":"a.txt","revision":"` + rev + `","edits":[{"start":1,"end":2,"content":"A"},{"start":2,"end":3,"content":"B"}]}`, "overlap"},
-		{"out_of_bounds_with_valid", `{"path":"a.txt","revision":"` + rev + `","edits":[{"start":1,"content":"A"},{"start":10,"content":"B"}]}`, "out of bounds"},
-		{"missing_edits", `{"path":"a.txt","revision":"` + rev + `"}`, "edits array is required"},
-		{"empty_edits", `{"path":"a.txt","revision":"` + rev + `","edits":[]}`, "edits array is required"},
-		{"missing_revision", `{"path":"a.txt","edits":[{"start":1,"content":"A"}]}`, "[path#revision]"},
-		{"old_new_only", `{"path":"a.txt","revision":"` + rev + `","old":"one","new":"ONE"}`, "edits array is required"},
-		{"missing_content", `{"path":"a.txt","revision":"` + rev + `","edits":[{"start":1}]}`, "content"},
-		{"end_before_start", `{"path":"a.txt","revision":"` + rev + `","edits":[{"start":3,"end":1,"content":"A"}]}`, "end < start"},
+		{"overlap", `{"path":"a.txt","edits":[{"oldText":"l1\nL2a","newText":"X"},{"oldText":"L2a\nL2b","newText":"Y"}]}`, "overlapping"},
+		{"partial_miss", `{"path":"a.txt","edits":[{"oldText":"l1","newText":"X"},{"oldText":"NO_SUCH","newText":"Y"}]}`, "oldText not found"},
+		{"missing_edits", `{"path":"a.txt"}`, "edits array is required"},
+		{"empty_edits", `{"path":"a.txt","edits":[]}`, "edits array is required"},
+		{"empty_oldText", `{"path":"a.txt","edits":[{"oldText":"","newText":"X"}]}`, "oldText must not be empty"},
+		{"missing_newText", `{"path":"a.txt","edits":[{"oldText":"l1"}]}`, "newText is required"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -295,61 +235,131 @@ func TestEditValidationAtomicity(t *testing.T) {
 			if !r.IsError || !strings.Contains(r.Content, tc.wantErr) {
 				t.Fatalf("got %+v, want error containing %q", r, tc.wantErr)
 			}
-			got, _ := os.ReadFile(p)
-			if string(got) != orig {
-				t.Fatalf("file mutated on error: %q", string(got))
+			after, _ := os.ReadFile(p)
+			if string(after) != cur {
+				t.Fatalf("file mutated on error: %q", string(after))
 			}
 		})
 	}
 }
 
-func TestEditDiffTruncation(t *testing.T) {
-	manyLines := make([]string, 200)
-	for i := range manyLines {
-		manyLines[i] = "added line with enough text to easily cross the 4kb diff cap 0123456789"
+func TestEditDuplicateMissAndAlreadyAppliedHints(t *testing.T) {
+	d := t.TempDir()
+	p := filepath.Join(d, "a.go")
+	lines := []string{
+		"package main",
+		"func foo() int {",
+		"	x := 1",
+		"	return x",
+		"}",
+		"func bar() int {",
+		"	y := 2",
+		"	return y",
+		"}",
+		"func dup() int {",
+		"	return 0",
+		"}",
+		"func dup2() int {",
+		"	return 0",
+		"}",
 	}
-	cases := []struct {
-		name    string
-		content string
-	}{
-		{"many_lines", strings.Join(manyLines, "\n")},
-		{"single_long_line", strings.Repeat("x", 6000)},
+	if e := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0600); e != nil {
+		t.Fatal(e)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			d := t.TempDir()
-			p := filepath.Join(d, "a.txt")
-			orig := "seed\ntail\n"
-			if e := os.WriteFile(p, []byte(orig), 0600); e != nil {
-				t.Fatal(e)
-			}
-			s := New(d)
-			req := session.Request{CWD: d, Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}
-			edit := toolByName(t, s, req, "edit")
-			rev := revision([]byte(orig))
+	s := New(d)
+	req := session.Request{CWD: d, Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}
+	edit := toolByName(t, s, req, "edit")
 
-			r, e := edit.Run(context.Background(), fantasy.ToolCall{
-				Input: `{"path":"a.txt","revision":"` + rev + `","edits":[{"start":1,"content":` + strconv.Quote(tc.content) + `}]}`,
-			})
-			if e != nil || r.IsError {
-				t.Fatalf("edit=%+v err=%v", r, e)
-			}
-			got, _ := os.ReadFile(p)
-			newRev := revision(got)
-			first, diffBody, ok := strings.Cut(r.Content, "\n")
-			if !ok {
-				t.Fatalf("missing diff body in %q", r.Content)
-			}
-			if !strings.Contains(first, "revision "+newRev) {
-				t.Fatalf("first line %q missing new revision %q", first, newRev)
-			}
-			if !strings.HasSuffix(diffBody, editDiffTruncMarker) {
-				t.Fatalf("diff missing truncation marker: %q", diffBody[max(0, len(diffBody)-80):])
-			}
-			if len(diffBody) > maxEditDiffBytes {
-				t.Fatalf("diff body length %d exceeds cap %d", len(diffBody), maxEditDiffBytes)
-			}
-		})
+	// Duplicate rejection reports count N and asks for surrounding context.
+	r, e := edit.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.go","edits":[{"oldText":"return 0","newText":"return 1"}]}`})
+	if e != nil || !r.IsError || !strings.Contains(r.Content, "2 times") || !strings.Contains(r.Content, "surrounding context") {
+		t.Fatalf("expected duplicate count=2 error, got %+v err=%v", r, e)
+	}
+
+	// Miss hint returns nearest block (<= 12 lines) with line numbers.
+	r, e = edit.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.go","edits":[{"oldText":"func bar() int {\n\ty := 999\n\treturn y\n}","newText":"func bar() int { return 3 }"}]}`})
+	if e != nil || !r.IsError {
+		t.Fatalf("expected miss error, got %+v err=%v", r, e)
+	}
+	if !strings.Contains(r.Content, "Nearest match in a.go") || !strings.Contains(r.Content, "6: func bar() int {") || !strings.Contains(r.Content, "7: \ty := 2") {
+		t.Fatalf("miss hint missing nearest numbered lines: %q", r.Content)
+	}
+
+	// Already-applied hint when newText is already in file.
+	r, e = edit.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.go","edits":[{"oldText":"z := 1","newText":"x := 1"}]}`})
+	if e != nil || !r.IsError || !strings.Contains(r.Content, "already be applied") {
+		t.Fatalf("expected already-applied hint, got %+v err=%v", r, e)
+	}
+}
+
+func TestEditToleranceLayersAndCRLFPreservation(t *testing.T) {
+	d := t.TempDir()
+	s := New(d)
+	req := session.Request{CWD: d, Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}
+	edit := toolByName(t, s, req, "edit")
+
+	t.Run("typographic_normalization", func(t *testing.T) {
+		p := filepath.Join(d, "typo.txt")
+		// Curly quotes, em-dash, NBSP.
+		orig := "say \u201chello\u201d \u2014 world\u00a0!\n"
+		if e := os.WriteFile(p, []byte(orig), 0600); e != nil {
+			t.Fatal(e)
+		}
+		r, e := edit.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"typo.txt","edits":[{"oldText":"say \"hello\" - world !","newText":"say \"hi\""}]}`})
+		if e != nil || r.IsError {
+			t.Fatalf("typographic edit=%+v err=%v", r, e)
+		}
+		got, _ := os.ReadFile(p)
+		if string(got) != "say \"hi\"\n" {
+			t.Fatalf("got %q", string(got))
+		}
+	})
+
+	t.Run("trailing_whitespace_insensitive", func(t *testing.T) {
+		p := filepath.Join(d, "ws.txt")
+		if e := os.WriteFile(p, []byte("line one   \nline two\t\nline three\n"), 0600); e != nil {
+			t.Fatal(e)
+		}
+		r, e := edit.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"ws.txt","edits":[{"oldText":"line one\nline two","newText":"LINE 1\nLINE 2"}]}`})
+		if e != nil || r.IsError {
+			t.Fatalf("trailing ws edit=%+v err=%v", r, e)
+		}
+		got, _ := os.ReadFile(p)
+		if string(got) != "LINE 1\nLINE 2\nline three\n" {
+			t.Fatalf("got %q", string(got))
+		}
+	})
+
+	t.Run("crlf_match_and_preservation", func(t *testing.T) {
+		p := filepath.Join(d, "crlf.txt")
+		if e := os.WriteFile(p, []byte("one\r\ntwo\r\nthree\r\n"), 0600); e != nil {
+			t.Fatal(e)
+		}
+		r, e := edit.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"crlf.txt","edits":[{"oldText":"one\ntwo","newText":"ONE\nTWO"}]}`})
+		if e != nil || r.IsError {
+			t.Fatalf("crlf edit=%+v err=%v", r, e)
+		}
+		got, _ := os.ReadFile(p)
+		if string(got) != "ONE\r\nTWO\r\nthree\r\n" {
+			t.Fatalf("got %q, want CRLF preserved", string(got))
+		}
+	})
+}
+
+func TestCommandSearchDoesNotAppendRevisions(t *testing.T) {
+	d := t.TempDir()
+	if e := os.WriteFile(filepath.Join(d, "a.txt"), []byte("needle here\n"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	s := New(d)
+	req := session.Request{CWD: d, Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}
+	cmd := toolByName(t, s, req, "command")
+	r, e := cmd.Run(context.Background(), fantasy.ToolCall{Input: `{"command":"grep -n needle a.txt"}`})
+	if e != nil || r.IsError {
+		t.Fatalf("grep=%+v err=%v", r, e)
+	}
+	if strings.Contains(r.Content, "[revisions]") || strings.Contains(r.Content, "a.txt#") {
+		t.Fatalf("unexpected revision tag in search output: %q", r.Content)
 	}
 }
 func TestReadableHTMLBoundsAndSkipsScript(t *testing.T) {

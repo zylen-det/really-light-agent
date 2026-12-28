@@ -2,8 +2,6 @@ package engine_test
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -55,11 +53,6 @@ func (m *fakeStepModel) Stream(_ context.Context, call fantasy.Call) (fantasy.St
 	}, nil
 }
 
-func fileRev(b []byte) string {
-	h := sha256.Sum256(b)
-	return hex.EncodeToString(h[:8])
-}
-
 func allowAll(context.Context, string, string) (bool, error) { return true, nil }
 
 func newE2ERunner(t *testing.T, root string, ts *tools.Set, model fantasy.LanguageModel) *engine.Runner {
@@ -80,7 +73,6 @@ func TestParallelE2E_SameFileEditOrderAndDependentRevision(t *testing.T) {
 	if err := os.WriteFile(aPath, initial, 0600); err != nil {
 		t.Fatal(err)
 	}
-	rev0 := fileRev(initial)
 
 	ts := tools.New(dir)
 	ts.SetHome("")
@@ -115,8 +107,8 @@ func TestParallelE2E_SameFileEditOrderAndDependentRevision(t *testing.T) {
 		steps: func(step int, call fantasy.Call) []fantasy.StreamPart {
 			if step == 0 {
 				return []fantasy.StreamPart{
-					{Type: fantasy.StreamPartTypeToolCall, ID: "e1", ToolCallName: "edit", ToolCallInput: fmt.Sprintf(`{"path":"a.txt","revision":%q,"edits":[{"start":1,"end":1,"content":"ALPHA"}]}`, rev0)},
-					{Type: fantasy.StreamPartTypeToolCall, ID: "e2", ToolCallName: "edit", ToolCallInput: fmt.Sprintf(`{"path":"a.txt","revision":%q,"edits":[{"start":2,"end":2,"content":"BETA"}]}`, rev0)},
+					{Type: fantasy.StreamPartTypeToolCall, ID: "e1", ToolCallName: "edit", ToolCallInput: `{"path":"a.txt","edits":[{"oldText":"alpha","newText":"ALPHA"}]}`},
+					{Type: fantasy.StreamPartTypeToolCall, ID: "e2", ToolCallName: "edit", ToolCallInput: `{"path":"a.txt","edits":[{"oldText":"alpha","newText":"BETA"}]}`},
 					{Type: fantasy.StreamPartTypeToolCall, ID: "w1", ToolCallName: "write", ToolCallInput: `{"path":"b.txt","content":"first"}`},
 					{Type: fantasy.StreamPartTypeToolCall, ID: "w2", ToolCallName: "write", ToolCallInput: `{"path":"b.txt","content":"second"}`},
 					{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls},
@@ -157,12 +149,12 @@ func TestParallelE2E_SameFileEditOrderAndDependentRevision(t *testing.T) {
 		t.Fatalf("expected w1 to finish before w2 starts; trace=%v", trace)
 	}
 
-	// e2 had rev0 which became stale after e1 ran first -> proves sequential dependency.
+	// e2 targeted "alpha" which was already replaced by e1 -> proves sequential dependency.
 	if len(toolResults) != 4 {
 		t.Fatalf("expected 4 tool results, got %d", len(toolResults))
 	}
-	if errOut, ok := toolResults[1].Output.(fantasy.ToolResultOutputContentError); !ok || !strings.Contains(errOut.Error.Error(), "stale file revision") {
-		t.Fatalf("expected e2 to fail with stale file revision after e1, got: %#v", toolResults[1].Output)
+	if errOut, ok := toolResults[1].Output.(fantasy.ToolResultOutputContentError); !ok || !strings.Contains(errOut.Error.Error(), "oldText not found") {
+		t.Fatalf("expected e2 to fail with oldText not found after e1, got: %#v", toolResults[1].Output)
 	}
 	gotB, _ := os.ReadFile(bPath)
 	if string(gotB) != "second" {
@@ -254,8 +246,8 @@ func TestParallelE2E_ReadAndDifferentFileEditBarrier(t *testing.T) {
 			steps: func(step int, _ fantasy.Call) []fantasy.StreamPart {
 				if step == 0 {
 					return []fantasy.StreamPart{
-						{Type: fantasy.StreamPartTypeToolCall, ID: "e1", ToolCallName: "edit", ToolCallInput: fmt.Sprintf(`{"path":"a.txt","revision":%q,"edits":[{"start":1,"end":1,"content":"new-a"}]}`, fileRev(a))},
-						{Type: fantasy.StreamPartTypeToolCall, ID: "e2", ToolCallName: "edit", ToolCallInput: fmt.Sprintf(`{"path":"b.txt","revision":%q,"edits":[{"start":1,"end":1,"content":"new-b"}]}`, fileRev(b))},
+						{Type: fantasy.StreamPartTypeToolCall, ID: "e1", ToolCallName: "edit", ToolCallInput: `{"path":"a.txt","edits":[{"oldText":"old-a","newText":"new-a"}]}`},
+						{Type: fantasy.StreamPartTypeToolCall, ID: "e2", ToolCallName: "edit", ToolCallInput: `{"path":"b.txt","edits":[{"oldText":"old-b","newText":"new-b"}]}`},
 						{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls},
 					}
 				}
@@ -296,7 +288,7 @@ func TestParallelE2E_MixedReadEditReadSameFile(t *testing.T) {
 			if step == 0 {
 				return []fantasy.StreamPart{
 					{Type: fantasy.StreamPartTypeToolCall, ID: "r_before", ToolCallName: "read", ToolCallInput: `{"path":"a.txt"}`},
-					{Type: fantasy.StreamPartTypeToolCall, ID: "e_mid", ToolCallName: "edit", ToolCallInput: fmt.Sprintf(`{"path":"link.txt","revision":%q,"edits":[{"start":1,"end":1,"content":"v2"}]}`, fileRev(v1))},
+					{Type: fantasy.StreamPartTypeToolCall, ID: "e_mid", ToolCallName: "edit", ToolCallInput: `{"path":"link.txt","edits":[{"oldText":"v1","newText":"v2"}]}`},
 					{Type: fantasy.StreamPartTypeToolCall, ID: "r_after", ToolCallName: "read", ToolCallInput: `{"path":"a.txt"}`},
 					{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls},
 				}
@@ -324,11 +316,10 @@ func TestParallelE2E_MixedReadEditReadSameFile(t *testing.T) {
 	}
 	rBefore := results[0].Output.(fantasy.ToolResultOutputContentText).Text
 	rAfter := results[2].Output.(fantasy.ToolResultOutputContentText).Text
-	if !strings.Contains(rBefore, "1:v1") || !strings.Contains(rBefore, fileRev(v1)) {
+	if !strings.Contains(rBefore, "[a.txt: lines 1-1 of 1]\nv1\n") {
 		t.Fatalf("read before edit should see v1, got: %q", rBefore)
 	}
-	v2 := []byte("v2\n")
-	if !strings.Contains(rAfter, "1:v2") || !strings.Contains(rAfter, fileRev(v2)) {
+	if !strings.Contains(rAfter, "[a.txt: lines 1-1 of 1]\nv2\n") {
 		t.Fatalf("read after edit should see v2 (via symlink canonicalization), got: %q", rAfter)
 	}
 }
@@ -608,7 +599,7 @@ func TestParallelE2E_BrowserMCPAndHooks(t *testing.T) {
 			}
 			if call.Name == "edit" && strings.Contains(call.Input, `"a.txt"`) {
 				// Rewrite target path from a.txt to b.txt in pre-hook.
-				call.Input = fmt.Sprintf(`{"path":"b.txt","revision":%q,"start":1,"end":1,"content":"from-rewritten"}`, fileRev(b))
+				call.Input = `{"path":"b.txt","edits":[{"oldText":"b1","newText":"from-rewritten"}]}`
 			}
 			return nil, nil
 		})
@@ -633,8 +624,8 @@ func TestParallelE2E_BrowserMCPAndHooks(t *testing.T) {
 					return []fantasy.StreamPart{
 						{Type: fantasy.StreamPartTypeToolCall, ID: "r1", ToolCallName: "read", ToolCallInput: `{"path":"a.txt"}`},
 						{Type: fantasy.StreamPartTypeToolCall, ID: "r2", ToolCallName: "read", ToolCallInput: `{"path":"b.txt"}`},
-						{Type: fantasy.StreamPartTypeToolCall, ID: "e1", ToolCallName: "edit", ToolCallInput: fmt.Sprintf(`{"path":"a.txt","revision":%q,"edits":[{"start":1,"end":1,"content":"x"}]}`, fileRev(a))},
-						{Type: fantasy.StreamPartTypeToolCall, ID: "e2", ToolCallName: "edit", ToolCallInput: fmt.Sprintf(`{"path":"b.txt","revision":%q,"edits":[{"start":1,"end":1,"content":"y"}]}`, fileRev(b))},
+						{Type: fantasy.StreamPartTypeToolCall, ID: "e1", ToolCallName: "edit", ToolCallInput: `{"path":"a.txt","edits":[{"oldText":"a1","newText":"x"}]}`},
+						{Type: fantasy.StreamPartTypeToolCall, ID: "e2", ToolCallName: "edit", ToolCallInput: `{"path":"b.txt","edits":[{"oldText":"b1","newText":"y"}]}`},
 						{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls},
 					}
 				}

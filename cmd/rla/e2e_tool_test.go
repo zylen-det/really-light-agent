@@ -776,7 +776,7 @@ func TestGeminiTurnQueueBTWSteerNoPrematureCompactionE2E(t *testing.T) {
 
 func TestGeminiBatchEditToolEndToEnd(t *testing.T) {
 	step := 0
-	var readRev, editRespBody string
+	var editRespBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		step++
@@ -786,19 +786,10 @@ func TestGeminiBatchEditToolEndToEnd(t *testing.T) {
 			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"notes.txt\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5,\"totalTokenCount\":15}}\n\n")
 		case 2:
 			s := string(body)
-			const prefix = "[notes.txt#"
-			idx := strings.Index(s, prefix)
-			if idx < 0 {
-				t.Fatalf("step 2 request missing read header %q", prefix)
+			if !strings.Contains(s, "[notes.txt: lines 1-8 of 8]") {
+				t.Fatalf("step 2 request missing read header in %q", s)
 			}
-			rest := s[idx+len(prefix):]
-			end := strings.IndexByte(rest, ']')
-			if end <= 0 {
-				t.Fatalf("step 2 malformed read revision header in %q", rest)
-			}
-			rev := rest[:end]
-			readRev = rev
-			fmt.Fprintf(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"edit\",\"args\":{\"path\":\"notes.txt\",\"revision\":%q,\"edits\":[{\"start\":7,\"content\":\"\"},{\"start\":1,\"content\":\"ONE\\nONE_B\"}]}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":10,\"totalTokenCount\":30}}\n\n", rev)
+			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"edit\",\"args\":{\"path\":\"notes.txt\",\"edits\":[{\"oldText\":\"seven\\n\",\"newText\":\"\"},{\"oldText\":\"one\",\"newText\":\"ONE\\nONE_B\"}]}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":10,\"totalTokenCount\":30}}\n\n")
 		default:
 			editRespBody = string(body)
 			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Edited notes.txt.\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":30,\"candidatesTokenCount\":5,\"totalTokenCount\":35}}\n\n")
@@ -883,27 +874,15 @@ func TestGeminiBatchEditToolEndToEnd(t *testing.T) {
 	if string(got) != want {
 		t.Fatalf("notes.txt = %q, want %q", string(got), want)
 	}
-	// Verify the model received the edit result containing diff hunks and new revision.
-	if readRev == "" || strings.Contains(editRespBody, "revision "+readRev+")") {
-		t.Fatalf("expected new revision different from %q in:\n%s", readRev, editRespBody)
-	}
-	for _, wantSub := range []string{
-		"edited (start line 1, revision ",
-		"@@ -1,3 +1,4 @@",
-		"-one\\n+ONE\\n+ONE_B",
-		"@@ -5,5 +6,4 @@",
-		"-seven\\n",
-	} {
-		if !strings.Contains(editRespBody, wantSub) {
-			t.Fatalf("step 3 request missing %q in:\n%s", wantSub, editRespBody)
-		}
+	// Verify the model received the short edit confirmation without diff/revision.
+	if !strings.Contains(editRespBody, "Edited notes.txt (2 replacements)") {
+		t.Fatalf("step 3 request missing short edit confirmation in:\n%s", editRespBody)
 	}
 }
 
 func TestReadLargeChunkTruncationAndContinuationE2E(t *testing.T) {
 	var reqs []string
 	var step int
-	var firstRev string
 	var nextWideStart int
 	extractToolResult := func(body string, marker string) string {
 		var payload map[string]any
@@ -944,38 +923,35 @@ func TestReadLargeChunkTruncationAndContinuationE2E(t *testing.T) {
 			// 1) Read small file in full.
 			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"small.txt\"}}}]},\"finishReason\":\"STOP\"}]}\n\n")
 		case 2:
-			smallOut := extractToolResult(string(body), "[small.txt#")
-			if !strings.Contains(smallOut, "1:alpha\n2:beta\n") || strings.Contains(smallOut, "[output truncated;") {
+			smallOut := extractToolResult(string(body), "[small.txt: lines 1-2 of 2]")
+			if !strings.Contains(smallOut, "alpha\nbeta\n") || strings.Contains(smallOut, "[output truncated;") {
 				t.Fatalf("small file unexpected output: %q", smallOut)
 			}
 			// 2) Default read of 2500-line file.
 			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"big.txt\"}}}]},\"finishReason\":\"STOP\"}]}\n\n")
 		case 3:
-			big1 := extractToolResult(string(body), "[big.txt#")
-			idx := strings.Index(big1, "[big.txt#")
-			rest := big1[idx+len("[big.txt#"):]
-			firstRev = rest[:strings.IndexByte(rest, ']')]
-			if !strings.Contains(big1, "2000:line-2000\n[output truncated; showing lines 1-2000 of 2500 (2000-line limit); continue with start=2001]") || strings.Contains(big1, "2001:line-2001") {
+			big1 := extractToolResult(string(body), "[big.txt: lines 1-2000 of 2500]")
+			if !strings.Contains(big1, "line-2000\n[output truncated; showing lines 1-2000 of 2500 (2000-line limit); continue with start=2001]") || strings.Contains(big1, "line-2001") {
 				t.Fatalf("big.txt first chunk unexpected: tail=%q", big1[max(0, len(big1)-200):])
 			}
 			// 3) Follow continuation offset start=2001.
 			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"big.txt\",\"start\":2001}}}]},\"finishReason\":\"STOP\"}]}\n\n")
 		case 4:
-			big2 := extractToolResult(string(body), "2001:line-2001")
-			if !strings.Contains(big2, "2500:line-2500\n") || strings.Contains(big2, "[output truncated;") {
+			big2 := extractToolResult(string(body), "line-2001")
+			if !strings.Contains(big2, "line-2500\n") || strings.Contains(big2, "[output truncated;") {
 				t.Fatalf("big.txt second chunk unexpected: tail=%q", big2[max(0, len(big2)-200):])
 			}
-			// 4) Edit line 2499 using whole-file revision from the first truncated read.
-			fmt.Fprintf(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"edit\",\"args\":{\"path\":\"big.txt\",\"revision\":%q,\"edits\":[{\"start\":2499,\"content\":\"edited-2499\"}]}}}]},\"finishReason\":\"STOP\"}]}\n\n", firstRev)
+			// 4) Edit line 2499 using oldText/newText.
+			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"edit\",\"args\":{\"path\":\"big.txt\",\"edits\":[{\"oldText\":\"line-2499\",\"newText\":\"edited-2499\"}]}}}]},\"finishReason\":\"STOP\"}]}\n\n")
 		case 5:
-			editOut := extractToolResult(string(body), "edited (start line 2499")
-			if !strings.Contains(editOut, "edited (start line 2499") {
+			editOut := extractToolResult(string(body), "Edited big.txt")
+			if !strings.Contains(editOut, "Edited big.txt (1 replacements)") {
 				t.Fatalf("edit after truncated read failed: %q", editOut)
 			}
 			// 5) Default read of wide.txt (>50KB in <2000 lines).
 			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"wide.txt\"}}}]},\"finishReason\":\"STOP\"}]}\n\n")
 		case 6:
-			wide1 := extractToolResult(string(body), "[wide.txt#")
+			wide1 := extractToolResult(string(body), "[wide.txt: lines ")
 			if !strings.Contains(wide1, "of 600 (50KB limit); continue with start=") {
 				t.Fatalf("wide.txt first chunk missing 50KB notice: tail=%q", wide1[max(0, len(wide1)-200):])
 			}
@@ -993,8 +969,8 @@ func TestReadLargeChunkTruncationAndContinuationE2E(t *testing.T) {
 			}
 			fmt.Fprintf(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"wide.txt\",\"start\":%d}}}]},\"finishReason\":\"STOP\"}]}\n\n", nextWideStart)
 		default:
-			wide2 := extractToolResult(string(body), "600:")
-			if !strings.Contains(wide2, fmt.Sprintf("%d:", nextWideStart)) || !strings.Contains(wide2, "600:") || strings.Contains(wide2, "[output truncated;") {
+			wide2 := extractToolResult(string(body), fmt.Sprintf("[wide.txt: lines %d-600 of 600]", nextWideStart))
+			if !strings.Contains(wide2, fmt.Sprintf("[wide.txt: lines %d-600 of 600]", nextWideStart)) || strings.Contains(wide2, "[output truncated;") {
 				t.Fatalf("wide.txt continuation unexpected: tail=%q", wide2[max(0, len(wide2)-200):])
 			}
 			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"All reads verified.\"}]},\"finishReason\":\"STOP\"}]}\n\n")

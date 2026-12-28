@@ -155,7 +155,7 @@ func supersededToolResults(msgs []fantasy.Message) map[string]string {
 			}
 			switch call.ToolName {
 			case "read":
-				if output.Text == "unchanged" || isPrunedToolOutput(output.Text) {
+				if isPrunedToolOutput(output.Text) {
 					continue
 				}
 				var in struct {

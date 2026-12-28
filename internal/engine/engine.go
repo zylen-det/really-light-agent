@@ -29,87 +29,6 @@ import (
 	"really-light-agent/internal/session"
 )
 
-type revisionState struct {
-	mu       sync.RWMutex
-	messages []fantasy.Message
-	cwd      string
-}
-
-func newRevisionState(messages []fantasy.Message, cwd string) *revisionState {
-	r := &revisionState{cwd: cwd}
-	r.Set(messages)
-	return r
-}
-func (r *revisionState) Set(m []fantasy.Message) {
-	r.mu.Lock()
-	r.messages = append([]fantasy.Message(nil), m...)
-	r.mu.Unlock()
-}
-func (r *revisionState) Read(path, revision string, start, end int) bool {
-	if path == "" || revision == "" || start < 1 || end < start {
-		return false
-	}
-	full := path
-	if !filepath.IsAbs(full) {
-		full = filepath.Join(r.cwd, full)
-	}
-	b, e := os.ReadFile(full)
-	if e != nil {
-		return false
-	}
-	h := sha256.Sum256(b)
-	if hex.EncodeToString(h[:8]) != revision {
-		return false
-	}
-	lineCount := 0
-	if len(b) > 0 {
-		lineCount = len(strings.Split(strings.TrimSuffix(string(b), "\n"), "\n"))
-	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	ids := map[string]bool{}
-	matched := false
-	for _, m := range r.messages {
-		for _, p := range m.Content {
-			if c, ok := p.(fantasy.ToolCallPart); ok {
-				if c.ToolName != "read" {
-					continue
-				}
-				var in struct {
-					Path, Revision string
-					Start, End     int
-					ByteOffset     *int64 `json:"byte_offset"`
-				}
-				if json.Unmarshal([]byte(c.Input), &in) == nil && in.ByteOffset == nil && in.Path == path && in.Revision == revision {
-					if in.Start < 1 {
-						in.Start = 1
-					}
-					if in.End <= 0 || in.End > lineCount {
-						in.End = lineCount
-					}
-					if in.Start != start || in.End != end {
-						continue
-					}
-					ids[c.ToolCallID] = true
-				}
-			}
-		}
-	}
-	for _, m := range r.messages {
-		for _, p := range m.Content {
-			if x, ok := p.(fantasy.ToolResultPart); ok && ids[x.ToolCallID] {
-				if t, ok := x.Output.(fantasy.ToolResultOutputContentText); ok && !isPrunedToolOutput(t.Text) && !strings.Contains(t.Text, "[output truncated;") {
-					matched = true
-				}
-			}
-		}
-	}
-	if !matched {
-		return false
-	}
-	return true
-}
-
 // ModelFactory constructs a model lazily. Implementations should read the
 // credential store only while constructing the model; secrets never enter an
 // event or catalog response.
@@ -987,10 +906,6 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 		}
 		msgs[len(msgs)-1].Content = appendImageParts(msgs[len(msgs)-1].Content, req.Images)
 	}
-	revisions := newRevisionState(msgs, req.CWD)
-	if req.ReadRevision == nil {
-		req.ReadRevision = revisions.Read
-	}
 	compaction := &compactor{maxChars: r.maxHistory, window: contextMax, maxOutput: maxOutput}
 	if preparation != nil {
 		var summary string
@@ -1080,7 +995,7 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 	}
 	var runErr error
 	providerOptions = withParallelToolCalls(providerOptions, proto, provider, providerConfig.BaseURL, len(ts) > 0)
-	runErr = sanitizeProviderError(provider, modelName, r.stream(ctx, lm, ts, onRetry, proto, req, msgs, compaction, contextMax, policy, providerOptions, revisions, discoverContext, &stepIndex, &retryAttempt, resetRetryAttempt, &onRetryReset, emit))
+	runErr = sanitizeProviderError(provider, modelName, r.stream(ctx, lm, ts, onRetry, proto, req, msgs, compaction, contextMax, policy, providerOptions, discoverContext, &stepIndex, &retryAttempt, resetRetryAttempt, &onRetryReset, emit))
 	for _, h := range r.turnEndHooks {
 		h(ctx, req, runErr)
 	}
@@ -1443,7 +1358,7 @@ func markAnthropicPromptCache(msgs []fantasy.Message) []fantasy.Message {
 	return out
 }
 
-func (r *Runner) stream(ctx context.Context, lm fantasy.LanguageModel, ts []fantasy.AgentTool, onRetry fantasy.OnRetryCallback, proto string, req session.Request, msgs []fantasy.Message, compaction *compactor, contextMax int64, policy prunePolicy, providerOptions fantasy.ProviderOptions, revisions *revisionState, discoverContext func() int64, stepIndex, retryAttempt *atomic.Int64, resetRetryAttempt func(), onRetryReset *func() []string, emit func(session.Event)) error {
+func (r *Runner) stream(ctx context.Context, lm fantasy.LanguageModel, ts []fantasy.AgentTool, onRetry fantasy.OnRetryCallback, proto string, req session.Request, msgs []fantasy.Message, compaction *compactor, contextMax int64, policy prunePolicy, providerOptions fantasy.ProviderOptions, discoverContext func() int64, stepIndex, retryAttempt *atomic.Int64, resetRetryAttempt func(), onRetryReset *func() []string, emit func(session.Event)) error {
 	var mu sync.Mutex
 	var metricMu sync.Mutex
 	started := time.Now()
@@ -1710,7 +1625,6 @@ func (r *Runner) stream(ctx context.Context, lm fantasy.LanguageModel, ts []fant
 			if proto == "anthropic" {
 				in.Messages = markAnthropicPromptCache(in.Messages)
 			}
-			revisions.Set(in.Messages)
 			mu.Unlock()
 			if summaryToEmit != nil {
 				emit(*summaryToEmit)

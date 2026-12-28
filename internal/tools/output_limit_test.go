@@ -74,7 +74,7 @@ func TestReadExplicitRangeRespectsLineAndByteCaps(t *testing.T) {
 	read := toolByName(t, set, session.Request{CWD: root}, "read")
 
 	result, err := read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"lines.txt","start":100,"end":2500}`})
-	if err != nil || result.IsError || !strings.Contains(result.Content, "2099:line\n[output truncated; showing lines 100-2099 of 2500 (2000-line limit); continue with start=2100]") || strings.Contains(result.Content, "2100:line") {
+	if err != nil || result.IsError || !strings.Contains(result.Content, "line\n[output truncated; showing lines 100-2099 of 2500 (2000-line limit); continue with start=2100]") || strings.Contains(result.Content, "100:line") {
 		t.Fatalf("explicit line cap result=%q err=%v", result.Content, err)
 	}
 

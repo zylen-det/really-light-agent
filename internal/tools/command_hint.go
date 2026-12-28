@@ -3,7 +3,6 @@ package tools
 import (
 	"errors"
 	"os/exec"
-	"path/filepath"
 	"strings"
 )
 
@@ -92,35 +91,6 @@ func invokedSearchTools(command string) (hasRG, hasFD bool) {
 		}
 	})
 	return hasRG, hasFD
-}
-
-// invokesLineSearchTool reports whether command invokes rg, grep/egrep/fgrep,
-// or git grep in command position.
-func invokesLineSearchTool(command string) bool {
-	found := false
-	scanShellWords(command, func(w string, isCmdPos bool, cmdName string) {
-		if found {
-			return
-		}
-		base := filepath.Base(w)
-		if isCmdPos {
-			switch base {
-			case "rg", "grep", "egrep", "fgrep":
-				found = true
-			}
-			return
-		}
-		if filepath.Base(cmdName) == "git" && w == "grep" {
-			found = true
-		}
-		if filepath.Base(cmdName) == "rtk" {
-			switch w {
-			case "rg", "grep", "egrep", "fgrep":
-				found = true
-			}
-		}
-	})
-	return found
 }
 
 func scanShellWords(command string, visit func(word string, isCmdPos bool, cmdName string)) {
