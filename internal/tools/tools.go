@@ -24,6 +24,7 @@ type Set struct {
 	root          string
 	mu            sync.Mutex
 	browsers      map[string]*browserState
+	snapshots     map[string]*snapshotRegistry
 	warned        map[string]map[string]bool
 	eco           *ecosystem.Manager
 	searchAdapter SearchAdapter
@@ -108,7 +109,21 @@ func (s *Set) browserFor(id string) *browserState {
 	return b
 }
 
-// EvictSession closes and removes per-session browser and warning state,
+func (s *Set) snapshotRegistryFor(id string) *snapshotRegistry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.snapshots == nil {
+		s.snapshots = make(map[string]*snapshotRegistry)
+	}
+	reg := s.snapshots[id]
+	if reg == nil {
+		reg = newSnapshotRegistry(maxSessionSnapshotEntries, maxSessionSnapshotBytes)
+		s.snapshots[id] = reg
+	}
+	return reg
+}
+
+// EvictSession closes and removes per-session browser, snapshot, and warning state,
 // and forwards the eviction to the underlying ecosystem manager.
 func (s *Set) EvictSession(sessionID string) {
 	if sessionID == "" {
@@ -117,6 +132,9 @@ func (s *Set) EvictSession(sessionID string) {
 	s.mu.Lock()
 	b := s.browsers[sessionID]
 	delete(s.browsers, sessionID)
+	if s.snapshots != nil {
+		delete(s.snapshots, sessionID)
+	}
 	if s.warned != nil {
 		delete(s.warned, sessionID)
 	}
@@ -136,6 +154,7 @@ func (s *Set) Close() error {
 		bs = append(bs, b)
 	}
 	s.browsers = make(map[string]*browserState)
+	s.snapshots = make(map[string]*snapshotRegistry)
 	s.mu.Unlock()
 	for _, b := range bs {
 		b.close()
@@ -271,6 +290,7 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		}
 		return nil
 	}
+	snapshots := s.snapshotRegistryFor(req.SessionID)
 	read := fantasy.NewAgentTool("read", "Read a UTF-8 file (up to 2000 lines or 50KB); returns [path#revision] and numbered lines. Use start/end or byte_offset/byte_limit to continue.", func(ctx context.Context, in pathInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		p, e := work.path(in.Path)
 		if e != nil && e.Error() != "exit status 1" {
@@ -280,6 +300,8 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		if e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
+		tag := revision(b)
+		snapshots.put(p, tag, string(b))
 		if in.ByteOffset != nil {
 			if *in.ByteOffset < 0 || *in.ByteOffset > int64(len(b)) {
 				return fantasy.NewTextErrorResponse("byte_offset is outside the file"), nil
@@ -296,7 +318,7 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 				end = min(int64(len(b)), *in.ByteOffset+int64(limit))
 			}
 			body := strings.ToValidUTF8(string(b[*in.ByteOffset:end]), "?")
-			out := fmt.Sprintf("[%s#%s] bytes %d-%d of %d\n%s", in.Path, revision(b), *in.ByteOffset, end, len(b), body)
+			out := fmt.Sprintf("[%s#%s] bytes %d-%d of %d\n%s", in.Path, tag, *in.ByteOffset, end, len(b), body)
 			if end < int64(len(b)) {
 				out += fmt.Sprintf("\n[output truncated; continue with byte_offset=%d]", end)
 			}
@@ -319,7 +341,6 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		if end <= 0 || end > len(lines) {
 			end = len(lines)
 		}
-		tag := revision(b)
 		if len(lines) > 0 && in.Revision != "" && in.Revision == tag && req.ReadRevision != nil && req.ReadRevision(in.Path, tag, start, end) {
 			return fantasy.NewTextResponse("unchanged"), nil
 		}
@@ -353,14 +374,19 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		if e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
-		out, smallestStart, diff, errMsg := applyEdits(b, in)
+		out, smallestStart, warning, diff, errMsg := applyEditsWithSnapshots(b, in, p, snapshots)
 		if errMsg != "" {
 			return fantasy.NewTextErrorResponse(errMsg), nil
 		}
 		if e = os.WriteFile(p, out, 0600); e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
-		resp := fmt.Sprintf("edited (start line %d, revision %s)", smallestStart, revision(out))
+		newRev := revision(out)
+		snapshots.put(p, newRev, string(out))
+		resp := fmt.Sprintf("edited (start line %d, revision %s)", smallestStart, newRev)
+		if warning != "" {
+			resp += "\n" + warning
+		}
 		if diff != "" {
 			resp += "\n" + diff
 		}
@@ -421,7 +447,8 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 			return fantasy.NewTextErrorResponse("cannot inspect command output: " + statErr.Error()), nil
 		}
 		out := strings.ToValidUTF8(b.String(), "?")
-		if diskLog.truncated || info.Size() > commandInlineBytes {
+		truncatedOutput := diskLog.truncated || info.Size() > commandInlineBytes
+		if truncatedOutput {
 			root, err := filepath.Abs(work.root)
 			if err != nil {
 				return fantasy.NewTextErrorResponse("cannot resolve workspace: " + err.Error()), nil
@@ -448,6 +475,9 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 				msg += "\n" + hint
 			}
 			return fantasy.NewTextErrorResponse(msg), nil
+		}
+		if !truncatedOutput {
+			out = augmentSearchOutput(work, snapshots, in.Command, out)
 		}
 		if hint != "" {
 			if out != "" && !strings.HasSuffix(out, "\n") {

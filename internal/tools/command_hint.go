@@ -3,6 +3,7 @@ package tools
 import (
 	"errors"
 	"os/exec"
+	"path/filepath"
 	"strings"
 )
 
@@ -73,6 +74,50 @@ func outputHasNotFound(output, name string) bool {
 // lists, and $(...)/`...` substitutions), ignoring quoted arguments, redirect
 // targets, and explicit paths like ./rg.
 func invokedSearchTools(command string) (hasRG, hasFD bool) {
+	scanShellWords(command, func(w string, isCmdPos bool, _ string) {
+		if !isCmdPos {
+			return
+		}
+		switch w {
+		case "rg":
+			hasRG = true
+		case "fd":
+			hasFD = true
+		}
+	})
+	return hasRG, hasFD
+}
+
+// invokesLineSearchTool reports whether command invokes rg, grep/egrep/fgrep,
+// or git grep in command position.
+func invokesLineSearchTool(command string) bool {
+	found := false
+	scanShellWords(command, func(w string, isCmdPos bool, cmdName string) {
+		if found {
+			return
+		}
+		base := filepath.Base(w)
+		if isCmdPos {
+			switch base {
+			case "rg", "grep", "egrep", "fgrep":
+				found = true
+			}
+			return
+		}
+		if filepath.Base(cmdName) == "git" && w == "grep" {
+			found = true
+		}
+		if filepath.Base(cmdName) == "rtk" {
+			switch w {
+			case "rg", "grep", "egrep", "fgrep":
+				found = true
+			}
+		}
+	})
+	return found
+}
+
+func scanShellWords(command string, visit func(word string, isCmdPos bool, cmdName string)) {
 	atCmdStart := true
 	expectRedirect := false
 	inSingle := false
@@ -81,6 +126,7 @@ func invokedSearchTools(command string) (hasRG, hasFD bool) {
 	var word strings.Builder
 	var wordQuoted bool
 	hasWord := false
+	currentCmd := ""
 
 	flushWord := func() {
 		if !hasWord {
@@ -97,6 +143,7 @@ func invokedSearchTools(command string) (hasRG, hasFD bool) {
 			return
 		}
 		if !atCmdStart {
+			visit(w, false, currentCmd)
 			return
 		}
 		if !quoted && isEnvAssignment(w) {
@@ -105,12 +152,8 @@ func invokedSearchTools(command string) (hasRG, hasFD bool) {
 		if !quoted && isShellPrefixKeyword(w) {
 			return
 		}
-		switch w {
-		case "rg":
-			hasRG = true
-		case "fd":
-			hasFD = true
-		}
+		currentCmd = w
+		visit(w, true, currentCmd)
 		atCmdStart = false
 	}
 
@@ -167,15 +210,18 @@ func invokedSearchTools(command string) (hasRG, hasFD bool) {
 			flushWord()
 			expectRedirect = false
 			atCmdStart = true
+			currentCmd = ""
 		case '(':
 			flushWord()
 			parenDoubleStack = append(parenDoubleStack, false)
 			expectRedirect = false
 			atCmdStart = true
+			currentCmd = ""
 		case ')':
 			flushWord()
 			expectRedirect = false
 			atCmdStart = false
+			currentCmd = ""
 			if n := len(parenDoubleStack); n > 0 {
 				inDouble = parenDoubleStack[n-1]
 				parenDoubleStack = parenDoubleStack[:n-1]
@@ -213,6 +259,7 @@ func invokedSearchTools(command string) (hasRG, hasFD bool) {
 				flushWord()
 				parenDoubleStack = append(parenDoubleStack, false)
 				atCmdStart = true
+				currentCmd = ""
 				i++
 				continue
 			}
@@ -224,7 +271,6 @@ func invokedSearchTools(command string) (hasRG, hasFD bool) {
 		}
 	}
 	flushWord()
-	return hasRG, hasFD
 }
 
 func isEnvAssignment(w string) bool {
