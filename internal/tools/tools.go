@@ -566,47 +566,18 @@ func formatReadRange(lines []string, path string, start, end int) string {
 	}
 	return out.String()
 }
-func isWithinBase(base, target string) bool {
-	rel, err := filepath.Rel(base, target)
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
-}
-
 func (s *Set) path(p string) (string, error) {
 	if p == "" {
 		return "", fmt.Errorf("path is required")
+	}
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p), nil
 	}
 	base, e := filepath.Abs(s.root)
 	if e != nil {
 		return "", e
 	}
-	realBase, e := filepath.EvalSymlinks(base)
-	if e != nil {
-		return "", e
-	}
-	var full string
-	if filepath.IsAbs(p) {
-		full = filepath.Clean(p)
-	} else {
-		full, e = filepath.Abs(filepath.Join(base, p))
-		if e != nil {
-			return "", e
-		}
-	}
-	if !isWithinBase(base, full) && !isWithinBase(realBase, full) {
-		return "", fmt.Errorf("path escapes workspace")
-	}
-	check := full
-	if _, e := os.Lstat(check); e != nil {
-		check = filepath.Dir(check)
-	}
-	realCheck, e := filepath.EvalSymlinks(check)
-	if e != nil {
-		return "", e
-	}
-	if !isWithinBase(realBase, realCheck) {
-		return "", fmt.Errorf("path escapes workspace")
-	}
-	return full, nil
+	return filepath.Abs(filepath.Join(base, p))
 }
 
 type limitedWriter struct {

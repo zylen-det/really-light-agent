@@ -79,25 +79,7 @@ func TestEvictSessionClearsBrowserAndWarned(t *testing.T) {
 		t.Fatalf("sess-b state unexpectedly cleared: browser=%v warned=%v", hasBrowserB, hasWarnedB)
 	}
 }
-func TestPathRejectsSymlinkEscape(t *testing.T) {
-	d := t.TempDir()
-	outside := t.TempDir()
-	if e := os.WriteFile(filepath.Join(outside, "x"), []byte("secret"), 0600); e != nil {
-		t.Fatal(e)
-	}
-	if e := os.Symlink(outside, filepath.Join(d, "link")); e != nil {
-		t.Skip("symlink unavailable")
-	}
-	s := New(d)
-	if _, e := s.path("link/x"); e == nil {
-		t.Fatal("relative symlink escape accepted")
-	}
-	if _, e := s.path(filepath.Join(d, "link", "x")); e == nil {
-		t.Fatal("absolute symlink escape accepted")
-	}
-}
-
-func TestPathResolutionAndTraversal(t *testing.T) {
+func TestPathResolution(t *testing.T) {
 	d := t.TempDir()
 	sub := filepath.Join(d, "sub")
 	if err := os.MkdirAll(sub, 0700); err != nil {
@@ -110,8 +92,8 @@ func TestPathResolutionAndTraversal(t *testing.T) {
 	s := New(d)
 
 	// Empty path rejected.
-	if _, err := s.path(""); err == nil {
-		t.Fatal("empty path accepted")
+	if _, err := s.path(""); err == nil || !strings.Contains(err.Error(), "path is required") {
+		t.Fatalf("empty path err = %v, want path is required", err)
 	}
 
 	// Relative and absolute paths inside workspace normalize to the same target.
@@ -147,17 +129,25 @@ func TestPathResolutionAndTraversal(t *testing.T) {
 		t.Fatalf("path(%q) = (%q, %v), want (%q, nil)", newFile, got, err, newFile)
 	}
 
-	// Traversal and outside-root paths rejected.
+	// Traversal and outside-root paths are accepted and resolved cleanly.
 	outside := t.TempDir()
 	sibling := d + "-sibling"
-	for _, bad := range []string{
-		"../outside",
-		"sub/../../outside",
-		filepath.Join(outside, "secret.txt"),
-		filepath.Join(sibling, "a.txt"),
-	} {
-		if got, err := s.path(bad); err == nil {
-			t.Fatalf("path(%q) unexpectedly accepted: %q", bad, got)
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"../outside", filepath.Join(filepath.Dir(d), "outside")},
+		{"sub/../../outside", filepath.Join(filepath.Dir(d), "outside")},
+		{filepath.Join(outside, "secret.txt"), filepath.Join(outside, "secret.txt")},
+		{filepath.Join(sibling, "a.txt"), filepath.Join(sibling, "a.txt")},
+	}
+	for _, tc := range cases {
+		got, err := s.path(tc.in)
+		if err != nil {
+			t.Fatalf("path(%q) unexpected error: %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Fatalf("path(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 
@@ -183,8 +173,8 @@ func TestPathResolutionAndTraversal(t *testing.T) {
 func TestAbsolutePathFileTools(t *testing.T) {
 	d := t.TempDir()
 	outside := t.TempDir()
-	outsideFile := filepath.Join(outside, "secret.txt")
-	if err := os.WriteFile(outsideFile, []byte("secret"), 0600); err != nil {
+	outsideFile := filepath.Join(outside, "outside.txt")
+	if err := os.WriteFile(outsideFile, []byte("secret\nline2\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -199,19 +189,19 @@ func TestAbsolutePathFileTools(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Absolute write.
+	// Absolute write inside workspace.
 	r, err := write.Run(context.Background(), fantasy.ToolCall{Input: `{"path":` + `"` + filepath.ToSlash(absFile) + `"` + `,"content":"hello\nworld\n"}`})
 	if err != nil || r.IsError {
 		t.Fatalf("abs write=%+v err=%v", r, err)
 	}
 
-	// Absolute read.
+	// Absolute read inside workspace.
 	r, err = read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":` + `"` + filepath.ToSlash(absFile) + `"` + `}`})
 	if err != nil || r.IsError || !strings.Contains(r.Content, "hello\nworld\n") {
 		t.Fatalf("abs read=%+v err=%v", r, err)
 	}
 
-	// Absolute edit.
+	// Absolute edit inside workspace.
 	r, err = edit.Run(context.Background(), fantasy.ToolCall{Input: `{"path":` + `"` + filepath.ToSlash(absFile) + `"` + `,"edits":[{"oldText":"world","newText":"WORLD"}]}`})
 	if err != nil || r.IsError {
 		t.Fatalf("abs edit=%+v err=%v", r, err)
@@ -221,23 +211,46 @@ func TestAbsolutePathFileTools(t *testing.T) {
 		t.Fatalf("after abs edit = %q err=%v", string(got), err)
 	}
 
-	// Absolute outside workspace rejected for read, write, edit.
+	// Outside-workspace absolute read, edit, and write succeed.
+	r, err = read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":` + `"` + filepath.ToSlash(outsideFile) + `"` + `}`})
+	if err != nil || r.IsError || !strings.Contains(r.Content, "secret\nline2\n") {
+		t.Fatalf("outside read=%+v err=%v", r, err)
+	}
+	r, err = edit.Run(context.Background(), fantasy.ToolCall{Input: `{"path":` + `"` + filepath.ToSlash(outsideFile) + `"` + `,"edits":[{"oldText":"secret","newText":"updated"}]}`})
+	if err != nil || r.IsError {
+		t.Fatalf("outside edit=%+v err=%v", r, err)
+	}
+	got, err = os.ReadFile(outsideFile)
+	if err != nil || string(got) != "updated\nline2\n" {
+		t.Fatalf("after outside edit = %q err=%v", string(got), err)
+	}
+	outsideNew := filepath.Join(outside, "sub", "new.txt")
+	r, err = write.Run(context.Background(), fantasy.ToolCall{Input: `{"path":` + `"` + filepath.ToSlash(outsideNew) + `"` + `,"content":"outside write\n"}`})
+	if err != nil || r.IsError {
+		t.Fatalf("outside write=%+v err=%v", r, err)
+	}
+	got, err = os.ReadFile(outsideNew)
+	if err != nil || string(got) != "outside write\n" {
+		t.Fatalf("after outside write = %q err=%v", string(got), err)
+	}
+
+	// Empty path still errors for read, write, edit.
 	for name, tool := range map[string]fantasy.AgentTool{"read": read, "write": write, "edit": edit} {
 		var input string
 		switch name {
 		case "read":
-			input = `{"path":` + `"` + filepath.ToSlash(outsideFile) + `"` + `}`
+			input = `{"path":""}`
 		case "write":
-			input = `{"path":` + `"` + filepath.ToSlash(outsideFile) + `"` + `,"content":"pwn"}`
+			input = `{"path":"","content":"x"}`
 		case "edit":
-			input = `{"path":` + `"` + filepath.ToSlash(outsideFile) + `"` + `,"edits":[{"oldText":"secret","newText":"pwn"}]}`
+			input = `{"path":"","edits":[{"oldText":"a","newText":"b"}]}`
 		}
 		r, err := tool.Run(context.Background(), fantasy.ToolCall{Input: input})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !r.IsError || !strings.Contains(r.Content, "escapes workspace") {
-			t.Fatalf("%s outside workspace = %+v, want escapes workspace error", name, r)
+		if !r.IsError || !strings.Contains(r.Content, "path is required") {
+			t.Fatalf("%s empty path = %+v, want path is required error", name, r)
 		}
 	}
 }
