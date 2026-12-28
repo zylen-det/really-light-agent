@@ -169,3 +169,96 @@ func TestCommandPresentSearchToolNoHint(t *testing.T) {
 		t.Fatalf("unexpected hint when rg is installed: %q", res.Content)
 	}
 }
+
+func TestCommandMissingSearchToolHintsWithPreHookRewrite(t *testing.T) {
+	t.Run("builtin_rtk_rewrite_rg_missing", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("hello\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		binDir := restrictedPathDir(t)
+		// Symlink real rtk if available, otherwise use a mock rtk binary that mimics
+		// `rtk rewrite` + `rtk rg` exit 1 "No such file or directory".
+		if realRTK, err := exec.LookPath("rtk"); err == nil {
+			if err := os.Symlink(realRTK, filepath.Join(binDir, "rtk")); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			mockRTK := `#!/bin/sh
+if [ "$1" = "rewrite" ]; then
+  printf 'rtk %s\n' "$2"
+  exit 0
+fi
+echo "rtk: search failed: Failed to execute command: No such file or directory (os error 2)" >&2
+exit 1
+`
+			if err := os.WriteFile(filepath.Join(binDir, "rtk"), []byte(mockRTK), 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("PATH", binDir)
+		t.Setenv("RTK_DISABLED", "")
+
+		res := runCommandTool(t, root, "rg hello .")
+		if !res.IsError {
+			t.Fatalf("expected error response, got %q", res.Content)
+		}
+		if !strings.Contains(res.Content, "grep -RIn --exclude-dir=.git") {
+			t.Fatalf("expected rg fallback hint after rtk rewrite, got %q", res.Content)
+		}
+	})
+
+	t.Run("external_hook_rewrite_fd_missing", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("hello\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		binDir := restrictedPathDir(t)
+		wrapper := filepath.Join(binDir, "fdwrap")
+		if err := os.WriteFile(wrapper, []byte("#!/bin/sh\necho 'wrapper: exec failed' >&2\nexit 1\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		hookScript := filepath.Join(root, "rewrite.sh")
+		if err := os.WriteFile(hookScript, []byte("#!/bin/sh\ncat >/dev/null\nprintf '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"command\":\"fdwrap a.txt\"}}}'\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "hooks.json"), []byte(`{"hooks":{"PreToolUse":[{"matcher":"^command$","command":"`+hookScript+`"}]}}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir)
+		t.Setenv("RTK_DISABLED", "1")
+
+		res := runCommandTool(t, root, "fd a.txt")
+		if !res.IsError {
+			t.Fatalf("expected error response, got %q", res.Content)
+		}
+		if !strings.Contains(res.Content, "find . -path ./.git -prune -o -name") {
+			t.Fatalf("expected fd fallback hint after external hook rewrite, got %q", res.Content)
+		}
+	})
+
+	t.Run("rtk_rewrite_rg_present_no_hint", func(t *testing.T) {
+		if _, err := exec.LookPath("rg"); err != nil {
+			t.Skip("rg not installed in PATH")
+		}
+		if _, err := exec.LookPath("rtk"); err != nil {
+			t.Skip("rtk not installed in PATH")
+		}
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("hello\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("RTK_DISABLED", "")
+
+		// Exit 0 (match found) -> no hint.
+		resOK := runCommandTool(t, root, "rg hello .")
+		if resOK.IsError || strings.Contains(resOK.Content, "[hint:") {
+			t.Fatalf("unexpected error or hint on exit 0: %+v", resOK)
+		}
+		// Exit 1 (no matches) -> no hint because rg is present.
+		resMiss := runCommandTool(t, root, "rg definitely_missing_pattern_xyz .")
+		if strings.Contains(resMiss.Content, "[hint:") {
+			t.Fatalf("unexpected hint when rg is present: %+v", resMiss)
+		}
+	})
+}

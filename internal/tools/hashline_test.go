@@ -342,11 +342,10 @@ func TestSearchAugmentationBoundsAndShapes(t *testing.T) {
 		t.Fatalf("tagged %d files, want 20:\n%s", tagCount, revSection)
 	}
 
-	// Non-line shapes (grep -c, grep -l, single-file grep without -H) must NOT be augmented.
+	// Non-line shapes (grep -c, grep -l) must NOT be augmented.
 	for _, cmd := range []string{
 		"grep -Rc NEEDLE f01.txt f02.txt",
 		"grep -Rl NEEDLE .",
-		"grep -n NEEDLE f01.txt",
 	} {
 		r, err := cmdTool.Run(context.Background(), fantasy.ToolCall{Input: fmt.Sprintf(`{"command":%q}`, cmd)})
 		if err != nil || r.IsError {
@@ -357,15 +356,31 @@ func TestSearchAugmentationBoundsAndShapes(t *testing.T) {
 		}
 	}
 
-	// Test rg when available too.
+	// Single-file line search (grep -n, rg -n) MUST attach [path#revision] and register snapshot.
+	wantRev01 := revision([]byte("NEEDLE 1\n"))
+	rSingle, err := cmdTool.Run(context.Background(), fantasy.ToolCall{Input: `{"command":"grep -n NEEDLE f01.txt"}`})
+	if err != nil || rSingle.IsError {
+		t.Fatalf("single-file grep failed: %+v err=%v", rSingle, err)
+	}
+	if !strings.Contains(rSingle.Content, "[f01.txt#"+wantRev01+"]") {
+		t.Fatalf("single-file grep missing revision tag:\n%s", rSingle.Content)
+	}
+
+	// Test rg when available too (both multi-file and single-file).
 	if _, err := exec.LookPath("rg"); err == nil {
 		r, err := cmdTool.Run(context.Background(), fantasy.ToolCall{Input: `{"command":"rg NEEDLE f01.txt f02.txt"}`})
 		if err != nil || r.IsError {
 			t.Fatalf("rg failed: %+v err=%v", r, err)
 		}
-		wantRev := revision([]byte("NEEDLE 1\n"))
-		if !strings.Contains(r.Content, "[f01.txt#"+wantRev+"]") {
+		if !strings.Contains(r.Content, "[f01.txt#"+wantRev01+"]") {
 			t.Fatalf("rg missing revision tag for f01.txt:\n%s", r.Content)
+		}
+		r1, err := cmdTool.Run(context.Background(), fantasy.ToolCall{Input: `{"command":"rg -n NEEDLE f01.txt"}`})
+		if err != nil || r1.IsError {
+			t.Fatalf("single-file rg failed: %+v err=%v", r1, err)
+		}
+		if !strings.Contains(r1.Content, "[f01.txt#"+wantRev01+"]") {
+			t.Fatalf("single-file rg missing revision tag for f01.txt:\n%s", r1.Content)
 		}
 	}
 
@@ -392,5 +407,40 @@ func TestSearchAugmentationBoundsAndShapes(t *testing.T) {
 	})
 	if err != nil || edRes.IsError {
 		t.Fatalf("edit after search failed: %+v err=%v", edRes, err)
+	}
+}
+
+func TestSingleFileSearchRevisionAndEdit(t *testing.T) {
+	d := t.TempDir()
+	content := "alpha\nbeta needle\ngamma\n"
+	if err := os.WriteFile(filepath.Join(d, "single.py"), []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	wantRev := revision([]byte(content))
+
+	s := New(d)
+	defer s.Close()
+	req := session.Request{SessionID: "single-file-search", CWD: d, Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}
+	cmdTool := toolByName(t, s, req, "command")
+	editTool := toolByName(t, s, req, "edit")
+
+	searchCmd := "grep -n needle single.py"
+	if _, err := exec.LookPath("rg"); err == nil {
+		searchCmd = "rg -n needle single.py"
+	}
+	res, err := cmdTool.Run(context.Background(), fantasy.ToolCall{Input: fmt.Sprintf(`{"command":%q}`, searchCmd)})
+	if err != nil || res.IsError {
+		t.Fatalf("single-file search failed: %+v err=%v", res, err)
+	}
+	if !strings.Contains(res.Content, "[single.py#"+wantRev+"]") {
+		t.Fatalf("missing [single.py#%s] in:\n%s", wantRev, res.Content)
+	}
+
+	// Edit directly from the single-file search revision without calling read.
+	edRes, err := editTool.Run(context.Background(), fantasy.ToolCall{
+		Input: fmt.Sprintf(`{"path":"single.py","revision":%q,"edits":[{"start":2,"content":"beta updated"}]}`, wantRev),
+	})
+	if err != nil || edRes.IsError {
+		t.Fatalf("edit from single-file search revision failed: %+v err=%v", edRes, err)
 	}
 }

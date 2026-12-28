@@ -7,10 +7,16 @@ import (
 	"strings"
 )
 
-// missingSearchToolHint returns an additive hint when the command invokes rg
-// and/or fd in command position and that binary is missing in the environment.
-func missingSearchToolHint(command, output string, runErr error) string {
+// missingSearchToolHint returns an additive hint when either the executed or
+// pre-rewrite command invokes rg and/or fd in command position and that binary
+// is missing in the environment.
+func missingSearchToolHint(command, origCommand, output string, runErr error) string {
 	usedRG, usedFD := invokedSearchTools(command)
+	if origCommand != "" {
+		origRG, origFD := invokedSearchTools(origCommand)
+		usedRG = usedRG || origRG
+		usedFD = usedFD || origFD
+	}
 	if !usedRG && !usedFD {
 		return ""
 	}
@@ -45,7 +51,7 @@ func isSearchToolMissing(name, output string, exitCode int) bool {
 	if outputHasNotFound(output, name) {
 		return true
 	}
-	if exitCode != 127 {
+	if exitCode == 0 {
 		return false
 	}
 	_, err := exec.LookPath(name)

@@ -468,7 +468,8 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		} else {
 			_ = os.Remove(artifact.Name())
 		}
-		hint := missingSearchToolHint(in.Command, out, runErr)
+		origCmd := originalCommand(ctx)
+		hint := missingSearchToolHint(in.Command, origCmd, out, runErr)
 		if runErr != nil {
 			msg := out + "\n" + runErr.Error()
 			if hint != "" {
@@ -477,7 +478,7 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 			return fantasy.NewTextErrorResponse(msg), nil
 		}
 		if !truncatedOutput {
-			out = augmentSearchOutput(work, snapshots, in.Command, out)
+			out = augmentSearchOutput(work, snapshots, in.Command, origCmd, out)
 		}
 		if hint != "" {
 			if out != "" && !strings.HasSuffix(out, "\n") {

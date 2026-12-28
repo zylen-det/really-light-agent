@@ -59,6 +59,21 @@ type extensionInfo struct {
 }
 
 type permissionNoteKey struct{}
+type originalCommandKey struct{}
+
+// WithOriginalCommand attaches the pre-rewrite command string to ctx.
+// If ctx already carries an original command from an earlier hook, it is preserved.
+func WithOriginalCommand(ctx context.Context, cmd string) context.Context {
+	if cmd == "" || originalCommand(ctx) != "" {
+		return ctx
+	}
+	return context.WithValue(ctx, originalCommandKey{}, cmd)
+}
+
+func originalCommand(ctx context.Context) string {
+	v, _ := ctx.Value(originalCommandKey{}).(string)
+	return v
+}
 
 // WithPermissionNote attaches an extra note to ctx for tools that present an
 // authorization prompt (for example, recording an RTK-rewritten command).
@@ -336,6 +351,7 @@ func newCommandPreToolHook(entry HookEntry, isEnabled func() bool) (PreToolHook,
 		}
 		call.Input = string(encoded)
 		if newCmd, _ := merged["command"].(string); origCmd != "" && newCmd != "" && newCmd != origCmd {
+			ctx = WithOriginalCommand(ctx, origCmd)
 			ctx = WithPermissionNote(ctx, "Original: "+origCmd+"\nHook rewrote: "+newCmd)
 		}
 		return ctx, nil
@@ -446,6 +462,7 @@ func (h *hookedTool) RunPre(ctx context.Context, call fantasy.ToolCall) (context
 	if call.Name == "" {
 		call.Name = h.inner.Info().Name
 	}
+	origInput := call.Input
 	for _, fn := range h.pre {
 		nextCtx, err := fn(ctx, h.req, &call)
 		if err != nil {
@@ -456,7 +473,25 @@ func (h *hookedTool) RunPre(ctx context.Context, call fantasy.ToolCall) (context
 			ctx = nextCtx
 		}
 	}
+	if call.Input != origInput && originalCommand(ctx) == "" {
+		if origCmd := extractCommandField(origInput); origCmd != "" && origCmd != extractCommandField(call.Input) {
+			ctx = WithOriginalCommand(ctx, origCmd)
+		}
+	}
 	return ctx, call, nil
+}
+
+func extractCommandField(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	var obj struct {
+		Command string `json:"command"`
+	}
+	if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+		return ""
+	}
+	return obj.Command
 }
 
 // RunInnerAndPost executes the underlying tool and post-tool hooks.
