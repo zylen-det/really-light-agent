@@ -698,3 +698,143 @@ func TestBinaryCommandOutputCapE2E(t *testing.T) {
 		t.Fatalf("command log size=%d exceeds 1 MiB cap", info.Size())
 	}
 }
+
+func TestBinaryCommandMissingSearchToolHintE2E(t *testing.T) {
+	bin := buildRLABinary(t)
+
+	runCase := func(t *testing.T, customPath string, cmdArg string) string {
+		t.Helper()
+		var mu sync.Mutex
+		var requests [][]byte
+		step := 0
+		llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/models":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":[{"id":"test-model"}]}`))
+			case "/v1/chat/completions":
+				body, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				requests = append(requests, body)
+				step++
+				curStep := step
+				mu.Unlock()
+
+				w.Header().Set("Content-Type", "text/event-stream")
+				if curStep == 1 {
+					toolInput, _ := json.Marshal(map[string]any{"command": cmdArg})
+					fmt.Fprintf(w, "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"command\",\"arguments\":%q}}]},\"finish_reason\":null}]}\n\n", string(toolInput))
+					fmt.Fprint(w, "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n")
+					fmt.Fprint(w, "data: [DONE]\n\n")
+					return
+				}
+				fmt.Fprint(w, "data: {\"id\":\"2\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done-ok\"},\"finish_reason\":null}]}\n\n")
+				fmt.Fprint(w, "data: {\"id\":\"2\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13}}\n\n")
+				fmt.Fprint(w, "data: [DONE]\n\n")
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer llm.Close()
+
+		stateDir := t.TempDir()
+		workDir := t.TempDir()
+		urlFile := filepath.Join(t.TempDir(), "daemon.url")
+		token := "e2e-hint-token"
+		provJSON := fmt.Sprintf(`{"local":{"id":"local","name":"local","protocol":"openai-compatible","base_url":%q,"connected":true,"models":[{"id":"test-model"}]}}`, llm.URL+"/v1")
+		if err := os.WriteFile(filepath.Join(stateDir, "providers.json"), []byte(provJSON), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		daemonCmd := exec.CommandContext(ctx, bin,
+			"--state", stateDir,
+			"--serve", "127.0.0.1:0",
+			"--url-file", urlFile,
+			"--token", token,
+		)
+		if customPath != "" {
+			var env []string
+			for _, kv := range os.Environ() {
+				if !strings.HasPrefix(kv, "PATH=") {
+					env = append(env, kv)
+				}
+			}
+			daemonCmd.Env = append(env, "PATH="+customPath)
+		}
+		daemonOut, err := daemonCmd.StderrPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := daemonCmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = daemonCmd.Process.Kill()
+			_ = daemonCmd.Wait()
+		}()
+		go func() { _, _ = io.Copy(io.Discard, daemonOut) }()
+
+		var daemonURL string
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if b, err := os.ReadFile(urlFile); err == nil && strings.TrimSpace(string(b)) != "" {
+				daemonURL = strings.TrimSpace(string(b))
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if daemonURL == "" {
+			t.Fatal("daemon did not write url-file in time")
+		}
+
+		run := exec.CommandContext(ctx, bin,
+			"--connect", daemonURL,
+			"--token", token,
+			"--model", "local/test-model",
+			"--json",
+			"run search",
+		)
+		run.Dir = workDir
+		out, err := run.CombinedOutput()
+		if err != nil {
+			t.Fatalf("rla run failed: %v\n%s", err, out)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(requests) < 2 {
+			t.Fatalf("expected >= 2 LLM requests, got %d", len(requests))
+		}
+		return string(requests[1])
+	}
+
+	t.Run("missing_rg_and_fd_emits_hint", func(t *testing.T) {
+		restricted := t.TempDir()
+		for _, name := range []string{"sh", "head", "echo", "grep"} {
+			src, err := exec.LookPath(name)
+			if err != nil {
+				t.Fatalf("LookPath(%q): %v", name, err)
+			}
+			if err := os.Symlink(src, filepath.Join(restricted, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		secondReq := runCase(t, restricted, "rg hello .; fd bar")
+		if !strings.Contains(secondReq, "grep -RIn --exclude-dir=.git") ||
+			!strings.Contains(secondReq, "find . -path ./.git -prune -o -name") {
+			t.Fatalf("expected fallback hint in tool result sent to model, got: %.600s", secondReq)
+		}
+	})
+
+	t.Run("present_rg_no_hint", func(t *testing.T) {
+		if _, err := exec.LookPath("rg"); err != nil {
+			t.Skip("rg not installed in PATH")
+		}
+		secondReq := runCase(t, "", "rg definitely_missing_pattern_xyz .")
+		if strings.Contains(secondReq, "[hint:") {
+			t.Fatalf("unexpected fallback hint when rg is present: %.600s", secondReq)
+		}
+	})
+}

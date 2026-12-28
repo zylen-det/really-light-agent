@@ -441,8 +441,19 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		} else {
 			_ = os.Remove(artifact.Name())
 		}
+		hint := missingSearchToolHint(in.Command, out, runErr)
 		if runErr != nil {
-			return fantasy.NewTextErrorResponse(out + "\n" + runErr.Error()), nil
+			msg := out + "\n" + runErr.Error()
+			if hint != "" {
+				msg += "\n" + hint
+			}
+			return fantasy.NewTextErrorResponse(msg), nil
+		}
+		if hint != "" {
+			if out != "" && !strings.HasSuffix(out, "\n") {
+				out += "\n"
+			}
+			out += hint
 		}
 		return fantasy.NewTextResponse(out), nil
 	})
