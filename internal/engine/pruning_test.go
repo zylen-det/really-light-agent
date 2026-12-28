@@ -408,7 +408,7 @@ func TestSupersededPruningE2ECacheMetrics(t *testing.T) {
 			{toolName: "read", toolArgs: func(_, _ string) string { return `{"path":"a.go"}` }},
 			{toolName: "read", toolArgs: func(_, _ string) string { return `{"path":"b.go"}` }},
 			{toolName: "edit", toolArgs: func(revA, _ string) string {
-				return fmt.Sprintf(`{"path":"a.go","revision":%q,"start":1,"end":1,"content":"func alpha001() int { return 999 // edited }"}`, revA)
+				return fmt.Sprintf(`{"path":"a.go","revision":%q,"edits":[{"start":1,"end":1,"content":"func alpha001() int { return 999 // edited }"}]}`, revA)
 			}},
 			{toolName: "read", toolArgs: func(_, _ string) string { return `{"path":"a.go"}` }},
 			// Verify b.go was NOT pruned so revision check returns "unchanged"
@@ -417,7 +417,7 @@ func TestSupersededPruningE2ECacheMetrics(t *testing.T) {
 			}},
 			// Edit a.go again and re-read a.go to trigger a second superseded chain
 			{toolName: "edit", toolArgs: func(revA, _ string) string {
-				return fmt.Sprintf(`{"path":"a.go","revision":%q,"start":2,"end":2,"content":"func alpha002() int { return 888 // edited }"}`, revA)
+				return fmt.Sprintf(`{"path":"a.go","revision":%q,"edits":[{"start":2,"end":2,"content":"func alpha002() int { return 888 // edited }"}]}`, revA)
 			}},
 			{toolName: "read", toolArgs: func(_, _ string) string { return `{"path":"a.go"}` }},
 		},
@@ -557,7 +557,7 @@ func TestSupersededPruningAdaptsToCacheMissE2E(t *testing.T) {
 		script: []cacheSimStep{
 			{toolName: "read", toolArgs: func(_, _ string) string { return `{"path":"a.go"}` }},
 			{toolName: "edit", toolArgs: func(revA, _ string) string {
-				return fmt.Sprintf(`{"path":"a.go","revision":%q,"start":1,"end":1,"content":"func alpha001() int { return 999 // edited }"}`, revA)
+				return fmt.Sprintf(`{"path":"a.go","revision":%q,"edits":[{"start":1,"end":1,"content":"func alpha001() int { return 999 // edited }"}]}`, revA)
 			}},
 			{toolName: "read", toolArgs: func(_, _ string) string { return `{"path":"a.go"}` }},
 		},

@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	editToolDescription = `Edit lines using revision from [path#revision] + 1-based lines. Batch changes in one call: edits=[{start,end?,content}] (no end=1 line, content="" deletes) or single start/end/content. Returns diff + new revision.`
+	editToolDescription = `Edit file lines using revision from [path#revision]. Pass all changes in edits:[{start,end?,content}] (1-based; omit end for 1 line, content="" deletes). Returns diff + new revision.`
 	diffContextLines    = 2
 	maxHunkMergeGap     = 4
 	maxEditDiffBytes    = 4096
@@ -17,18 +17,15 @@ const (
 )
 
 type lineEdit struct {
-	Start   int     `json:"start"`
-	End     int     `json:"end,omitempty"`
-	Content *string `json:"content"`
+	Start   int     `json:"start" description:"1-based start line in revision."`
+	End     int     `json:"end,omitempty" description:"1-based inclusive end line (omit for single line)."`
+	Content *string `json:"content" description:"Replacement text (empty string deletes lines)."`
 }
 
 type editInput struct {
 	Path     string     `json:"path"`
 	Revision string     `json:"revision"`
-	Start    int        `json:"start,omitempty"`
-	End      int        `json:"end,omitempty"`
-	Content  *string    `json:"content,omitempty"`
-	Edits    []lineEdit `json:"edits,omitempty"`
+	Edits    []lineEdit `json:"edits" description:"Non-overlapping line edits against the same revision; merge nearby changes into one entry and don't span large unchanged regions to connect distant ones."`
 }
 
 type normalizedEdit struct {
@@ -42,24 +39,15 @@ func applyEdits(b []byte, in editInput) (out []byte, smallestStart int, diff str
 		return nil, 0, "", "revision is required; pass the hash from [path#revision]"
 	}
 	if in.Revision != revision(b) {
-		return nil, 0, "", "stale file revision; reread before editing"
+		return nil, 0, "", "stale file revision; use the new revision from the previous edit or reread before editing"
 	}
-
-	hasSingle := in.Start != 0 || in.End != 0 || in.Content != nil
-	if len(in.Edits) > 0 && hasSingle {
-		return nil, 0, "", "cannot specify both edits and top-level start/end/content; use one form"
-	}
-	raw := in.Edits
-	if len(raw) == 0 && hasSingle {
-		raw = []lineEdit{{Start: in.Start, End: in.End, Content: in.Content}}
-	}
-	if len(raw) == 0 {
-		return nil, 0, "", "at least one edit is required"
+	if len(in.Edits) == 0 {
+		return nil, 0, "", "edits array is required (use a 1-element array for a single change)"
 	}
 
 	lines := strings.Split(string(b), "\n")
-	norm := make([]normalizedEdit, 0, len(raw))
-	for _, ed := range raw {
+	norm := make([]normalizedEdit, 0, len(in.Edits))
+	for _, ed := range in.Edits {
 		if ed.Start < 1 {
 			return nil, 0, "", "start line (>= 1) is required"
 		}

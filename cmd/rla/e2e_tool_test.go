@@ -966,7 +966,7 @@ func TestReadLargeChunkTruncationAndContinuationE2E(t *testing.T) {
 				t.Fatalf("big.txt second chunk unexpected: tail=%q", big2[max(0, len(big2)-200):])
 			}
 			// 4) Edit line 2499 using whole-file revision from the first truncated read.
-			fmt.Fprintf(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"edit\",\"args\":{\"path\":\"big.txt\",\"revision\":%q,\"start\":2499,\"content\":\"edited-2499\"}}}]},\"finishReason\":\"STOP\"}]}\n\n", firstRev)
+			fmt.Fprintf(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"edit\",\"args\":{\"path\":\"big.txt\",\"revision\":%q,\"edits\":[{\"start\":2499,\"content\":\"edited-2499\"}]}}}]},\"finishReason\":\"STOP\"}]}\n\n", firstRev)
 		case 5:
 			editOut := extractToolResult(string(body), "edited (start line 2499")
 			if !strings.Contains(editOut, "edited (start line 2499") {

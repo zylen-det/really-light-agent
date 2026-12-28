@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -101,7 +102,7 @@ func TestEditRejectsStaleRevision(t *testing.T) {
 		t.Fatal(e)
 	}
 	edit := toolByName(t, s, req, "edit")
-	r, e = edit.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.txt","revision":"` + rev + `","start":1,"content":"x"}`})
+	r, e = edit.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.txt","revision":"` + rev + `","edits":[{"start":1,"content":"x"}]}`})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -177,8 +178,19 @@ func TestEditWithFileRevisionAndLineNumbers(t *testing.T) {
 		t.Fatalf("unexpected read output: %q", r.Content)
 	}
 
-	// Single-line edit using file revision + start line.
-	r, e = edit.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.txt","revision":"` + rev1 + `","start":2,"content":"BETA"}`})
+	// Verify schema requires edits array and has no top-level single-edit fields.
+	info := edit.Info()
+	if !slices.Contains(info.Required, "edits") {
+		t.Fatalf("edit schema Required = %v, want edits", info.Required)
+	}
+	for _, legacy := range []string{"start", "end", "content"} {
+		if _, ok := info.Parameters[legacy]; ok {
+			t.Fatalf("edit schema Parameters unexpectedly contains %q", legacy)
+		}
+	}
+
+	// Single-line edit using 1-element edits array + file revision.
+	r, e = edit.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.txt","revision":"` + rev1 + `","edits":[{"start":2,"content":"BETA"}]}`})
 	if e != nil || r.IsError || !strings.Contains(r.Content, "revision ") {
 		t.Fatalf("edit=%+v err=%v", r, e)
 	}
@@ -188,14 +200,14 @@ func TestEditWithFileRevisionAndLineNumbers(t *testing.T) {
 	}
 
 	// Reusing old revision must be rejected as stale.
-	r, e = edit.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.txt","revision":"` + rev1 + `","start":2,"content":"FAIL"}`})
+	r, e = edit.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.txt","revision":"` + rev1 + `","edits":[{"start":2,"content":"FAIL"}]}`})
 	if e != nil || !r.IsError || !strings.Contains(r.Content, "stale file revision") {
 		t.Fatalf("expected stale revision error, got %+v err=%v", r, e)
 	}
 
 	// Multi-line range delete using new revision.
 	rev2 := revision(got)
-	r, e = edit.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.txt","revision":"` + rev2 + `","start":1,"end":2,"content":""}`})
+	r, e = edit.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.txt","revision":"` + rev2 + `","edits":[{"start":1,"end":2,"content":""}]}`})
 	if e != nil || r.IsError {
 		t.Fatalf("delete edit=%+v err=%v", r, e)
 	}
@@ -267,11 +279,12 @@ func TestEditValidationAtomicity(t *testing.T) {
 	}{
 		{"overlap", `{"path":"a.txt","revision":"` + rev + `","edits":[{"start":1,"end":2,"content":"A"},{"start":2,"end":3,"content":"B"}]}`, "overlap"},
 		{"out_of_bounds_with_valid", `{"path":"a.txt","revision":"` + rev + `","edits":[{"start":1,"content":"A"},{"start":10,"content":"B"}]}`, "out of bounds"},
-		{"both_forms", `{"path":"a.txt","revision":"` + rev + `","start":1,"content":"A","edits":[{"start":2,"content":"B"}]}`, "both"},
-		{"missing_revision", `{"path":"a.txt","start":1,"content":"A"}`, "[path#revision]"},
-		{"old_new_only", `{"path":"a.txt","revision":"` + rev + `","old":"one","new":"ONE"}`, "at least one edit"},
+		{"missing_edits", `{"path":"a.txt","revision":"` + rev + `"}`, "edits array is required"},
+		{"empty_edits", `{"path":"a.txt","revision":"` + rev + `","edits":[]}`, "edits array is required"},
+		{"missing_revision", `{"path":"a.txt","edits":[{"start":1,"content":"A"}]}`, "[path#revision]"},
+		{"old_new_only", `{"path":"a.txt","revision":"` + rev + `","old":"one","new":"ONE"}`, "edits array is required"},
 		{"missing_content", `{"path":"a.txt","revision":"` + rev + `","edits":[{"start":1}]}`, "content"},
-		{"end_before_start", `{"path":"a.txt","revision":"` + rev + `","start":3,"end":1,"content":"A"}`, "end < start"},
+		{"end_before_start", `{"path":"a.txt","revision":"` + rev + `","edits":[{"start":3,"end":1,"content":"A"}]}`, "end < start"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -316,7 +329,7 @@ func TestEditDiffTruncation(t *testing.T) {
 			rev := revision([]byte(orig))
 
 			r, e := edit.Run(context.Background(), fantasy.ToolCall{
-				Input: `{"path":"a.txt","revision":"` + rev + `","start":1,"content":` + strconv.Quote(tc.content) + `}`,
+				Input: `{"path":"a.txt","revision":"` + rev + `","edits":[{"start":1,"content":` + strconv.Quote(tc.content) + `}]}`,
 			})
 			if e != nil || r.IsError {
 				t.Fatalf("edit=%+v err=%v", r, e)

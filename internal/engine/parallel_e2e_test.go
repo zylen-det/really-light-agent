@@ -115,8 +115,8 @@ func TestParallelE2E_SameFileEditOrderAndDependentRevision(t *testing.T) {
 		steps: func(step int, call fantasy.Call) []fantasy.StreamPart {
 			if step == 0 {
 				return []fantasy.StreamPart{
-					{Type: fantasy.StreamPartTypeToolCall, ID: "e1", ToolCallName: "edit", ToolCallInput: fmt.Sprintf(`{"path":"a.txt","revision":%q,"start":1,"end":1,"content":"ALPHA"}`, rev0)},
-					{Type: fantasy.StreamPartTypeToolCall, ID: "e2", ToolCallName: "edit", ToolCallInput: fmt.Sprintf(`{"path":"a.txt","revision":%q,"start":2,"end":2,"content":"BETA"}`, rev0)},
+					{Type: fantasy.StreamPartTypeToolCall, ID: "e1", ToolCallName: "edit", ToolCallInput: fmt.Sprintf(`{"path":"a.txt","revision":%q,"edits":[{"start":1,"end":1,"content":"ALPHA"}]}`, rev0)},
+					{Type: fantasy.StreamPartTypeToolCall, ID: "e2", ToolCallName: "edit", ToolCallInput: fmt.Sprintf(`{"path":"a.txt","revision":%q,"edits":[{"start":2,"end":2,"content":"BETA"}]}`, rev0)},
 					{Type: fantasy.StreamPartTypeToolCall, ID: "w1", ToolCallName: "write", ToolCallInput: `{"path":"b.txt","content":"first"}`},
 					{Type: fantasy.StreamPartTypeToolCall, ID: "w2", ToolCallName: "write", ToolCallInput: `{"path":"b.txt","content":"second"}`},
 					{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls},
@@ -254,8 +254,8 @@ func TestParallelE2E_ReadAndDifferentFileEditBarrier(t *testing.T) {
 			steps: func(step int, _ fantasy.Call) []fantasy.StreamPart {
 				if step == 0 {
 					return []fantasy.StreamPart{
-						{Type: fantasy.StreamPartTypeToolCall, ID: "e1", ToolCallName: "edit", ToolCallInput: fmt.Sprintf(`{"path":"a.txt","revision":%q,"start":1,"end":1,"content":"new-a"}`, fileRev(a))},
-						{Type: fantasy.StreamPartTypeToolCall, ID: "e2", ToolCallName: "edit", ToolCallInput: fmt.Sprintf(`{"path":"b.txt","revision":%q,"start":1,"end":1,"content":"new-b"}`, fileRev(b))},
+						{Type: fantasy.StreamPartTypeToolCall, ID: "e1", ToolCallName: "edit", ToolCallInput: fmt.Sprintf(`{"path":"a.txt","revision":%q,"edits":[{"start":1,"end":1,"content":"new-a"}]}`, fileRev(a))},
+						{Type: fantasy.StreamPartTypeToolCall, ID: "e2", ToolCallName: "edit", ToolCallInput: fmt.Sprintf(`{"path":"b.txt","revision":%q,"edits":[{"start":1,"end":1,"content":"new-b"}]}`, fileRev(b))},
 						{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls},
 					}
 				}
@@ -296,7 +296,7 @@ func TestParallelE2E_MixedReadEditReadSameFile(t *testing.T) {
 			if step == 0 {
 				return []fantasy.StreamPart{
 					{Type: fantasy.StreamPartTypeToolCall, ID: "r_before", ToolCallName: "read", ToolCallInput: `{"path":"a.txt"}`},
-					{Type: fantasy.StreamPartTypeToolCall, ID: "e_mid", ToolCallName: "edit", ToolCallInput: fmt.Sprintf(`{"path":"link.txt","revision":%q,"start":1,"end":1,"content":"v2"}`, fileRev(v1))},
+					{Type: fantasy.StreamPartTypeToolCall, ID: "e_mid", ToolCallName: "edit", ToolCallInput: fmt.Sprintf(`{"path":"link.txt","revision":%q,"edits":[{"start":1,"end":1,"content":"v2"}]}`, fileRev(v1))},
 					{Type: fantasy.StreamPartTypeToolCall, ID: "r_after", ToolCallName: "read", ToolCallInput: `{"path":"a.txt"}`},
 					{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls},
 				}
@@ -633,8 +633,8 @@ func TestParallelE2E_BrowserMCPAndHooks(t *testing.T) {
 					return []fantasy.StreamPart{
 						{Type: fantasy.StreamPartTypeToolCall, ID: "r1", ToolCallName: "read", ToolCallInput: `{"path":"a.txt"}`},
 						{Type: fantasy.StreamPartTypeToolCall, ID: "r2", ToolCallName: "read", ToolCallInput: `{"path":"b.txt"}`},
-						{Type: fantasy.StreamPartTypeToolCall, ID: "e1", ToolCallName: "edit", ToolCallInput: fmt.Sprintf(`{"path":"a.txt","revision":%q,"start":1,"end":1,"content":"x"}`, fileRev(a))},
-						{Type: fantasy.StreamPartTypeToolCall, ID: "e2", ToolCallName: "edit", ToolCallInput: fmt.Sprintf(`{"path":"b.txt","revision":%q,"start":1,"end":1,"content":"y"}`, fileRev(b))},
+						{Type: fantasy.StreamPartTypeToolCall, ID: "e1", ToolCallName: "edit", ToolCallInput: fmt.Sprintf(`{"path":"a.txt","revision":%q,"edits":[{"start":1,"end":1,"content":"x"}]}`, fileRev(a))},
+						{Type: fantasy.StreamPartTypeToolCall, ID: "e2", ToolCallName: "edit", ToolCallInput: fmt.Sprintf(`{"path":"b.txt","revision":%q,"edits":[{"start":1,"end":1,"content":"y"}]}`, fileRev(b))},
 						{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls},
 					}
 				}
