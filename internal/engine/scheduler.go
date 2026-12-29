@@ -139,7 +139,7 @@ func classifyToolCall(cwd string, tool fantasy.AgentTool, call fantasy.ToolCallC
 		return toolClassification{class: classBarrier}
 	case "web_fetch", "web_search":
 		return toolClassification{class: classReadOnly}
-	case "command":
+	case "bash", "command":
 		return toolClassification{class: classBarrier}
 	case "browser":
 		return toolClassification{class: classQueue, key: "browser"}

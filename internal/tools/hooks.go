@@ -97,7 +97,7 @@ func (s *Set) registerBuiltinRTKHook() {
 	s.registerExtension(name, "PreToolUse (sh): rewrite shell commands via rtk")
 	h, err := newCommandPreToolHook(HookEntry{
 		Name:    name,
-		Matcher: "^command$",
+		Matcher: "^(bash|command)$",
 		Command: rtkHookScript,
 	}, func() bool {
 		return s.eco == nil || s.eco.IsEnabled("extension", name)

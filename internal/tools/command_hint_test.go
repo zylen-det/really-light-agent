@@ -66,7 +66,7 @@ func runCommandTool(t *testing.T, root, cmd string) fantasy.ToolResponse {
 	set := New(root)
 	defer set.Close()
 	req := session.Request{CWD: root, Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}
-	tool := toolByName(t, set, req, "command")
+	tool := toolByName(t, set, req, "bash")
 	args, _ := json.Marshal(map[string]string{"command": cmd})
 	res, err := tool.Run(context.Background(), fantasy.ToolCall{Input: string(args)})
 	if err != nil {
@@ -222,7 +222,7 @@ exit 1
 		if err := os.WriteFile(hookScript, []byte("#!/bin/sh\ncat >/dev/null\nprintf '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"command\":\"fdwrap a.txt\"}}}'\n"), 0700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(root, "hooks.json"), []byte(`{"hooks":{"PreToolUse":[{"matcher":"^command$","command":"`+hookScript+`"}]}}`), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(root, "hooks.json"), []byte(`{"hooks":{"PreToolUse":[{"matcher":"^bash$","command":"`+hookScript+`"}]}}`), 0600); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("PATH", binDir)

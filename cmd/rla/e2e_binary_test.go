@@ -586,7 +586,7 @@ func TestBinaryCommandOutputCapE2E(t *testing.T) {
 
 			w.Header().Set("Content-Type", "text/event-stream")
 			if curStep == 1 {
-				fmt.Fprint(w, "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_cmd\",\"type\":\"function\",\"function\":{\"name\":\"command\",\"arguments\":\"{\\\"command\\\":\\\"awk '{print FILENAME \\\\\\\":\\\\\\\" NR \\\\\\\":\\\\\\\" $0}' corpus/*.txt\\\"}\"}}]},\"finish_reason\":null}]}\n\n")
+				fmt.Fprint(w, "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_cmd\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"awk '{print FILENAME \\\\\\\":\\\\\\\" NR \\\\\\\":\\\\\\\" $0}' corpus/*.txt\\\"}\"}}]},\"finish_reason\":null}]}\n\n")
 				fmt.Fprint(w, "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n")
 				fmt.Fprint(w, "data: [DONE]\n\n")
 				return
@@ -683,7 +683,7 @@ func TestBinaryCommandOutputCapE2E(t *testing.T) {
 		t.Fatalf("second LLM request missing truncation notice: %.500s", secondReq)
 	}
 
-	logs, err := filepath.Glob(filepath.Join(workDir, ".rla-outputs", "command-*.log"))
+	logs, err := filepath.Glob(filepath.Join(workDir, ".rla-outputs", "bash-*.log"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -723,7 +723,7 @@ func TestBinaryCommandMissingSearchToolHintE2E(t *testing.T) {
 				w.Header().Set("Content-Type", "text/event-stream")
 				if curStep == 1 {
 					toolInput, _ := json.Marshal(map[string]any{"command": cmdArg})
-					fmt.Fprintf(w, "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"command\",\"arguments\":%q}}]},\"finish_reason\":null}]}\n\n", string(toolInput))
+					fmt.Fprintf(w, "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":%q}}]},\"finish_reason\":null}]}\n\n", string(toolInput))
 					fmt.Fprint(w, "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n")
 					fmt.Fprint(w, "data: [DONE]\n\n")
 					return

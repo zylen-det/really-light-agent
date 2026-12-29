@@ -9,18 +9,18 @@ import (
 )
 
 const (
-	editToolDescription = "Edit a single file using exact text replacement; every edits[].oldText must match a unique, non-overlapping region of the original file."
+	editToolDescription = "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes."
 	missHintMaxLines    = 12
 )
 
 type textEdit struct {
-	OldText *string `json:"oldText" description:"Exact original text"`
-	NewText *string `json:"newText" description:"Replacement text"`
+	OldText *string `json:"oldText" description:"Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call."`
+	NewText *string `json:"newText" description:"Replacement text for this targeted edit."`
 }
 
 type editInput struct {
-	Path  string     `json:"path" description:"File path"`
-	Edits []textEdit `json:"edits" description:"List of edits"`
+	Path  string     `json:"path" description:"Path to the file to edit (relative or absolute)"`
+	Edits []textEdit `json:"edits" description:"One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead."`
 }
 
 type byteSpan struct {

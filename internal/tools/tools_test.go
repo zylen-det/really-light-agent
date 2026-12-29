@@ -43,9 +43,9 @@ func TestIndependentToolsMarkedParallel(t *testing.T) {
 			if !x.Info().Parallel {
 				t.Errorf("%s not parallel", x.Info().Name)
 			}
-		case "command":
+		case "bash":
 			if x.Info().Parallel {
-				t.Errorf("command should not be statically marked parallel")
+				t.Errorf("bash should not be statically marked parallel")
 			}
 		}
 	}
@@ -280,12 +280,80 @@ func TestAbsolutePathFileTools(t *testing.T) {
 		}
 	}
 }
+func TestToolNamesOrderAndDescriptions(t *testing.T) {
+	s := New(t.TempDir())
+	xs, e := s.Tools(context.Background(), session.Request{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	var names []string
+	descs := map[string]string{}
+	for _, x := range xs {
+		info := x.Info()
+		names = append(names, info.Name)
+		descs[info.Name] = info.Description
+	}
+	if !slices.Equal(names, []string{"read", "bash", "edit", "write"}) {
+		t.Fatalf("tool order = %v, want [read bash edit write]", names)
+	}
+	if !strings.Contains(descs["read"], "2000 lines or 50KB") || !strings.Contains(descs["read"], "offset/limit") {
+		t.Fatalf("unexpected read description: %q", descs["read"])
+	}
+	if !strings.Contains(descs["bash"], "last 2000 lines or 50KB") || !strings.Contains(descs["bash"], "timeout in seconds") {
+		t.Fatalf("unexpected bash description: %q", descs["bash"])
+	}
+	if !strings.Contains(descs["edit"], "exact text replacement") {
+		t.Fatalf("unexpected edit description: %q", descs["edit"])
+	}
+	if !strings.Contains(descs["write"], "Automatically creates parent directories") {
+		t.Fatalf("unexpected write description: %q", descs["write"])
+	}
+}
+
+func TestReadImageAndOffsetEOF(t *testing.T) {
+	d := t.TempDir()
+	imgPath := filepath.Join(d, "pixel.png")
+	if err := os.WriteFile(imgPath, []byte{0x89, 0x50, 0x4e, 0x47}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	txtPath := filepath.Join(d, "two.txt")
+	if err := os.WriteFile(txtPath, []byte("one\ntwo\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := New(d)
+	read := toolByName(t, s, session.Request{CWD: d}, "read")
+
+	imgResp, err := read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"pixel.png"}`})
+	if err != nil || imgResp.IsError || imgResp.Type != "image" || imgResp.MediaType != "image/png" || len(imgResp.Data) != 4 {
+		t.Fatalf("image read = %+v, err=%v", imgResp, err)
+	}
+
+	eofResp, err := read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"two.txt","offset":5}`})
+	if err != nil || !eofResp.IsError || !strings.Contains(eofResp.Content, "2 lines total") {
+		t.Fatalf("eof read = %+v, err=%v", eofResp, err)
+	}
+}
+
+func TestBashTimeout(t *testing.T) {
+	d := t.TempDir()
+	s := New(d)
+	req := session.Request{CWD: d, Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}
+	bash := toolByName(t, s, req, "bash")
+	r, e := bash.Run(context.Background(), fantasy.ToolCall{Input: `{"command":"printf partial; sleep 2","timeout":0.1}`})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if !r.IsError || !strings.Contains(r.Content, "timed out after 0.1 seconds") || !strings.Contains(r.Content, "partial") {
+		t.Fatalf("timeout response = %+v", r)
+	}
+}
+
 func TestCommandConsentIncludesExactCommand(t *testing.T) {
 	d := t.TempDir()
 	s := New(d)
 	var got string
 	req := session.Request{CWD: d, Authorize: func(_ context.Context, _, desc string) (bool, error) { got = desc; return false, nil }}
-	cmd := toolByName(t, s, req, "command")
+	cmd := toolByName(t, s, req, "bash")
 	r, e := cmd.Run(context.Background(), fantasy.ToolCall{Input: `{"command":"printf exact"}`})
 	if e != nil {
 		t.Fatal(e)
@@ -316,11 +384,11 @@ func TestReadPlainFormatAndRangeHeader(t *testing.T) {
 		t.Fatalf("unexpected revision or line-number prefix in %q", r.Content)
 	}
 
-	r, err = read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.txt","start":2,"end":2}`})
+	r, err = read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"a.txt","offset":2,"limit":1}`})
 	if err != nil || r.IsError {
 		t.Fatalf("range read=%+v err=%v", r, err)
 	}
-	if want := "[a.txt: lines 2-2 of 3]\nmatch two\n"; r.Content != want {
+	if want := "[a.txt: lines 2-2 of 3]\nmatch two\n[1 more lines in file; continue with offset=3]\n"; r.Content != want {
 		t.Fatalf("range read = %q, want %q", r.Content, want)
 	}
 }
@@ -540,7 +608,7 @@ func TestCommandSearchDoesNotAppendRevisions(t *testing.T) {
 	}
 	s := New(d)
 	req := session.Request{CWD: d, Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}
-	cmd := toolByName(t, s, req, "command")
+	cmd := toolByName(t, s, req, "bash")
 	r, e := cmd.Run(context.Background(), fantasy.ToolCall{Input: `{"command":"grep -n needle a.txt"}`})
 	if e != nil || r.IsError {
 		t.Fatalf("grep=%+v err=%v", r, e)

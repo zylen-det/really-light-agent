@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -23,14 +22,14 @@ func TestLongCommandOutputStoredAndReadable(t *testing.T) {
 			set := New(root)
 			defer set.Close()
 			req := session.Request{CWD: root, Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}
-			command := toolByName(t, set, req, "command")
+			bash := toolByName(t, set, req, "bash")
 			args, _ := json.Marshal(map[string]string{"command": fmt.Sprintf("printf HEAD; head -c 120000 /dev/zero | tr '\\000' x; printf TAIL; exit %d", exit)})
-			result, err := command.Run(context.Background(), fantasy.ToolCall{Input: string(args)})
+			result, err := bash.Run(context.Background(), fantasy.ToolCall{Input: string(args)})
 			if err != nil || result.IsError != (exit != 0) {
 				t.Fatalf("result error=%v toolError=%v", err, result.IsError)
 			}
-			if len(result.Content) > 9000 || !strings.Contains(result.Content, "HEAD") || !strings.Contains(result.Content, "TAIL") {
-				t.Fatalf("invalid preview length=%d: %.200s", len(result.Content), result.Content)
+			if len(result.Content) > commandInlineBytes+512 || !strings.Contains(result.Content, "TAIL") || strings.Contains(result.Content, "HEAD") {
+				t.Fatalf("expected tail truncation without HEAD, len=%d: %.200s", len(result.Content), result.Content)
 			}
 			match := regexp.MustCompile(`file=([^ ]+) size=([0-9]+) bytes`).FindStringSubmatch(result.Content)
 			if len(match) != 3 || filepath.IsAbs(match[1]) {
@@ -46,15 +45,8 @@ func TestLongCommandOutputStoredAndReadable(t *testing.T) {
 			if err != nil || first.IsError || len(first.Content) > maxReadBytes+200 {
 				t.Fatalf("read size=%d err=%v", len(first.Content), err)
 			}
-			offset := regexp.MustCompile(`byte_offset=([0-9]+)`).FindStringSubmatch(first.Content)
-			if len(offset) != 2 {
-				t.Fatalf("missing continuation: %.200s", first.Content)
-			}
-			next, _ := strconv.Atoi(offset[1])
-			readInput, _ = json.Marshal(map[string]any{"path": match[1], "byte_offset": next, "byte_limit": 100})
-			part, err := read.Run(context.Background(), fantasy.ToolCall{Input: string(readInput)})
-			if err != nil || part.IsError || !strings.Contains(part.Content, strings.Repeat("x", 100)) {
-				t.Fatalf("continuation=%q err=%v", part.Content, err)
+			if !strings.Contains(first.Content, "exceeds 50KB limit") {
+				t.Fatalf("expected single-line 50KB truncation notice, got %.200s", first.Content)
 			}
 		})
 	}
@@ -73,13 +65,13 @@ func TestReadExplicitRangeRespectsLineAndByteCaps(t *testing.T) {
 	defer set.Close()
 	read := toolByName(t, set, session.Request{CWD: root}, "read")
 
-	result, err := read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"lines.txt","start":100,"end":2500}`})
-	if err != nil || result.IsError || !strings.Contains(result.Content, "line\n[output truncated; showing lines 100-2099 of 2500 (2000-line limit); continue with start=2100]") || strings.Contains(result.Content, "100:line") {
+	result, err := read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"lines.txt","offset":100,"limit":2401}`})
+	if err != nil || result.IsError || !strings.Contains(result.Content, "line\n[output truncated; showing lines 100-2099 of 2500 (2000-line limit); continue with offset=2100]") || strings.Contains(result.Content, "100:line") {
 		t.Fatalf("explicit line cap result=%q err=%v", result.Content, err)
 	}
 
-	byteRes, err := read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"wide.txt","start":10,"end":600}`})
-	if err != nil || byteRes.IsError || !strings.Contains(byteRes.Content, "of 600 (50KB limit); continue with start=") || len(byteRes.Content) > maxReadBytes+200 {
+	byteRes, err := read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"wide.txt","offset":10,"limit":591}`})
+	if err != nil || byteRes.IsError || !strings.Contains(byteRes.Content, "of 600 (50KB limit); continue with offset=") || len(byteRes.Content) > maxReadBytes+200 {
 		t.Fatalf("explicit byte cap len=%d err=%v tail=%q", len(byteRes.Content), err, byteRes.Content[max(0, len(byteRes.Content)-120):])
 	}
 }
@@ -89,11 +81,11 @@ func TestReadDefaultCapsAndSmallWhole(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "small.txt"), []byte(strings.Repeat("ok\n", 50)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "lines300.txt"), []byte(strings.Repeat("line\n", 300)), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "lines2500.txt"), []byte(strings.Repeat("line\n", 2500)), 0600); err != nil {
 		t.Fatal(err)
 	}
 	wideLine := strings.Repeat("w", 180) + "\n"
-	if err := os.WriteFile(filepath.Join(root, "bytes20k.txt"), []byte(strings.Repeat(wideLine, 120)), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "bytes60k.txt"), []byte(strings.Repeat(wideLine, 350)), 0600); err != nil {
 		t.Fatal(err)
 	}
 	set := New(root)
@@ -105,13 +97,13 @@ func TestReadDefaultCapsAndSmallWhole(t *testing.T) {
 		t.Fatalf("small file result=%q err=%v", smallRes.Content, err)
 	}
 
-	lineRes, err := read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"lines300.txt"}`})
-	if err != nil || lineRes.IsError || !strings.Contains(lineRes.Content, "[output truncated; showing lines 1-250 of 300 (250-line limit); continue with start=251]") {
+	lineRes, err := read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"lines2500.txt"}`})
+	if err != nil || lineRes.IsError || !strings.Contains(lineRes.Content, "[output truncated; showing lines 1-2000 of 2500 (2000-line limit); continue with offset=2001]") {
 		t.Fatalf("default line cap result=%q err=%v", lineRes.Content, err)
 	}
 
-	byteRes, err := read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"bytes20k.txt"}`})
-	if err != nil || byteRes.IsError || !strings.Contains(byteRes.Content, "of 120 (16KB limit); continue with start=") || len(byteRes.Content) > defaultReadBytes+200 {
+	byteRes, err := read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"bytes60k.txt"}`})
+	if err != nil || byteRes.IsError || !strings.Contains(byteRes.Content, "of 350 (50KB limit); continue with offset=") || len(byteRes.Content) > maxReadBytes+200 {
 		t.Fatalf("default byte cap len=%d err=%v tail=%q", len(byteRes.Content), err, byteRes.Content[max(0, len(byteRes.Content)-120):])
 	}
 }
@@ -129,32 +121,48 @@ func TestCommandNormalSmallOutputUnaffected(t *testing.T) {
 	set := New(root)
 	defer set.Close()
 	req := session.Request{CWD: root, Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}
-	command := toolByName(t, set, req, "command")
+	bash := toolByName(t, set, req, "bash")
 	args, _ := json.Marshal(map[string]string{"command": "printf 'hello\\nworld\\n'"})
-	result, err := command.Run(context.Background(), fantasy.ToolCall{Input: string(args)})
+	result, err := bash.Run(context.Background(), fantasy.ToolCall{Input: string(args)})
 	if err != nil || result.IsError {
 		t.Fatalf("err=%v isError=%v content=%q", err, result.IsError, result.Content)
 	}
 	if result.Content != "hello\nworld\n" {
 		t.Fatalf("unexpected content=%q", result.Content)
 	}
-	entries, _ := filepath.Glob(filepath.Join(root, ".rla-outputs", "command-*.log"))
+	entries, _ := filepath.Glob(filepath.Join(root, ".rla-outputs", "bash-*.log"))
 	if len(entries) != 0 {
 		t.Fatalf("expected no command log file for small output, got %v", entries)
 	}
 
 	// 40KB output should be returned inline without truncation under the 50KB cap.
 	args40k, _ := json.Marshal(map[string]string{"command": "head -c 40960 /dev/zero | tr '\\000' a"})
-	res40k, err := command.Run(context.Background(), fantasy.ToolCall{Input: string(args40k)})
+	res40k, err := bash.Run(context.Background(), fantasy.ToolCall{Input: string(args40k)})
 	if err != nil || res40k.IsError {
 		t.Fatalf("40KB err=%v isError=%v", err, res40k.IsError)
 	}
 	if len(res40k.Content) != 40960 || strings.Contains(res40k.Content, "output truncated") {
 		t.Fatalf("expected 40KB inline output, got len=%d", len(res40k.Content))
 	}
-	entries, _ = filepath.Glob(filepath.Join(root, ".rla-outputs", "command-*.log"))
+	entries, _ = filepath.Glob(filepath.Join(root, ".rla-outputs", "bash-*.log"))
 	if len(entries) != 0 {
 		t.Fatalf("expected no command log file for 40KB output, got %v", entries)
+	}
+}
+
+func TestBashTailLineCap(t *testing.T) {
+	root := t.TempDir()
+	set := New(root)
+	defer set.Close()
+	req := session.Request{CWD: root, Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}
+	bash := toolByName(t, set, req, "bash")
+	args, _ := json.Marshal(map[string]string{"command": "seq 1 2500"})
+	res, err := bash.Run(context.Background(), fantasy.ToolCall{Input: string(args)})
+	if err != nil || res.IsError {
+		t.Fatalf("err=%v isError=%v", err, res.IsError)
+	}
+	if !strings.Contains(res.Content, "output truncated; file=") || strings.Contains(res.Content, "\n1\n") || !strings.Contains(res.Content, "\n2500\n") || !strings.Contains(res.Content, "\n501\n") {
+		t.Fatalf("expected last 2000 lines (501..2500), got %.300s", res.Content)
 	}
 }
 
@@ -176,9 +184,9 @@ func TestCommandOutputCapKillsProducerAndBoundsDiskAndResult(t *testing.T) {
 	set := New(root)
 	defer set.Close()
 	req := session.Request{CWD: root, Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}
-	command := toolByName(t, set, req, "command")
+	bash := toolByName(t, set, req, "bash")
 	args, _ := json.Marshal(map[string]string{"command": `awk '{print FILENAME ":" NR ":" $0}' corpus/*.txt`})
-	result, err := command.Run(context.Background(), fantasy.ToolCall{Input: string(args)})
+	result, err := bash.Run(context.Background(), fantasy.ToolCall{Input: string(args)})
 	if err != nil {
 		t.Fatalf("Run error: %v", err)
 	}
@@ -190,14 +198,12 @@ func TestCommandOutputCapKillsProducerAndBoundsDiskAndResult(t *testing.T) {
 		"saw >=",
 		"kept file=",
 		"Narrow the command",
-		"head:",
-		"tail:",
 	} {
 		if !strings.Contains(result.Content, want) {
 			t.Fatalf("missing %q in result: %.400s", want, result.Content)
 		}
 	}
-	if len(result.Content) > 9500 {
+	if len(result.Content) > commandInlineBytes+512 {
 		t.Fatalf("result content too large: %d", len(result.Content))
 	}
 	match := regexp.MustCompile(`file=([^ ]+) size=([0-9]+) bytes`).FindStringSubmatch(result.Content)

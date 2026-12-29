@@ -1,7 +1,6 @@
 package tools
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"charm.land/fantasy"
@@ -219,20 +219,18 @@ func (s *Set) RefreshMCP(ctx context.Context, sessionID, name string) error {
 	return s.eco.RefreshMCP(ctx, sessionID, name)
 }
 
-type pathInput struct {
-	Path       string `json:"path" description:"File path"`
-	Start      int    `json:"start,omitempty" description:"First line (1-based)"`
-	End        int    `json:"end,omitempty" description:"Last line (1-based)"`
-	ByteOffset *int64 `json:"byte_offset,omitempty" description:"Byte offset (0-based)"`
-	ByteLimit  int    `json:"byte_limit,omitempty" description:"Max bytes to read"`
+type readInput struct {
+	Path   string `json:"path" description:"Path to the file to read (relative or absolute)"`
+	Offset int    `json:"offset,omitempty" description:"Line number to start reading from (1-indexed)"`
+	Limit  int    `json:"limit,omitempty" description:"Maximum number of lines to read"`
 }
 type writeInput struct {
-	Path    string `json:"path" description:"File path"`
-	Content string `json:"content" description:"File content"`
+	Path    string `json:"path" description:"Path to the file to write (relative or absolute)"`
+	Content string `json:"content" description:"Content to write to the file"`
 }
-type commandInput struct {
-	Command    string `json:"command" description:"Shell command"`
-	Background bool   `json:"background,omitempty" description:"Run in background"`
+type bashInput struct {
+	Command string  `json:"command" description:"Shell command to execute"`
+	Timeout float64 `json:"timeout,omitempty" description:"Timeout in seconds (optional, no default timeout)"`
 }
 
 func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTool, error) {
@@ -267,7 +265,7 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		}
 		return nil
 	}
-	read := fantasy.NewAgentTool("read", "Read the contents of a file; without start/end returns at most the first 250 lines or 16KB, use start/end or byte_offset to continue.", func(ctx context.Context, in pathInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	read := fantasy.NewAgentTool("read", "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.", func(ctx context.Context, in readInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		p, e := work.path(in.Path)
 		if e != nil && e.Error() != "exit status 1" {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
@@ -276,52 +274,29 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		if e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
-		if in.ByteOffset != nil {
-			if *in.ByteOffset < 0 || *in.ByteOffset > int64(len(b)) {
-				return fantasy.NewTextErrorResponse("byte_offset is outside the file"), nil
-			}
-			limit := in.ByteLimit
-			if limit <= 0 || limit > maxReadBytes {
-				limit = maxReadBytes
-			}
-			end := min(int64(len(b)), *in.ByteOffset+int64(limit))
-			for end < int64(len(b)) && end > *in.ByteOffset && !utf8.RuneStart(b[end]) {
-				end--
-			}
-			if end == *in.ByteOffset && end < int64(len(b)) {
-				end = min(int64(len(b)), *in.ByteOffset+int64(limit))
-			}
-			body := strings.ToValidUTF8(string(b[*in.ByteOffset:end]), "?")
-			out := fmt.Sprintf("[%s: bytes %d-%d of %d]\n%s", in.Path, *in.ByteOffset, end, len(b), body)
-			if end < int64(len(b)) {
-				out += fmt.Sprintf("\n[output truncated; continue with byte_offset=%d]", end)
-			}
-			return fantasy.NewTextResponse(out), nil
+		if mediaType := imageMediaType(p); mediaType != "" {
+			resp := fantasy.NewImageResponse(b, mediaType)
+			resp.Content = fmt.Sprintf("Read image file %s [%s]", in.Path, mediaType)
+			return resp, nil
 		}
 		lines := splitFileLines(b)
-		start, end := in.Start, in.End
-		lineCap, byteCap := maxReadLines, maxReadBytes
-		if in.Start <= 0 && in.End <= 0 {
-			lineCap, byteCap = defaultReadLines, defaultReadBytes
-		}
+		start := in.Offset
 		if start < 1 {
 			start = 1
 		}
-		if len(lines) == 0 && in.Start > 1 {
-			return fantasy.NewTextErrorResponse(fmt.Sprintf("start line %d is beyond end of file (0 lines total)", in.Start)), nil
+		if len(lines) == 0 && in.Offset > 1 {
+			return fantasy.NewTextErrorResponse(fmt.Sprintf("offset %d is beyond end of file (0 lines total)", in.Offset)), nil
 		}
 		if len(lines) > 0 && start > len(lines) {
-			return fantasy.NewTextErrorResponse(fmt.Sprintf("start line %d is beyond end of file (%d lines total)", start, len(lines))), nil
+			return fantasy.NewTextErrorResponse(fmt.Sprintf("offset %d is beyond end of file (%d lines total)", start, len(lines))), nil
 		}
-		if end > 0 && end < start {
-			return fantasy.NewTextErrorResponse(fmt.Sprintf("invalid line range %d-%d (end < start)", start, end)), nil
+		end := len(lines)
+		if in.Limit > 0 && start+in.Limit-1 < end {
+			end = start + in.Limit - 1
 		}
-		if end <= 0 || end > len(lines) {
-			end = len(lines)
-		}
-		return fantasy.NewTextResponse(formatReadRange(lines, in.Path, start, end, lineCap, byteCap)), nil
+		return fantasy.NewTextResponse(formatReadRange(lines, in.Path, start, end, maxReadLines, maxReadBytes)), nil
 	})
-	write := fantasy.NewAgentTool("write", "Create or overwrite a file, creating parent directories as needed.", func(ctx context.Context, in writeInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	write := fantasy.NewAgentTool("write", "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories.", func(ctx context.Context, in writeInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		if e := guard(ctx, "write "+in.Path); e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
@@ -358,7 +333,7 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		}
 		return fantasy.NewTextResponse(fmt.Sprintf("Edited %s (%d replacements)", in.Path, len(in.Edits))), nil
 	})
-	command := fantasy.NewAgentTool("command", "Execute a shell command in the current working directory and return stdout and stderr; output is truncated to 50KB with the full output saved to a log file.", func(ctx context.Context, in commandInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	bash := fantasy.NewAgentTool("bash", "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.", func(ctx context.Context, in bashInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		description := "Run command in " + work.root + ": " + in.Command
 		if note := permissionNote(ctx); note != "" {
 			description += "\n" + note
@@ -366,17 +341,15 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		if e := guard(ctx, description); e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
-		if in.Background {
-			if req.StartBackground == nil {
-				return fantasy.NewTextErrorResponse("background commands are unavailable in this runtime"), nil
-			}
-			id, e := req.StartBackground(in.Command)
-			if e != nil {
-				return fantasy.NewTextErrorResponse("cannot start background command: " + e.Error()), nil
-			}
-			return fantasy.NewTextResponse("background command started: " + id + "\nmanage with /ps; output log: .rla-outputs/background/" + id + ".log"), nil
+		var (
+			cmdCtx    context.Context
+			cancelCmd context.CancelFunc
+		)
+		if in.Timeout > 0 {
+			cmdCtx, cancelCmd = context.WithTimeout(ctx, time.Duration(in.Timeout*float64(time.Second)))
+		} else {
+			cmdCtx, cancelCmd = context.WithCancel(ctx)
 		}
-		cmdCtx, cancelCmd := context.WithCancel(ctx)
 		defer cancelCmd()
 		cmd := process.Shell(cmdCtx, in.Command)
 		cmd.Dir = work.root
@@ -390,13 +363,11 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		if err != nil {
 			return fantasy.NewTextErrorResponse("invalid command output directory: " + err.Error()), nil
 		}
-		artifact, err := os.CreateTemp(outDir, "command-*.log")
+		artifact, err := os.CreateTemp(outDir, "bash-*.log")
 		if err != nil {
 			return fantasy.NewTextErrorResponse("cannot create command output file: " + err.Error()), nil
 		}
 		defer artifact.Close()
-		var b bytes.Buffer
-		preview := &limitedWriter{w: &b, n: commandInlineBytes}
 		// Kill the producer process group when disk output exceeds maxCommandLogBytes so
 		// runaway commands (e.g. recursive grep) cannot fill disk or waste CPU draining pipes.
 		diskLog := &limitedWriter{
@@ -405,15 +376,19 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 			onLimit:    cancelCmd,
 			errOnLimit: errCommandOutputLimit,
 		}
-		writer := io.MultiWriter(preview, diskLog)
-		cmd.Stdout, cmd.Stderr = writer, writer
+		cmd.Stdout, cmd.Stderr = diskLog, diskLog
 		runErr := cmd.Run()
+		timedOut := in.Timeout > 0 && errors.Is(cmdCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 		info, statErr := artifact.Stat()
 		if statErr != nil {
 			return fantasy.NewTextErrorResponse("cannot inspect command output: " + statErr.Error()), nil
 		}
-		out := strings.ToValidUTF8(b.String(), "?")
-		truncatedOutput := diskLog.truncated || info.Size() > commandInlineBytes
+		tailOut, tailTruncated, readErr := readTailOutput(artifact, info.Size(), commandInlineBytes, maxBashLines)
+		if readErr != nil {
+			return fantasy.NewTextErrorResponse("cannot read command output: " + readErr.Error()), nil
+		}
+		out := tailOut
+		truncatedOutput := diskLog.truncated || tailTruncated
 		if truncatedOutput {
 			root, err := filepath.Abs(work.root)
 			if err != nil {
@@ -426,13 +401,20 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 			if diskLog.truncated {
 				msg := fmt.Sprintf(
 					"command terminated: output exceeded %d-byte cap (saw >=%d bytes; kept file=%s size=%d bytes). Narrow the command (e.g. add head, a more specific rg pattern, or --max-count).\n%s",
-					maxCommandLogBytes, diskLog.seen, path, info.Size(), artifactPreview(artifact, b.Bytes()),
+					maxCommandLogBytes, diskLog.seen, path, info.Size(), tailOut,
 				)
 				return fantasy.NewTextErrorResponse(msg), nil
 			}
-			out = fmt.Sprintf("output truncated; file=%s size=%d bytes\n%s", path, info.Size(), artifactPreview(artifact, b.Bytes()))
+			out = fmt.Sprintf("output truncated; file=%s size=%d bytes\n%s", path, info.Size(), tailOut)
 		} else {
 			_ = os.Remove(artifact.Name())
+		}
+		if timedOut {
+			msg := fmt.Sprintf("command timed out after %g seconds", in.Timeout)
+			if out != "" {
+				msg = out + "\n" + msg
+			}
+			return fantasy.NewTextErrorResponse(msg), nil
 		}
 		origCmd := originalCommand(ctx)
 		hint := missingSearchToolHint(in.Command, origCmd, out, runErr)
@@ -452,7 +434,7 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		return fantasy.NewTextResponse(out), nil
 	})
 	parallel(read)
-	all := []fantasy.AgentTool{read, write, edit, command}
+	all := []fantasy.AgentTool{read, bash, edit, write}
 	if os.Getenv("RLA_WEB_TOOLS") == "1" {
 		extra := webTools(req, s.browserFor(req.SessionID), s.searchAdapter, filepath.Join(s.root, "screenshots"))
 		for _, x := range extra {
@@ -486,30 +468,76 @@ func parallel(t fantasy.AgentTool) {
 }
 
 const (
-	commandInlineBytes  = 50 * 1024
-	commandPreviewBytes = 4 * 1024
-	maxCommandLogBytes  = 1 << 20
-	defaultReadBytes    = 16 * 1024
-	defaultReadLines    = 250
-	maxReadBytes        = 50 * 1024
-	maxReadLines        = 2000
-	maxSearchBytes      = 16 * 1024
+	commandInlineBytes = 50 * 1024
+	maxCommandLogBytes = 1 << 20
+	maxBashLines       = 2000
+	maxReadBytes       = 50 * 1024
+	maxReadLines       = 2000
+	maxSearchBytes     = 16 * 1024
 )
 
 var errCommandOutputLimit = errors.New("command output cap exceeded")
 
-func artifactPreview(f *os.File, head []byte) string {
-	if len(head) > commandPreviewBytes {
-		head = head[:commandPreviewBytes]
+func imageMediaType(path string) string {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".png":
+		return "image/png"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	case ".bmp":
+		return "image/bmp"
+	default:
+		return ""
 	}
-	info, err := f.Stat()
-	if err != nil {
-		return "head:\n" + strings.ToValidUTF8(string(head), "?")
+}
+
+// readTailOutput reads the tail of f up to maxBytes or maxLines (whichever is hit first).
+func readTailOutput(f *os.File, size int64, maxBytes, maxLines int) (string, bool, error) {
+	if size <= 0 {
+		return "", false, nil
 	}
-	start := max(int64(0), info.Size()-commandPreviewBytes)
-	tail := make([]byte, info.Size()-start)
-	n, _ := f.ReadAt(tail, start)
-	return fmt.Sprintf("head:\n%s\ntail:\n%s", strings.ToValidUTF8(string(head), "?"), strings.ToValidUTF8(string(tail[:n]), "?"))
+	truncated := false
+	start := int64(0)
+	if size > int64(maxBytes) {
+		truncated = true
+		start = size - int64(maxBytes)
+	}
+	buf := make([]byte, size-start)
+	n, err := f.ReadAt(buf, start)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", false, err
+	}
+	buf = buf[:n]
+	if start > 0 {
+		for len(buf) > 0 && !utf8.RuneStart(buf[0]) {
+			buf = buf[1:]
+		}
+		// Drop partial leading line unless the window starts right after a newline.
+		var prev [1]byte
+		if _, perr := f.ReadAt(prev[:], start-1); perr == nil && prev[0] != '\n' {
+			if idx := strings.IndexByte(string(buf), '\n'); idx >= 0 && idx+1 < len(buf) {
+				buf = buf[idx+1:]
+			}
+		}
+	}
+	text := strings.ToValidUTF8(string(buf), "?")
+	if maxLines > 0 {
+		trimmed := strings.TrimSuffix(text, "\n")
+		lines := strings.Split(trimmed, "\n")
+		if len(lines) > maxLines {
+			truncated = true
+			hasTrailingNL := strings.HasSuffix(text, "\n")
+			text = strings.Join(lines[len(lines)-maxLines:], "\n")
+			if hasTrailingNL {
+				text += "\n"
+			}
+		}
+	}
+	return text, truncated, nil
 }
 func splitFileLines(b []byte) []string {
 	if len(b) == 0 {
@@ -529,17 +557,13 @@ func formatReadRange(lines []string, path string, start, end, lineCap, byteCap i
 	if end > total {
 		end = total
 	}
-	offset := 0
-	for i := 0; i < start-1 && i < total; i++ {
-		offset += len(lines[i]) + 1
-	}
 	var body strings.Builder
 	var footer string
 	shownEnd := start - 1
 	headerReserve := len(path) + 64
 	for i := start; i <= end; i++ {
 		if i-start >= lineCap {
-			footer = fmt.Sprintf("[output truncated; showing lines %d-%d of %d (%d-line limit); continue with start=%d]\n", start, i-1, total, lineCap, i)
+			footer = fmt.Sprintf("[output truncated; showing lines %d-%d of %d (%d-line limit); continue with offset=%d]\n", start, i-1, total, lineCap, i)
 			break
 		}
 		line := strings.ToValidUTF8(lines[i-1], "?")
@@ -555,16 +579,18 @@ func formatReadRange(lines []string, path string, start, end, lineCap, byteCap i
 				body.WriteString(line[:count])
 				body.WriteByte('\n')
 				shownEnd = i
-				footer = fmt.Sprintf("[output truncated; showing line %d of %d (%dKB limit); continue with byte_offset=%d]\n", i, total, byteCap/1024, offset+count)
+				footer = fmt.Sprintf("[output truncated; line %d of %d exceeds %dKB limit]\n", i, total, byteCap/1024)
 			} else {
-				footer = fmt.Sprintf("[output truncated; showing lines %d-%d of %d (%dKB limit); continue with start=%d]\n", start, i-1, total, byteCap/1024, i)
+				footer = fmt.Sprintf("[output truncated; showing lines %d-%d of %d (%dKB limit); continue with offset=%d]\n", start, i-1, total, byteCap/1024, i)
 			}
 			break
 		}
 		body.WriteString(line)
 		body.WriteByte('\n')
 		shownEnd = i
-		offset += len(lines[i-1]) + 1
+	}
+	if footer == "" && shownEnd < total {
+		footer = fmt.Sprintf("[%d more lines in file; continue with offset=%d]\n", total-shownEnd, shownEnd+1)
 	}
 	var out strings.Builder
 	fmt.Fprintf(&out, "[%s: lines %d-%d of %d]\n", path, start, shownEnd, total)

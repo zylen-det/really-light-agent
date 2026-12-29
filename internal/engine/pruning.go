@@ -156,6 +156,8 @@ func supersededToolResults(msgs []fantasy.Message) map[string]string {
 				}
 				var in struct {
 					Path       string `json:"path"`
+					Offset     int    `json:"offset"`
+					Limit      int    `json:"limit"`
 					Start      int    `json:"start"`
 					End        int    `json:"end"`
 					ByteOffset *int64 `json:"byte_offset"`
@@ -164,11 +166,18 @@ func supersededToolResults(msgs []fantasy.Message) map[string]string {
 				if json.Unmarshal([]byte(call.Input), &in) != nil || in.Path == "" {
 					continue
 				}
+				start, end := in.Start, in.End
+				if start == 0 && end == 0 && (in.Offset > 0 || in.Limit > 0) {
+					start = max(1, in.Offset)
+					if in.Limit > 0 {
+						end = start + in.Limit - 1
+					}
+				}
 				path := filepath.Clean(in.Path)
 				span := readSpan{
 					callID: result.ToolCallID,
-					start:  in.Start,
-					end:    in.End,
+					start:  start,
+					end:    end,
 					bytes:  in.ByteOffset != nil,
 					limit:  in.ByteLimit,
 				}

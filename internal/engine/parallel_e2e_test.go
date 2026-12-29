@@ -351,7 +351,7 @@ func TestParallelE2E_CommandModesAndPermissions(t *testing.T) {
 				if step == 0 {
 					return []fantasy.StreamPart{
 						{Type: fantasy.StreamPartTypeToolCall, ID: "w1", ToolCallName: "write", ToolCallInput: `{"path":"a.txt","content":"hello"}`},
-						{Type: fantasy.StreamPartTypeToolCall, ID: "c1", ToolCallName: "command", ToolCallInput: `{"command":"cat a.txt"}`},
+						{Type: fantasy.StreamPartTypeToolCall, ID: "c1", ToolCallName: "bash", ToolCallInput: `{"command":"cat a.txt"}`},
 						{Type: fantasy.StreamPartTypeToolCall, ID: "r1", ToolCallName: "read", ToolCallInput: `{"path":"a.txt"}`},
 						{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls},
 					}
@@ -394,8 +394,8 @@ func TestParallelE2E_CommandModesAndPermissions(t *testing.T) {
 			steps: func(step int, _ fantasy.Call) []fantasy.StreamPart {
 				if step == 0 {
 					return []fantasy.StreamPart{
-						{Type: fantasy.StreamPartTypeToolCall, ID: "c1", ToolCallName: "command", ToolCallInput: `{"command":"echo one","parallel":true}`},
-						{Type: fantasy.StreamPartTypeToolCall, ID: "c2", ToolCallName: "command", ToolCallInput: `{"command":"echo two","parallel":true}`},
+						{Type: fantasy.StreamPartTypeToolCall, ID: "c1", ToolCallName: "bash", ToolCallInput: `{"command":"echo one","parallel":true}`},
+						{Type: fantasy.StreamPartTypeToolCall, ID: "c2", ToolCallName: "bash", ToolCallInput: `{"command":"echo two","parallel":true}`},
 						{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls},
 					}
 				}
@@ -423,8 +423,8 @@ func TestParallelE2E_CommandModesAndPermissions(t *testing.T) {
 			steps: func(step int, _ fantasy.Call) []fantasy.StreamPart {
 				if step == 0 {
 					return []fantasy.StreamPart{
-						{Type: fantasy.StreamPartTypeToolCall, ID: "c1", ToolCallName: "command", ToolCallInput: `{"command":"echo one","parallel":true}`},
-						{Type: fantasy.StreamPartTypeToolCall, ID: "c2", ToolCallName: "command", ToolCallInput: `{"command":"echo two","parallel":true}`},
+						{Type: fantasy.StreamPartTypeToolCall, ID: "c1", ToolCallName: "bash", ToolCallInput: `{"command":"echo one","parallel":true}`},
+						{Type: fantasy.StreamPartTypeToolCall, ID: "c2", ToolCallName: "bash", ToolCallInput: `{"command":"echo two","parallel":true}`},
 						{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls},
 					}
 				}

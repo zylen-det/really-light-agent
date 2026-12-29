@@ -183,7 +183,7 @@ func TestExpandSkillRefs(t *testing.T) {
 }
 
 func TestBuildBuiltinToolPrompt(t *testing.T) {
-	if got := buildBuiltinToolPrompt(nil); got != "" {
+	if got := buildBuiltinToolPrompt(nil, "m", "p", "/tmp"); got != "" {
 		t.Fatalf("expected empty prompt for no tools, got %q", got)
 	}
 	mk := func(name, desc string) fantasy.AgentTool {
@@ -191,36 +191,58 @@ func TestBuildBuiltinToolPrompt(t *testing.T) {
 			return fantasy.ToolResponse{}, nil
 		})
 	}
-	// Exact default tool set prompt.
-	wantDefault := "You are a coding assistant running inside rla, a agent harness. Help users finish tasks. Do not speculate on unseen requirements or expand scope; once relevant checks pass, stop and finish unless new changes or failures require more work.\n\n" +
+	// Exact default tool set prompt (pi shape).
+	wantDefault := "You are a coding assistant running inside rla, a coding agent harness. Help users inspect files, run commands, and modify code.\n\n" +
 		"<tools>\n" +
-		"- read: Read file contents. Use read to examine files instead of cat or sed.\n" +
-		"- command: Execute commands (ls, grep, find, rg, etc.). You can freely combine commands.\n" +
-		"- edit: Make precise file edits with exact text replacement, including multiple disjoint edits in one call. Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.\n" +
-		"- write: Create or overwrite files. Use only for new files or complete rewrites.\n" +
+		"- read: Read file contents\n" +
+		"- bash: Execute bash commands (ls, grep, find, etc.)\n" +
+		"- edit: Make precise file edits with exact text replacement, including multiple disjoint edits in one call\n" +
+		"- write: Create or overwrite files\n\n" +
+		"Additional tools may be available.\n" +
 		"</tools>\n\n" +
-		"Batch independent tool calls in one step to run in parallel; sequence only dependent calls."
+		"<rules>\n" +
+		"- Use bash for file operations like ls, rg, find\n" +
+		"- Use read to examine files instead of cat or sed.\n" +
+		"- Use edit for targeted changes. Batch changes to one file in a single call.\n" +
+		"- Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.\n" +
+		"- Use write only for new files or complete rewrites.\n" +
+		"- Be concise in your responses\n" +
+		"- Show file paths clearly when working with files\n" +
+		"</rules>\n\n" +
+		"<model>\n" +
+		"You are powered by the model deepseek-chat (id: deepseek-chat, provider: deepseek).\n" +
+		"</model>\n\n" +
+		"<cwd>\n" +
+		"/work/repo\n" +
+		"</cwd>"
 	gotDefault := buildBuiltinToolPrompt([]fantasy.AgentTool{
 		mk("read", ""),
 		mk("write", ""),
 		mk("edit", ""),
-		mk("command", ""),
-	})
+		mk("bash", ""),
+	}, "deepseek-chat", "deepseek", "/work/repo")
 	if gotDefault != wantDefault {
 		t.Fatalf("default prompt mismatch:\ngot:\n%s\nwant:\n%s", gotDefault, wantDefault)
 	}
+
+	// Empty model and cwd omit <model> and <cwd> sections.
+	gotNoMeta := buildBuiltinToolPrompt([]fantasy.AgentTool{mk("read", "")}, "", "", "")
+	if strings.Contains(gotNoMeta, "<model>") || strings.Contains(gotNoMeta, "<cwd>") {
+		t.Fatalf("expected <model> and <cwd> omitted when empty, got:\n%s", gotNoMeta)
+	}
+
 	// Subset without web tools, plus an MCP tool.
 	got := buildBuiltinToolPrompt([]fantasy.AgentTool{
 		mk("read", "Read"),
 		mk("edit", "Edit"),
 		mk("mcp__docs__search", "Search internal docs"),
-	})
+	}, "m", "p", "/tmp")
 	for _, want := range []string{"- read: ", "- edit: ", "- mcp__docs__search: Search internal docs"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("missing %q in %q", want, got)
 		}
 	}
-	for _, absent := range []string{"- command:", "- write:", "- web_fetch:", "- web_search:", "- browser:"} {
+	for _, absent := range []string{"- bash:", "- write:", "- web_fetch:", "- web_search:", "- browser:"} {
 		if strings.Contains(got, absent) {
 			t.Fatalf("unexpected tool %q in %q", absent, got)
 		}
@@ -231,7 +253,7 @@ func TestBuildBuiltinToolPrompt(t *testing.T) {
 		mk("web_fetch", ""),
 		mk("web_search", ""),
 		mk("browser", ""),
-	})
+	}, "m", "p", "/tmp")
 	for _, want := range []string{
 		"- web_fetch: Fetch a public HTTP(S) page with bounded output.",
 		"- web_search: Search the web for current information.",

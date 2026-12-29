@@ -954,8 +954,12 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 	// Inject builtin tool guidance + system context (global system.md + project
 	// AGENT.md) as a leading system message. Placed after compaction so
 	// instructions come first.
+	cwd := req.CWD
+	if cwd == "" {
+		cwd = r.root
+	}
 	var sysParts []string
-	if toolPrompt := buildBuiltinToolPrompt(ts); toolPrompt != "" {
+	if toolPrompt := buildBuiltinToolPrompt(ts, modelName, provider, cwd); toolPrompt != "" {
 		sysParts = append(sysParts, toolPrompt)
 	}
 	if userSys := systemContext(r.root, req.CWD); userSys != "" {

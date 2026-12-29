@@ -76,19 +76,19 @@ type builtinToolPromptEntry struct {
 var builtinToolPromptOrder = []builtinToolPromptEntry{
 	{
 		name: "read",
-		desc: "Read file contents. Use read to examine files instead of cat or sed.",
+		desc: "Read file contents",
 	},
 	{
-		name: "command",
-		desc: "Execute commands (ls, grep, find, rg, etc.). You can freely combine commands.",
+		name: "bash",
+		desc: "Execute bash commands (ls, grep, find, etc.)",
 	},
 	{
 		name: "edit",
-		desc: "Make precise file edits with exact text replacement, including multiple disjoint edits in one call. Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.",
+		desc: "Make precise file edits with exact text replacement, including multiple disjoint edits in one call",
 	},
 	{
 		name: "write",
-		desc: "Create or overwrite files. Use only for new files or complete rewrites.",
+		desc: "Create or overwrite files",
 	},
 	{
 		name: "web_fetch",
@@ -105,8 +105,8 @@ var builtinToolPromptOrder = []builtinToolPromptEntry{
 }
 
 // buildBuiltinToolPrompt assembles the system prompt with only the tools
-// actually enabled for the current run.
-func buildBuiltinToolPrompt(ts []fantasy.AgentTool) string {
+// actually enabled for the current run, following pi's structured layout.
+func buildBuiltinToolPrompt(ts []fantasy.AgentTool, model, provider, cwd string) string {
 	if len(ts) == 0 {
 		return ""
 	}
@@ -135,9 +135,39 @@ func buildBuiltinToolPrompt(ts []fantasy.AgentTool) string {
 			lines = append(lines, "- "+info.Name)
 		}
 	}
-	return "You are a coding assistant running inside rla, a agent harness. Help users finish tasks. Do not speculate on unseen requirements or expand scope; once relevant checks pass, stop and finish unless new changes or failures require more work.\n\n<tools>\n" +
-		strings.Join(lines, "\n") +
-		"\n</tools>\n\nBatch independent tool calls in one step to run in parallel; sequence only dependent calls."
+
+	var rules []string
+	if _, ok := present["bash"]; ok {
+		rules = append(rules, "- Use bash for file operations like ls, rg, find")
+	}
+	if _, ok := present["read"]; ok {
+		rules = append(rules, "- Use read to examine files instead of cat or sed.")
+	}
+	if _, ok := present["edit"]; ok {
+		rules = append(rules,
+			"- Use edit for targeted changes. Batch changes to one file in a single call.",
+			"- Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.",
+		)
+	}
+	if _, ok := present["write"]; ok {
+		rules = append(rules, "- Use write only for new files or complete rewrites.")
+	}
+	rules = append(rules,
+		"- Be concise in your responses",
+		"- Show file paths clearly when working with files",
+	)
+
+	var sections []string
+	sections = append(sections, "You are a coding assistant running inside rla, a coding agent harness. Help users inspect files, run commands, and modify code.")
+	sections = append(sections, "<tools>\n"+strings.Join(lines, "\n")+"\n\nAdditional tools may be available.\n</tools>")
+	sections = append(sections, "<rules>\n"+strings.Join(rules, "\n")+"\n</rules>")
+	if model != "" {
+		sections = append(sections, "<model>\nYou are powered by the model "+model+" (id: "+model+", provider: "+provider+").\n</model>")
+	}
+	if cwd != "" {
+		sections = append(sections, "<cwd>\n"+strings.ReplaceAll(cwd, "\\", "/")+"\n</cwd>")
+	}
+	return strings.Join(sections, "\n\n")
 }
 
 // systemContext combines global and project context into a single system

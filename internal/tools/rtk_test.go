@@ -26,7 +26,7 @@ func TestOptionalRTKCommandRewrite(t *testing.T) {
 	if err != nil || len(items) == 0 || items[0].Name != "rtk" || !items[0].Enabled {
 		t.Fatalf("expected builtin rtk extension enabled, got %+v, err=%v", items, err)
 	}
-	tool := toolByName(t, s, req, "command")
+	tool := toolByName(t, s, req, "bash")
 	result, err := tool.Run(context.Background(), fantasy.ToolCall{Input: `{"command":"printf original"}`})
 	if err != nil || result.IsError || result.Content != "rewritten" {
 		t.Fatalf("rewritten execution: %+v, %v", result, err)
@@ -68,7 +68,7 @@ func TestToolPreAndPostHooks(t *testing.T) {
 		return nil
 	})
 	req := session.Request{CWD: dir, Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}
-	cmdTool := toolByName(t, s, req, "command")
+	cmdTool := toolByName(t, s, req, "bash")
 
 	blocked, err := cmdTool.Run(context.Background(), fantasy.ToolCall{Input: `{"command":"echo blocked"}`})
 	if err != nil || !blocked.IsError {
@@ -115,7 +115,7 @@ python3 -c 'import json,sys; print(json.dumps({"hookSpecificOutput":{"hookEventN
 	}
 
 	hooksJSON := filepath.Join(dir, "hooks.json")
-	if err := os.WriteFile(hooksJSON, []byte(`{"hooks":{"PreToolUse":[{"matcher":"^command$","command":"`+hookScript+`"}]}}`), 0600); err != nil {
+	if err := os.WriteFile(hooksJSON, []byte(`{"hooks":{"PreToolUse":[{"matcher":"^bash$","command":"`+hookScript+`"}]}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -127,7 +127,7 @@ python3 -c 'import json,sys; print(json.dumps({"hookSpecificOutput":{"hookEventN
 			return true, nil
 		},
 	}
-	cmdTool := toolByName(t, New(dir), req, "command")
+	cmdTool := toolByName(t, New(dir), req, "bash")
 
 	// 1. Rewritten command executes and still triggers authorization with both commands.
 	res, err := cmdTool.Run(context.Background(), fantasy.ToolCall{Input: `{"command":"printf original"}`})

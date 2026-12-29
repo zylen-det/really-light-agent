@@ -638,7 +638,7 @@ func (m *Model) applyPermission(e session.Event) {
 			index, matches := -1, 0
 			for i := range m.blocks {
 				b := &m.blocks[i]
-				if b.kind == blockTool && b.turnID == e.TurnID && b.toolName == "command" && b.toolState == "running" {
+				if b.kind == blockTool && b.turnID == e.TurnID && (b.toolName == "bash" || b.toolName == "command") && b.toolState == "running" {
 					index, matches = i, matches+1
 				}
 			}

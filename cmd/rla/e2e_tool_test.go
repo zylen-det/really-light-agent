@@ -927,15 +927,15 @@ func TestReadLargeChunkTruncationAndContinuationE2E(t *testing.T) {
 			if !strings.Contains(smallOut, "alpha\nbeta\n") || strings.Contains(smallOut, "[output truncated;") {
 				t.Fatalf("small file unexpected output: %q", smallOut)
 			}
-			// 2) Default read of 2500-line file.
+			// 2) Default read of 2500-line file (2000-line cap).
 			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"big.txt\"}}}]},\"finishReason\":\"STOP\"}]}\n\n")
 		case 3:
-			big1 := extractToolResult(string(body), "[big.txt: lines 1-250 of 2500]")
-			if !strings.Contains(big1, "line-250\n[output truncated; showing lines 1-250 of 2500 (250-line limit); continue with start=251]") || strings.Contains(big1, "line-251") {
+			big1 := extractToolResult(string(body), "[big.txt: lines 1-2000 of 2500]")
+			if !strings.Contains(big1, "line-2000\n[output truncated; showing lines 1-2000 of 2500 (2000-line limit); continue with offset=2001]") || strings.Contains(big1, "line-2001") {
 				t.Fatalf("big.txt first chunk unexpected: tail=%q", big1[max(0, len(big1)-200):])
 			}
-			// 3) Follow continuation offset start=2001.
-			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"big.txt\",\"start\":2001}}}]},\"finishReason\":\"STOP\"}]}\n\n")
+			// 3) Follow continuation offset=2001.
+			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"big.txt\",\"offset\":2001}}}]},\"finishReason\":\"STOP\"}]}\n\n")
 		case 4:
 			big2 := extractToolResult(string(body), "line-2001")
 			if !strings.Contains(big2, "line-2500\n") || strings.Contains(big2, "[output truncated;") {
@@ -948,17 +948,17 @@ func TestReadLargeChunkTruncationAndContinuationE2E(t *testing.T) {
 			if !strings.Contains(editOut, "Edited big.txt (1 replacements)") {
 				t.Fatalf("edit after truncated read failed: %q", editOut)
 			}
-			// 5) Default read of wide.txt (>16KB in <250 lines).
+			// 5) Default read of wide.txt (>50KB in <2000 lines).
 			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"wide.txt\"}}}]},\"finishReason\":\"STOP\"}]}\n\n")
 		case 6:
 			wide1 := extractToolResult(string(body), "[wide.txt: lines ")
-			if !strings.Contains(wide1, "of 400 (16KB limit); continue with start=") {
-				t.Fatalf("wide.txt first chunk missing 16KB notice: tail=%q", wide1[max(0, len(wide1)-200):])
+			if !strings.Contains(wide1, "of 400 (50KB limit); continue with offset=") {
+				t.Fatalf("wide.txt first chunk missing 50KB notice: tail=%q", wide1[max(0, len(wide1)-200):])
 			}
-			const marker = "continue with start="
+			const marker = "continue with offset="
 			pos := strings.LastIndex(wide1, marker)
 			if pos < 0 {
-				t.Fatalf("missing start= in %q", wide1)
+				t.Fatalf("missing offset= in %q", wide1)
 			}
 			tail := wide1[pos+len(marker):]
 			if end := strings.IndexByte(tail, ']'); end > 0 {
@@ -967,7 +967,7 @@ func TestReadLargeChunkTruncationAndContinuationE2E(t *testing.T) {
 			if _, err := fmt.Sscanf(tail, "%d", &nextWideStart); err != nil || nextWideStart <= 1 || nextWideStart >= 400 {
 				t.Fatalf("bad nextWideStart from %q: %v", tail, err)
 			}
-			fmt.Fprintf(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"wide.txt\",\"start\":%d}}}]},\"finishReason\":\"STOP\"}]}\n\n", nextWideStart)
+			fmt.Fprintf(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"wide.txt\",\"offset\":%d}}}]},\"finishReason\":\"STOP\"}]}\n\n", nextWideStart)
 		default:
 			wide2 := extractToolResult(string(body), fmt.Sprintf("[wide.txt: lines %d-400 of 400]", nextWideStart))
 			if !strings.Contains(wide2, fmt.Sprintf("[wide.txt: lines %d-400 of 400]", nextWideStart)) || strings.Contains(wide2, "[output truncated;") {
@@ -1087,33 +1087,37 @@ func TestReadLargeChunkTruncationAndContinuationE2E(t *testing.T) {
 	for _, p := range firstReq.SystemInstruction.Parts {
 		sysText += p.Text
 	}
-	if !strings.Contains(sysText, "Batch independent tool calls") {
-		t.Fatalf("systemInstruction missing parallel batching guidance: %q", sysText)
+	if !strings.Contains(sysText, "<rules>") || !strings.Contains(sysText, "<model>") || !strings.Contains(sysText, "<cwd>") {
+		t.Fatalf("systemInstruction missing pi-shape sections: %q", sysText)
 	}
-	toolNames := make(map[string]bool)
-	var cmdDesc string
+	var toolNames []string
+	var bashDesc string
 	for _, tg := range firstReq.Tools {
 		for _, fn := range tg.FunctionDeclarations {
-			toolNames[fn.Name] = true
-			if fn.Name == "command" {
-				cmdDesc = fn.Description
+			toolNames = append(toolNames, fn.Name)
+			if fn.Name == "bash" {
+				bashDesc = fn.Description
 			}
 		}
 	}
-	if !strings.Contains(sysText, "ls, grep, find") {
-		t.Fatalf("systemInstruction missing ls/grep/find guidance: %q", sysText)
+	if !strings.Contains(sysText, "ls, rg, find") {
+		t.Fatalf("systemInstruction missing ls, rg, find guidance: %q", sysText)
 	}
-	wantCmdDesc := "Execute a shell command in the current working directory and return stdout and stderr; output is truncated to 50KB with the full output saved to a log file."
-	if cmdDesc != wantCmdDesc {
-		t.Fatalf("command tool description = %q, want %q", cmdDesc, wantCmdDesc)
+	wantBashDesc := "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds."
+	if bashDesc != wantBashDesc {
+		t.Fatalf("bash tool description = %q, want %q", bashDesc, wantBashDesc)
 	}
-	for _, gone := range []string{"grep", "glob"} {
-		if toolNames[gone] {
+	toolSet := make(map[string]bool, len(toolNames))
+	for _, n := range toolNames {
+		toolSet[n] = true
+	}
+	for _, gone := range []string{"grep", "glob", "command"} {
+		if toolSet[gone] {
 			t.Fatalf("removed tool %q still exposed to model: %v", gone, toolNames)
 		}
 	}
-	for _, want := range []string{"read", "write", "edit", "command"} {
-		if !toolNames[want] {
+	for _, want := range []string{"read", "bash", "edit", "write"} {
+		if !toolSet[want] {
 			t.Fatalf("expected tool %q missing from model tools: %v", want, toolNames)
 		}
 	}
