@@ -191,15 +191,30 @@ func TestBuildBuiltinToolPrompt(t *testing.T) {
 			return fantasy.ToolResponse{}, nil
 		})
 	}
+	// Exact default tool set prompt.
+	wantDefault := "You are a coding assistant running inside rla, a agent harness. Help users finish tasks. Do not speculate on unseen requirements or expand scope; once relevant checks pass, stop and finish unless new changes or failures require more work.\n\n" +
+		"<tools>\n" +
+		"- read: Read file contents. Use read to examine files instead of cat or sed.\n" +
+		"- command: Execute commands (ls, grep, find, rg, etc.). You can freely combine commands.\n" +
+		"- edit: Make precise file edits with exact text replacement, including multiple disjoint edits in one call. Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.\n" +
+		"- write: Create or overwrite files. Use only for new files or complete rewrites.\n" +
+		"</tools>\n\n" +
+		"Batch independent tool calls in one step to run in parallel; sequence only dependent calls."
+	gotDefault := buildBuiltinToolPrompt([]fantasy.AgentTool{
+		mk("read", ""),
+		mk("write", ""),
+		mk("edit", ""),
+		mk("command", ""),
+	})
+	if gotDefault != wantDefault {
+		t.Fatalf("default prompt mismatch:\ngot:\n%s\nwant:\n%s", gotDefault, wantDefault)
+	}
 	// Subset without web tools, plus an MCP tool.
 	got := buildBuiltinToolPrompt([]fantasy.AgentTool{
-		mk("read", "Read file"),
-		mk("edit", "Edit file"),
+		mk("read", "Read"),
+		mk("edit", "Edit"),
 		mk("mcp__docs__search", "Search internal docs"),
 	})
-	if !strings.HasPrefix(got, "You are an assistant running inside rla, a lightweight agent harness. Complete the user's task, then finish.") {
-		t.Fatalf("unexpected opening line in %q", got)
-	}
 	for _, want := range []string{"- read: ", "- edit: ", "- mcp__docs__search: Search internal docs"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("missing %q in %q", want, got)
@@ -208,6 +223,22 @@ func TestBuildBuiltinToolPrompt(t *testing.T) {
 	for _, absent := range []string{"- command:", "- write:", "- web_fetch:", "- web_search:", "- browser:"} {
 		if strings.Contains(got, absent) {
 			t.Fatalf("unexpected tool %q in %q", absent, got)
+		}
+	}
+	// Web tools included when present.
+	gotWeb := buildBuiltinToolPrompt([]fantasy.AgentTool{
+		mk("read", ""),
+		mk("web_fetch", ""),
+		mk("web_search", ""),
+		mk("browser", ""),
+	})
+	for _, want := range []string{
+		"- web_fetch: Fetch a public HTTP(S) page with bounded output.",
+		"- web_search: Search the web for current information.",
+		"- browser: Use a browser: open a URL, snapshot page text, screenshot to a PNG file, click or type. Open a page before other actions; screenshot returns a file path, not an image the model can see.",
+	} {
+		if !strings.Contains(gotWeb, want) {
+			t.Fatalf("missing %q in %q", want, gotWeb)
 		}
 	}
 }

@@ -267,7 +267,7 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		}
 		return nil
 	}
-	read := fantasy.NewAgentTool("read", "Read file", func(ctx context.Context, in pathInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	read := fantasy.NewAgentTool("read", "Read the contents of a file; without start/end returns at most the first 250 lines or 16KB, use start/end or byte_offset to continue.", func(ctx context.Context, in pathInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		p, e := work.path(in.Path)
 		if e != nil && e.Error() != "exit status 1" {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
@@ -300,6 +300,10 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		}
 		lines := splitFileLines(b)
 		start, end := in.Start, in.End
+		lineCap, byteCap := maxReadLines, maxReadBytes
+		if in.Start <= 0 && in.End <= 0 {
+			lineCap, byteCap = defaultReadLines, defaultReadBytes
+		}
 		if start < 1 {
 			start = 1
 		}
@@ -315,9 +319,9 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		if end <= 0 || end > len(lines) {
 			end = len(lines)
 		}
-		return fantasy.NewTextResponse(formatReadRange(lines, in.Path, start, end)), nil
+		return fantasy.NewTextResponse(formatReadRange(lines, in.Path, start, end, lineCap, byteCap)), nil
 	})
-	write := fantasy.NewAgentTool("write", "Write file", func(ctx context.Context, in writeInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	write := fantasy.NewAgentTool("write", "Create or overwrite a file, creating parent directories as needed.", func(ctx context.Context, in writeInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		if e := guard(ctx, "write "+in.Path); e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
@@ -354,7 +358,7 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		}
 		return fantasy.NewTextResponse(fmt.Sprintf("Edited %s (%d replacements)", in.Path, len(in.Edits))), nil
 	})
-	command := fantasy.NewAgentTool("command", "Run command", func(ctx context.Context, in commandInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	command := fantasy.NewAgentTool("command", "Execute a shell command in the current working directory and return stdout and stderr; output is truncated to 50KB with the full output saved to a log file.", func(ctx context.Context, in commandInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		description := "Run command in " + work.root + ": " + in.Command
 		if note := permissionNote(ctx); note != "" {
 			description += "\n" + note
@@ -448,13 +452,16 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		return fantasy.NewTextResponse(out), nil
 	})
 	parallel(read)
-	extra := webTools(req, s.browserFor(req.SessionID), s.searchAdapter, filepath.Join(s.root, "screenshots"))
-	for _, x := range extra {
-		if x.Info().Name == "web_fetch" || x.Info().Name == "web_search" {
-			parallel(x)
+	all := []fantasy.AgentTool{read, write, edit, command}
+	if os.Getenv("RLA_WEB_TOOLS") == "1" {
+		extra := webTools(req, s.browserFor(req.SessionID), s.searchAdapter, filepath.Join(s.root, "screenshots"))
+		for _, x := range extra {
+			if x.Info().Name == "web_fetch" || x.Info().Name == "web_search" {
+				parallel(x)
+			}
 		}
+		all = append(all, extra...)
 	}
-	all := append([]fantasy.AgentTool{read, write, edit, command}, extra...)
 	usedNames := make(map[string]bool, len(all))
 	for _, t := range all {
 		usedNames[t.Info().Name] = true
@@ -482,6 +489,8 @@ const (
 	commandInlineBytes  = 50 * 1024
 	commandPreviewBytes = 4 * 1024
 	maxCommandLogBytes  = 1 << 20
+	defaultReadBytes    = 16 * 1024
+	defaultReadLines    = 250
 	maxReadBytes        = 50 * 1024
 	maxReadLines        = 2000
 	maxSearchBytes      = 16 * 1024
@@ -509,7 +518,7 @@ func splitFileLines(b []byte) []string {
 	return strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
 }
 
-func formatReadRange(lines []string, path string, start, end int) string {
+func formatReadRange(lines []string, path string, start, end, lineCap, byteCap int) string {
 	total := len(lines)
 	if total == 0 {
 		return fmt.Sprintf("[%s: 0 lines]\n", path)
@@ -529,14 +538,14 @@ func formatReadRange(lines []string, path string, start, end int) string {
 	shownEnd := start - 1
 	headerReserve := len(path) + 64
 	for i := start; i <= end; i++ {
-		if i-start >= maxReadLines {
-			footer = fmt.Sprintf("[output truncated; showing lines %d-%d of %d (%d-line limit); continue with start=%d]\n", start, i-1, total, maxReadLines, i)
+		if i-start >= lineCap {
+			footer = fmt.Sprintf("[output truncated; showing lines %d-%d of %d (%d-line limit); continue with start=%d]\n", start, i-1, total, lineCap, i)
 			break
 		}
 		line := strings.ToValidUTF8(lines[i-1], "?")
-		if headerReserve+body.Len()+len(line)+1 > maxReadBytes {
+		if headerReserve+body.Len()+len(line)+1 > byteCap {
 			if i == start {
-				count := max(0, maxReadBytes-headerReserve-1)
+				count := max(0, byteCap-headerReserve-1)
 				if count > len(line) {
 					count = len(line)
 				}
@@ -546,9 +555,9 @@ func formatReadRange(lines []string, path string, start, end int) string {
 				body.WriteString(line[:count])
 				body.WriteByte('\n')
 				shownEnd = i
-				footer = fmt.Sprintf("[output truncated; showing line %d of %d (50KB limit); continue with byte_offset=%d]\n", i, total, offset+count)
+				footer = fmt.Sprintf("[output truncated; showing line %d of %d (%dKB limit); continue with byte_offset=%d]\n", i, total, byteCap/1024, offset+count)
 			} else {
-				footer = fmt.Sprintf("[output truncated; showing lines %d-%d of %d (50KB limit); continue with start=%d]\n", start, i-1, total, i)
+				footer = fmt.Sprintf("[output truncated; showing lines %d-%d of %d (%dKB limit); continue with start=%d]\n", start, i-1, total, byteCap/1024, i)
 			}
 			break
 		}

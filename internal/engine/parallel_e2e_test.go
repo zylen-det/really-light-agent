@@ -503,6 +503,7 @@ func TestParallelE2E_CommandModesAndPermissions(t *testing.T) {
 
 func TestParallelE2E_BrowserMCPAndHooks(t *testing.T) {
 	t.Run("browser calls are serialized", func(t *testing.T) {
+		t.Setenv("RLA_WEB_TOOLS", "1")
 		dir := t.TempDir()
 		ts := tools.New(dir)
 		ts.SetHome("")

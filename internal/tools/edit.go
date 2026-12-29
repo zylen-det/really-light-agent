@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	editToolDescription = "Edit file"
+	editToolDescription = "Edit a single file using exact text replacement; every edits[].oldText must match a unique, non-overlapping region of the original file."
 	missHintMaxLines    = 12
 )
 

@@ -37,9 +37,9 @@ func TestIndependentToolsMarkedParallel(t *testing.T) {
 	}
 	for _, x := range xs {
 		switch x.Info().Name {
-		case "grep", "glob":
-			t.Errorf("removed tool %s should not be registered", x.Info().Name)
-		case "read", "web_fetch", "web_search":
+		case "grep", "glob", "web_fetch", "web_search", "browser":
+			t.Errorf("tool %s should not be registered by default", x.Info().Name)
+		case "read":
 			if !x.Info().Parallel {
 				t.Errorf("%s not parallel", x.Info().Name)
 			}
@@ -47,6 +47,32 @@ func TestIndependentToolsMarkedParallel(t *testing.T) {
 			if x.Info().Parallel {
 				t.Errorf("command should not be statically marked parallel")
 			}
+		}
+	}
+
+	t.Setenv("RLA_WEB_TOOLS", "1")
+	xs, e = s.Tools(context.Background(), session.Request{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	seenWeb := map[string]bool{}
+	for _, x := range xs {
+		switch x.Info().Name {
+		case "web_fetch", "web_search":
+			seenWeb[x.Info().Name] = true
+			if !x.Info().Parallel {
+				t.Errorf("%s not parallel", x.Info().Name)
+			}
+		case "browser":
+			seenWeb["browser"] = true
+			if x.Info().Parallel {
+				t.Errorf("browser should not be statically marked parallel")
+			}
+		}
+	}
+	for _, name := range []string{"web_fetch", "web_search", "browser"} {
+		if !seenWeb[name] {
+			t.Errorf("expected %s when RLA_WEB_TOOLS=1", name)
 		}
 	}
 }
@@ -530,6 +556,7 @@ func TestReadableHTMLBoundsAndSkipsScript(t *testing.T) {
 	}
 }
 func TestConfiguredSearchAdapter(t *testing.T) {
+	t.Setenv("RLA_WEB_TOOLS", "1")
 	s := New(t.TempDir())
 	s.ConfigureSearch(func(context.Context, string, int) (string, error) { return "local-result", nil })
 	req := session.Request{Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}
@@ -562,6 +589,7 @@ func TestEnvConfiguredSearchAdapter(t *testing.T) {
 		w.Write([]byte(`{"results":["local"]}`))
 	}))
 	defer srv.Close()
+	t.Setenv("RLA_WEB_TOOLS", "1")
 	t.Setenv("RLA_SEARCH_URL", srv.URL)
 	s := New(t.TempDir())
 	req := session.Request{Authorize: func(context.Context, string, string) (bool, error) { return true, nil }}

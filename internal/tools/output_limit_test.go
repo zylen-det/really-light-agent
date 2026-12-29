@@ -84,6 +84,38 @@ func TestReadExplicitRangeRespectsLineAndByteCaps(t *testing.T) {
 	}
 }
 
+func TestReadDefaultCapsAndSmallWhole(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "small.txt"), []byte(strings.Repeat("ok\n", 50)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "lines300.txt"), []byte(strings.Repeat("line\n", 300)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	wideLine := strings.Repeat("w", 180) + "\n"
+	if err := os.WriteFile(filepath.Join(root, "bytes20k.txt"), []byte(strings.Repeat(wideLine, 120)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	set := New(root)
+	defer set.Close()
+	read := toolByName(t, set, session.Request{CWD: root}, "read")
+
+	smallRes, err := read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"small.txt"}`})
+	if err != nil || smallRes.IsError || strings.Contains(smallRes.Content, "[output truncated") || !strings.Contains(smallRes.Content, "[small.txt: lines 1-50 of 50]") {
+		t.Fatalf("small file result=%q err=%v", smallRes.Content, err)
+	}
+
+	lineRes, err := read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"lines300.txt"}`})
+	if err != nil || lineRes.IsError || !strings.Contains(lineRes.Content, "[output truncated; showing lines 1-250 of 300 (250-line limit); continue with start=251]") {
+		t.Fatalf("default line cap result=%q err=%v", lineRes.Content, err)
+	}
+
+	byteRes, err := read.Run(context.Background(), fantasy.ToolCall{Input: `{"path":"bytes20k.txt"}`})
+	if err != nil || byteRes.IsError || !strings.Contains(byteRes.Content, "of 120 (16KB limit); continue with start=") || len(byteRes.Content) > defaultReadBytes+200 {
+		t.Fatalf("default byte cap len=%d err=%v tail=%q", len(byteRes.Content), err, byteRes.Content[max(0, len(byteRes.Content)-120):])
+	}
+}
+
 func TestLimitedWriterAcceptsFullWritesAfterTruncation(t *testing.T) {
 	var b bytes.Buffer
 	w := &limitedWriter{w: &b, n: 3}

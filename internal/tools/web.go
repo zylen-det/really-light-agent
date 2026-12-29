@@ -52,7 +52,7 @@ func webTools(req session.Request, browser *browserState, adapter SearchAdapter,
 		}
 		return nil
 	}
-	fetch := fantasy.NewAgentTool("web_fetch", "Fetch URL", func(ctx context.Context, in fetchInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	fetch := fantasy.NewAgentTool("web_fetch", "Fetch a public HTTP(S) page and return its bounded text content.", func(ctx context.Context, in fetchInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		if e := authorize(ctx, "Fetch external URL "+in.URL); e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
@@ -62,7 +62,7 @@ func webTools(req session.Request, browser *browserState, adapter SearchAdapter,
 		}
 		return fantasy.NewTextResponse(b), nil
 	})
-	search := fantasy.NewAgentTool("web_search", "Web search", func(ctx context.Context, in searchInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	search := fantasy.NewAgentTool("web_search", "Search the web for current information and return bounded results.", func(ctx context.Context, in searchInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		if e := authorize(ctx, "Search the web for "+in.Query); e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
@@ -81,7 +81,7 @@ func webTools(req session.Request, browser *browserState, adapter SearchAdapter,
 		}
 		return fantasy.NewTextResponse(b), nil
 	})
-	btool := fantasy.NewAgentTool("browser", "Browser", func(ctx context.Context, in browserInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	btool := fantasy.NewAgentTool("browser", "Control a headless browser session to open URLs, snapshot page text, take screenshots, or click and type.", func(ctx context.Context, in browserInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		if e := authorize(ctx, "Browser "+in.Action+" "+in.URL+" "+in.Ref); e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}

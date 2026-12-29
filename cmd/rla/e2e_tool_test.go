@@ -930,8 +930,8 @@ func TestReadLargeChunkTruncationAndContinuationE2E(t *testing.T) {
 			// 2) Default read of 2500-line file.
 			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"big.txt\"}}}]},\"finishReason\":\"STOP\"}]}\n\n")
 		case 3:
-			big1 := extractToolResult(string(body), "[big.txt: lines 1-2000 of 2500]")
-			if !strings.Contains(big1, "line-2000\n[output truncated; showing lines 1-2000 of 2500 (2000-line limit); continue with start=2001]") || strings.Contains(big1, "line-2001") {
+			big1 := extractToolResult(string(body), "[big.txt: lines 1-250 of 2500]")
+			if !strings.Contains(big1, "line-250\n[output truncated; showing lines 1-250 of 2500 (250-line limit); continue with start=251]") || strings.Contains(big1, "line-251") {
 				t.Fatalf("big.txt first chunk unexpected: tail=%q", big1[max(0, len(big1)-200):])
 			}
 			// 3) Follow continuation offset start=2001.
@@ -948,12 +948,12 @@ func TestReadLargeChunkTruncationAndContinuationE2E(t *testing.T) {
 			if !strings.Contains(editOut, "Edited big.txt (1 replacements)") {
 				t.Fatalf("edit after truncated read failed: %q", editOut)
 			}
-			// 5) Default read of wide.txt (>50KB in <2000 lines).
+			// 5) Default read of wide.txt (>16KB in <250 lines).
 			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"wide.txt\"}}}]},\"finishReason\":\"STOP\"}]}\n\n")
 		case 6:
 			wide1 := extractToolResult(string(body), "[wide.txt: lines ")
-			if !strings.Contains(wide1, "of 600 (50KB limit); continue with start=") {
-				t.Fatalf("wide.txt first chunk missing 50KB notice: tail=%q", wide1[max(0, len(wide1)-200):])
+			if !strings.Contains(wide1, "of 400 (16KB limit); continue with start=") {
+				t.Fatalf("wide.txt first chunk missing 16KB notice: tail=%q", wide1[max(0, len(wide1)-200):])
 			}
 			const marker = "continue with start="
 			pos := strings.LastIndex(wide1, marker)
@@ -964,13 +964,13 @@ func TestReadLargeChunkTruncationAndContinuationE2E(t *testing.T) {
 			if end := strings.IndexByte(tail, ']'); end > 0 {
 				tail = tail[:end]
 			}
-			if _, err := fmt.Sscanf(tail, "%d", &nextWideStart); err != nil || nextWideStart <= 1 || nextWideStart >= 600 {
+			if _, err := fmt.Sscanf(tail, "%d", &nextWideStart); err != nil || nextWideStart <= 1 || nextWideStart >= 400 {
 				t.Fatalf("bad nextWideStart from %q: %v", tail, err)
 			}
 			fmt.Fprintf(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"wide.txt\",\"start\":%d}}}]},\"finishReason\":\"STOP\"}]}\n\n", nextWideStart)
 		default:
-			wide2 := extractToolResult(string(body), fmt.Sprintf("[wide.txt: lines %d-600 of 600]", nextWideStart))
-			if !strings.Contains(wide2, fmt.Sprintf("[wide.txt: lines %d-600 of 600]", nextWideStart)) || strings.Contains(wide2, "[output truncated;") {
+			wide2 := extractToolResult(string(body), fmt.Sprintf("[wide.txt: lines %d-400 of 400]", nextWideStart))
+			if !strings.Contains(wide2, fmt.Sprintf("[wide.txt: lines %d-400 of 400]", nextWideStart)) || strings.Contains(wide2, "[output truncated;") {
 				t.Fatalf("wide.txt continuation unexpected: tail=%q", wide2[max(0, len(wide2)-200):])
 			}
 			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"All reads verified.\"}]},\"finishReason\":\"STOP\"}]}\n\n")
@@ -991,7 +991,7 @@ func TestReadLargeChunkTruncationAndContinuationE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 	wideLine := strings.Repeat("w", 140) + "\n"
-	if err := os.WriteFile(filepath.Join(workDir, "wide.txt"), []byte(strings.Repeat(wideLine, 600)), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(workDir, "wide.txt"), []byte(strings.Repeat(wideLine, 400)), 0600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1103,8 +1103,9 @@ func TestReadLargeChunkTruncationAndContinuationE2E(t *testing.T) {
 	if !strings.Contains(sysText, "ls, grep, find") {
 		t.Fatalf("systemInstruction missing ls/grep/find guidance: %q", sysText)
 	}
-	if cmdDesc != "Run command" {
-		t.Fatalf("command tool description = %q, want %q", cmdDesc, "Run command")
+	wantCmdDesc := "Execute a shell command in the current working directory and return stdout and stderr; output is truncated to 50KB with the full output saved to a log file."
+	if cmdDesc != wantCmdDesc {
+		t.Fatalf("command tool description = %q, want %q", cmdDesc, wantCmdDesc)
 	}
 	for _, gone := range []string{"grep", "glob"} {
 		if toolNames[gone] {

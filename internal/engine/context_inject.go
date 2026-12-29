@@ -76,19 +76,19 @@ type builtinToolPromptEntry struct {
 var builtinToolPromptOrder = []builtinToolPromptEntry{
 	{
 		name: "read",
-		desc: "Read the contents of a file instead of cat or sed. Output is truncated to 2000 lines or 50KB (whichever is hit first). Use start/end for large files, byte_offset/byte_limit to continue.",
+		desc: "Read file contents. Use read to examine files instead of cat or sed.",
 	},
 	{
 		name: "command",
-		desc: "Execute a shell command in the current working directory, e.g. ls, grep, find. Returns stdout and stderr. Output is truncated to 50KB. If truncated, full output is saved to a log file. background=true runs it in the background and returns a /ps ID.",
+		desc: "Execute commands (ls, grep, find, rg, etc.). You can freely combine commands.",
 	},
 	{
 		name: "edit",
-		desc: "Edit a single file using exact text replacement via edits:[{oldText,newText}] (length-1 array for one change). Batch all changes to a file in one call. Every oldText must match a unique, non-overlapping region of the original file (add context if duplicate; insert via surrounding lines; \"\" deletes). Merge nearby changes; do not include large unchanged regions.",
+		desc: "Make precise file edits with exact text replacement, including multiple disjoint edits in one call. Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.",
 	},
 	{
 		name: "write",
-		desc: "Create or overwrite a file. Use only for new files or complete rewrites.",
+		desc: "Create or overwrite files. Use only for new files or complete rewrites.",
 	},
 	{
 		name: "web_fetch",
@@ -135,7 +135,7 @@ func buildBuiltinToolPrompt(ts []fantasy.AgentTool) string {
 			lines = append(lines, "- "+info.Name)
 		}
 	}
-	return "You are an assistant running inside rla, a lightweight agent harness. Complete the user's task, then finish. You have the following tools:\n\n<tools>\n" +
+	return "You are a coding assistant running inside rla, a agent harness. Help users finish tasks. Do not speculate on unseen requirements or expand scope; once relevant checks pass, stop and finish unless new changes or failures require more work.\n\n<tools>\n" +
 		strings.Join(lines, "\n") +
 		"\n</tools>\n\nBatch independent tool calls in one step to run in parallel; sequence only dependent calls."
 }

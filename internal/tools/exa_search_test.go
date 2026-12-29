@@ -44,6 +44,7 @@ func TestExaMCPReceivesQueryAndPropagatesToolErrors(t *testing.T) {
 }
 
 func TestSearchAuthorizationAndOutputLimit(t *testing.T) {
+	t.Setenv("RLA_WEB_TOOLS", "1")
 	set := New(t.TempDir())
 	defer set.Close()
 	called := false
