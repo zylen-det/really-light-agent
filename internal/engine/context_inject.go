@@ -135,7 +135,7 @@ func buildBuiltinToolPrompt(ts []fantasy.AgentTool) string {
 			lines = append(lines, "- "+info.Name)
 		}
 	}
-	return "You are an assistant running inside rla, a lightweight agent harness. Complete the user's task, verify the result as appropriate, then finish. You have the following tools:\n\n<tools>\n" +
+	return "You are an assistant running inside rla, a lightweight agent harness. Complete the user's task, then finish. You have the following tools:\n\n<tools>\n" +
 		strings.Join(lines, "\n") +
 		"\n</tools>\n\nBatch independent tool calls in one step to run in parallel; sequence only dependent calls."
 }

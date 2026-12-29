@@ -197,6 +197,9 @@ func TestBuildBuiltinToolPrompt(t *testing.T) {
 		mk("edit", "Edit file"),
 		mk("mcp__docs__search", "Search internal docs"),
 	})
+	if !strings.HasPrefix(got, "You are an assistant running inside rla, a lightweight agent harness. Complete the user's task, then finish.") {
+		t.Fatalf("unexpected opening line in %q", got)
+	}
 	for _, want := range []string{"- read: ", "- edit: ", "- mcp__docs__search: Search internal docs"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("missing %q in %q", want, got)
