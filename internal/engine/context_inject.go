@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"charm.land/fantasy"
 )
 
 // agentFilenames are the project context files checked in each directory,
@@ -66,8 +68,77 @@ func DiscoverAgentMD(cwd string) string {
 	return ""
 }
 
-// builtinToolPrompt directs cross-tool batching of independent calls.
-const builtinToolPrompt = "Batch independent tool calls in one step to run in parallel; sequence only dependent calls."
+type builtinToolPromptEntry struct {
+	name string
+	desc string
+}
+
+var builtinToolPromptOrder = []builtinToolPromptEntry{
+	{
+		name: "read",
+		desc: "Read the contents of a file instead of cat or sed. Output is truncated to 2000 lines or 50KB (whichever is hit first). Use start/end for large files, byte_offset/byte_limit to continue.",
+	},
+	{
+		name: "command",
+		desc: "Execute a shell command in the current working directory, e.g. ls, grep, find. Returns stdout and stderr. Output is truncated to 50KB. If truncated, full output is saved to a log file. background=true runs it in the background and returns a /ps ID.",
+	},
+	{
+		name: "edit",
+		desc: "Edit a single file using exact text replacement via edits:[{oldText,newText}] (length-1 array for one change). Batch all changes to a file in one call. Every oldText must match a unique, non-overlapping region of the original file (add context if duplicate; insert via surrounding lines; \"\" deletes). Merge nearby changes; do not include large unchanged regions.",
+	},
+	{
+		name: "write",
+		desc: "Create or overwrite a file. Use only for new files or complete rewrites.",
+	},
+	{
+		name: "web_fetch",
+		desc: "Fetch a public HTTP(S) page with bounded output.",
+	},
+	{
+		name: "web_search",
+		desc: "Search the web for current information.",
+	},
+	{
+		name: "browser",
+		desc: "Use a browser: open a URL, snapshot page text, screenshot to a PNG file, click or type. Open a page before other actions; screenshot returns a file path, not an image the model can see.",
+	},
+}
+
+// buildBuiltinToolPrompt assembles the system prompt with only the tools
+// actually enabled for the current run.
+func buildBuiltinToolPrompt(ts []fantasy.AgentTool) string {
+	if len(ts) == 0 {
+		return ""
+	}
+	present := make(map[string]fantasy.ToolInfo, len(ts))
+	for _, t := range ts {
+		info := t.Info()
+		present[info.Name] = info
+	}
+	var lines []string
+	emitted := make(map[string]bool, len(ts))
+	for _, entry := range builtinToolPromptOrder {
+		if _, ok := present[entry.name]; ok {
+			lines = append(lines, "- "+entry.name+": "+entry.desc)
+			emitted[entry.name] = true
+		}
+	}
+	for _, t := range ts {
+		info := t.Info()
+		if emitted[info.Name] {
+			continue
+		}
+		desc := strings.TrimSpace(info.Description)
+		if desc != "" {
+			lines = append(lines, "- "+info.Name+": "+desc)
+		} else {
+			lines = append(lines, "- "+info.Name)
+		}
+	}
+	return "You are an assistant running inside rla, a lightweight agent harness. Complete the user's task, verify the result as appropriate, then finish. You have the following tools:\n\n<tools>\n" +
+		strings.Join(lines, "\n") +
+		"\n</tools>\n\nBatch independent tool calls in one step to run in parallel; sequence only dependent calls."
+}
 
 // systemContext combines global and project context into a single system
 // prompt string. Returns empty if neither source has content.

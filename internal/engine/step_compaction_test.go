@@ -97,7 +97,11 @@ func TestLongTurnCompactsBetweenStepsAndContinues(t *testing.T) {
 		t.Fatalf("compactions=%d answer=%q", count, answer)
 	}
 	for _, call := range lm.calls[1:] {
-		if len(call.Prompt) < 3 || call.Prompt[0].Role != fantasy.MessageRoleUser || !strings.Contains(call.Prompt[0].Content[0].(fantasy.TextPart).Text, "add a message selector") {
+		idx := 0
+		if len(call.Prompt) > 0 && call.Prompt[0].Role == fantasy.MessageRoleSystem {
+			idx = 1
+		}
+		if len(call.Prompt) < idx+3 || call.Prompt[idx].Role != fantasy.MessageRoleUser || !strings.Contains(call.Prompt[idx].Content[0].(fantasy.TextPart).Text, "add a message selector") {
 			t.Fatalf("summary lost between steps: %+v", call.Prompt)
 		}
 		toolResults := 0

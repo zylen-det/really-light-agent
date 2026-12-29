@@ -955,11 +955,8 @@ func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session
 	// AGENT.md) as a leading system message. Placed after compaction so
 	// instructions come first.
 	var sysParts []string
-	for _, t := range ts {
-		if t.Info().Name == "command" {
-			sysParts = append(sysParts, builtinToolPrompt)
-			break
-		}
+	if toolPrompt := buildBuiltinToolPrompt(ts); toolPrompt != "" {
+		sysParts = append(sysParts, toolPrompt)
 	}
 	if userSys := systemContext(r.root, req.CWD); userSys != "" {
 		sysParts = append(sysParts, userSys)
@@ -1549,14 +1546,29 @@ func (r *Runner) stream(ctx context.Context, lm fantasy.LanguageModel, ts []fant
 			mu.Lock()
 			hadPrior := !policy.cache.LastRequest.IsZero()
 			policy.cache.LastRequest = time.Now()
-			if built.InputKnown {
-				if built.CacheKnown && (built.CacheRead > 0 || built.CacheWrite > 0) {
-					policy.cache.LastCacheKnown = true
-					policy.cache.LastCacheHit = true
-				} else if hadPrior {
-					policy.cache.LastCacheKnown = true
+			if built.InputKnown && built.CacheKnown {
+				policy.cache.LastCacheKnown = true
+				switch {
+				case hadPrior && built.InputTotal >= 4096 && built.CacheRead == 0 && built.CacheWrite == 0:
 					policy.cache.LastCacheHit = false
+					policy.cache.LowCacheStreak = 0
+				case built.CacheWrite > 0:
+					policy.cache.LastCacheHit = true
+					policy.cache.LowCacheStreak = 0
+				case hadPrior && built.InputTotal >= 4096 && built.CacheRead > 0 &&
+					(built.CacheRead+built.CacheWrite)*4 < built.InputTotal &&
+					built.CacheRead <= policy.cache.LastCacheRead:
+					policy.cache.LowCacheStreak++
+					if policy.cache.LowCacheStreak >= 2 {
+						policy.cache.LastCacheHit = false
+					} else {
+						policy.cache.LastCacheHit = true
+					}
+				default:
+					policy.cache.LastCacheHit = true
+					policy.cache.LowCacheStreak = 0
 				}
+				policy.cache.LastCacheRead = built.CacheRead
 			}
 			compaction.lastUsed = built.ContextUsed
 			closeNow := stepOpen && (expectedToolCalls == 0 || abnormalFinish)

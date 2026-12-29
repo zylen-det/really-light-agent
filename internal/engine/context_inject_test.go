@@ -1,9 +1,13 @@
 package engine
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"charm.land/fantasy"
 )
 
 func TestGlobalSystemContextReadWrite(t *testing.T) {
@@ -174,6 +178,33 @@ func TestExpandSkillRefs(t *testing.T) {
 	} {
 		if got := expandSkillRefs(c.in, lookup); got != c.want {
 			t.Errorf("expandSkillRefs(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+func TestBuildBuiltinToolPrompt(t *testing.T) {
+	if got := buildBuiltinToolPrompt(nil); got != "" {
+		t.Fatalf("expected empty prompt for no tools, got %q", got)
+	}
+	mk := func(name, desc string) fantasy.AgentTool {
+		return fantasy.NewAgentTool(name, desc, func(_ context.Context, _ struct{}, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+			return fantasy.ToolResponse{}, nil
+		})
+	}
+	// Subset without web tools, plus an MCP tool.
+	got := buildBuiltinToolPrompt([]fantasy.AgentTool{
+		mk("read", "Read file"),
+		mk("edit", "Edit file"),
+		mk("mcp__docs__search", "Search internal docs"),
+	})
+	for _, want := range []string{"- read: ", "- edit: ", "- mcp__docs__search: Search internal docs"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in %q", want, got)
+		}
+	}
+	for _, absent := range []string{"- command:", "- write:", "- web_fetch:", "- web_search:", "- browser:"} {
+		if strings.Contains(got, absent) {
+			t.Fatalf("unexpected tool %q in %q", absent, got)
 		}
 	}
 }

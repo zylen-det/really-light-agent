@@ -369,51 +369,34 @@ func TestParallelE2E_CommandModesAndPermissions(t *testing.T) {
 		}
 	})
 
-	t.Run("parallel=true commands run concurrently and wait for prior writes", func(t *testing.T) {
+	t.Run("multiple commands serialize even if parallel=true is passed", func(t *testing.T) {
 		dir := t.TempDir()
 		ts := tools.New(dir)
 		ts.SetHome("")
 		defer ts.Close()
 
-		var entered atomic.Int32
-		bothEntered := make(chan struct{})
-		ts.AddPreToolHook(func(ctx context.Context, _ session.Request, call *fantasy.ToolCall) (context.Context, error) {
-			if call.Name == "command" {
-				if entered.Add(1) == 2 {
-					close(bothEntered)
-				}
-				select {
-				case <-bothEntered:
-				case <-time.After(2 * time.Second):
-					return nil, fmt.Errorf("barrier timeout: parallel=true commands did not run concurrently")
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				}
-			}
+		var mu sync.Mutex
+		var trace []string
+		ts.AddPreToolHook(func(_ context.Context, _ session.Request, call *fantasy.ToolCall) (context.Context, error) {
+			mu.Lock()
+			trace = append(trace, "start:"+call.ID)
+			mu.Unlock()
 			return nil, nil
 		})
+		ts.AddPostToolHook(func(_ context.Context, _ session.Request, call fantasy.ToolCall, _ *fantasy.ToolResponse, _ error) error {
+			mu.Lock()
+			trace = append(trace, "end:"+call.ID)
+			mu.Unlock()
+			return nil
+		})
 
-		var cmdOut string
 		lm := &fakeStepModel{
-			steps: func(step int, call fantasy.Call) []fantasy.StreamPart {
+			steps: func(step int, _ fantasy.Call) []fantasy.StreamPart {
 				if step == 0 {
 					return []fantasy.StreamPart{
-						{Type: fantasy.StreamPartTypeToolCall, ID: "w0", ToolCallName: "write", ToolCallInput: `{"path":"a.txt","content":"fresh"}`},
-						{Type: fantasy.StreamPartTypeToolCall, ID: "c1", ToolCallName: "command", ToolCallInput: `{"command":"cat a.txt","parallel":true}`},
-						{Type: fantasy.StreamPartTypeToolCall, ID: "c2", ToolCallName: "command", ToolCallInput: `{"command":"printf ok","parallel":true}`},
-						{Type: fantasy.StreamPartTypeToolCall, ID: "w1", ToolCallName: "write", ToolCallInput: `{"path":"a.txt","content":"after"}`},
+						{Type: fantasy.StreamPartTypeToolCall, ID: "c1", ToolCallName: "command", ToolCallInput: `{"command":"echo one","parallel":true}`},
+						{Type: fantasy.StreamPartTypeToolCall, ID: "c2", ToolCallName: "command", ToolCallInput: `{"command":"echo two","parallel":true}`},
 						{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls},
-					}
-				}
-				for _, m := range call.Prompt {
-					if m.Role == fantasy.MessageRoleTool {
-						for _, p := range m.Content {
-							if tr, ok := p.(fantasy.ToolResultPart); ok && tr.ToolCallID == "c1" {
-								if txt, ok := tr.Output.(fantasy.ToolResultOutputContentText); ok {
-									cmdOut = txt.Text
-								}
-							}
-						}
 					}
 				}
 				return []fantasy.StreamPart{{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop}}
@@ -423,16 +406,13 @@ func TestParallelE2E_CommandModesAndPermissions(t *testing.T) {
 		if err := runner.Run(context.Background(), session.Request{CWD: dir, Model: "fake/m", Prompt: "go", Authorize: allowAll}, func(session.Event) {}); err != nil {
 			t.Fatal(err)
 		}
-		if cmdOut != "fresh" {
-			t.Fatalf("parallel command saw %q, want %q (after w0, before w1)", cmdOut, "fresh")
-		}
-		got, _ := os.ReadFile(filepath.Join(dir, "a.txt"))
-		if string(got) != "after" {
-			t.Fatalf("final a.txt = %q, want %q", string(got), "after")
+		want := []string{"start:c1", "end:c1", "start:c2", "end:c2"}
+		if !slices.Equal(trace, want) {
+			t.Fatalf("trace = %v, want %v", trace, want)
 		}
 	})
 
-	t.Run("parallel=true command still requires serialized permission prompts", func(t *testing.T) {
+	t.Run("multiple commands serialize permission prompts", func(t *testing.T) {
 		stateDir := t.TempDir()
 		workDir := t.TempDir()
 		ts := tools.New(workDir)

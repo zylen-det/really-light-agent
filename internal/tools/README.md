@@ -1,6 +1,6 @@
 # Native tools
 
-Command output over 8 KiB is kept in a workspace-relative `.rla-outputs` file
+Command output over 50 KiB is kept in a workspace-relative `.rla-outputs` file
 up to a 1 MiB cap; the result includes the byte count and 4 KiB head and tail
 previews, including when the command fails. Output exceeding 1 MiB terminates
 the command and reports the cap with narrowing guidance. Background commands

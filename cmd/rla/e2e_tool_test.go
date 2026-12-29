@@ -1100,8 +1100,11 @@ func TestReadLargeChunkTruncationAndContinuationE2E(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(cmdDesc, "rg/fd") {
-		t.Fatalf("command tool description missing rg/fd guidance: %q", cmdDesc)
+	if !strings.Contains(sysText, "ls, grep, find") {
+		t.Fatalf("systemInstruction missing ls/grep/find guidance: %q", sysText)
+	}
+	if cmdDesc != "Run command" {
+		t.Fatalf("command tool description = %q, want %q", cmdDesc, "Run command")
 	}
 	for _, gone := range []string{"grep", "glob"} {
 		if toolNames[gone] {

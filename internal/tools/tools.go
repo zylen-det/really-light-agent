@@ -220,20 +220,19 @@ func (s *Set) RefreshMCP(ctx context.Context, sessionID, name string) error {
 }
 
 type pathInput struct {
-	Path       string `json:"path"`
-	Start      int    `json:"start,omitempty"`
-	End        int    `json:"end,omitempty"`
-	ByteOffset *int64 `json:"byte_offset,omitempty"`
-	ByteLimit  int    `json:"byte_limit,omitempty"`
+	Path       string `json:"path" description:"File path"`
+	Start      int    `json:"start,omitempty" description:"First line (1-based)"`
+	End        int    `json:"end,omitempty" description:"Last line (1-based)"`
+	ByteOffset *int64 `json:"byte_offset,omitempty" description:"Byte offset (0-based)"`
+	ByteLimit  int    `json:"byte_limit,omitempty" description:"Max bytes to read"`
 }
 type writeInput struct {
-	Path    string `json:"path"`
-	Content string `json:"content"`
+	Path    string `json:"path" description:"File path"`
+	Content string `json:"content" description:"File content"`
 }
 type commandInput struct {
-	Command    string `json:"command"`
-	Background bool   `json:"background,omitempty"`
-	Parallel   bool   `json:"parallel,omitempty"`
+	Command    string `json:"command" description:"Shell command"`
+	Background bool   `json:"background,omitempty" description:"Run in background"`
 }
 
 func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTool, error) {
@@ -268,7 +267,7 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		}
 		return nil
 	}
-	read := fantasy.NewAgentTool("read", "Read UTF-8 file (instead of cat/sed). Defaults to whole file (2000 lines/50KB); pass start/end only for large files, byte_offset/byte_limit to continue.", func(ctx context.Context, in pathInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	read := fantasy.NewAgentTool("read", "Read file", func(ctx context.Context, in pathInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		p, e := work.path(in.Path)
 		if e != nil && e.Error() != "exit status 1" {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
@@ -318,7 +317,7 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		}
 		return fantasy.NewTextResponse(formatReadRange(lines, in.Path, start, end)), nil
 	})
-	write := fantasy.NewAgentTool("write", "Write a UTF-8 file inside the session workspace", func(ctx context.Context, in writeInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	write := fantasy.NewAgentTool("write", "Write file", func(ctx context.Context, in writeInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		if e := guard(ctx, "write "+in.Path); e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
@@ -355,7 +354,7 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 		}
 		return fantasy.NewTextResponse(fmt.Sprintf("Edited %s (%d replacements)", in.Path, len(in.Edits))), nil
 	})
-	command := fantasy.NewAgentTool("command", "Run shell command in workspace; search/find via rg/fd, batching compound commands. background=true returns /ps ID; parallel=true only for read-only queries (rg/fd/ls), omit if mutating/unsure.", func(ctx context.Context, in commandInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	command := fantasy.NewAgentTool("command", "Run command", func(ctx context.Context, in commandInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		description := "Run command in " + work.root + ": " + in.Command
 		if note := permissionNote(ctx); note != "" {
 			description += "\n" + note
@@ -480,7 +479,7 @@ func parallel(t fantasy.AgentTool) {
 }
 
 const (
-	commandInlineBytes  = 8 * 1024
+	commandInlineBytes  = 50 * 1024
 	commandPreviewBytes = 4 * 1024
 	maxCommandLogBytes  = 1 << 20
 	maxReadBytes        = 50 * 1024

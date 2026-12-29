@@ -4,10 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -513,48 +517,117 @@ func TestSupersededPruningE2ECacheMetrics(t *testing.T) {
 	}
 }
 
-func TestSupersededPruningAdaptsToCacheMissE2E(t *testing.T) {
-	root := t.TempDir()
-	workDir := filepath.Join(root, "work")
-	if err := os.MkdirAll(workDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	var linesA []string
-	for i := 1; i <= 120; i++ {
-		linesA = append(linesA, fmt.Sprintf("func alpha%03d() int { return %d // padding to simulate realistic source file }", i, i))
-	}
-	if err := os.WriteFile(filepath.Join(workDir, "a.go"), []byte(strings.Join(linesA, "\n")), 0644); err != nil {
-		t.Fatal(err)
-	}
-	cat, err := OpenCatalog(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Model claims a 5m TTL, but the simulated endpoint returns CacheReadTokens=0 (cache miss).
-	model := ModelInfo{ID: "uncached", ContextWindow: 32768, CacheTTLSeconds: 300}
-	if err = cat.Add(OpenAICompatible("local", "http://127.0.0.1:1", []ModelInfo{model})); err != nil {
-		t.Fatal(err)
-	}
+type sseUsageSpec struct {
+	omitDetails bool
+	prompt      int64
+	cached      int64
+	cacheWrite  int64
+}
 
-	lm := &cacheSimModel{
-		disableCache: true,
-		script: []cacheSimStep{
-			{toolName: "read", toolArgs: func(_, _ string) string { return `{"path":"a.go"}` }},
-			{toolName: "edit", toolArgs: func(revA, _ string) string {
-				return fmt.Sprintf(`{"path":"a.go","revision":%q,"edits":[{"start":1,"end":1,"content":"func alpha001() int { return 999 // edited }"}]}`, revA)
-			}},
-			{toolName: "read", toolArgs: func(_, _ string) string { return `{"path":"a.go"}` }},
-		},
-	}
-	toolSet := tools.New(root)
-	runner := New(root, Config{
-		Catalog: cat,
-		Factory: func(context.Context, ModelConfig) (fantasy.LanguageModel, error) { return lm, nil },
-		Tools:   toolSet.Tools,
+type sseStepSpec struct {
+	toolName string
+	toolArgs string
+	usage    sseUsageSpec
+}
+
+func runOpenAICompatPruningE2E(t *testing.T, workDir string, model ModelInfo, steps []sseStepSpec) (*session.PromptCache, []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var rawBodies []string
+	stepIdx := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		rawBodies = append(rawBodies, string(b))
+		idx := stepIdx
+		stepIdx++
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		var usage sseUsageSpec
+		if idx < len(steps) {
+			usage = steps[idx].usage
+			s := steps[idx]
+			callChunk := map[string]any{
+				"id":     fmt.Sprintf("chat-%d", idx+1),
+				"object": "chat.completion.chunk",
+				"choices": []map[string]any{{
+					"index": 0,
+					"delta": map[string]any{
+						"role": "assistant",
+						"tool_calls": []map[string]any{{
+							"index": 0,
+							"id":    fmt.Sprintf("call-%d", idx+1),
+							"type":  "function",
+							"function": map[string]any{
+								"name":      s.toolName,
+								"arguments": s.toolArgs,
+							},
+						}},
+					},
+					"finish_reason": nil,
+				}},
+			}
+			cb, _ := json.Marshal(callChunk)
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", cb)
+		} else {
+			if len(steps) > 0 {
+				usage = steps[len(steps)-1].usage
+			}
+			textChunk := map[string]any{
+				"id":     fmt.Sprintf("chat-%d", idx+1),
+				"object": "chat.completion.chunk",
+				"choices": []map[string]any{{
+					"index":         0,
+					"delta":         map[string]any{"role": "assistant", "content": "done"},
+					"finish_reason": nil,
+				}},
+			}
+			tb, _ := json.Marshal(textChunk)
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", tb)
+		}
+
+		usageMap := map[string]any{
+			"prompt_tokens":     usage.prompt,
+			"completion_tokens": 20,
+			"total_tokens":      usage.prompt + 20,
+		}
+		if !usage.omitDetails {
+			usageMap["prompt_tokens_details"] = map[string]any{
+				"cached_tokens":      usage.cached,
+				"cache_write_tokens": usage.cacheWrite,
+			}
+		}
+		finishReason := "stop"
+		if idx < len(steps) {
+			finishReason = "tool_calls"
+		}
+		finChunk := map[string]any{
+			"id":      fmt.Sprintf("chat-%d", idx+1),
+			"object":  "chat.completion.chunk",
+			"choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": finishReason}},
+			"usage":   usageMap,
+		}
+		fb, _ := json.Marshal(finChunk)
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", fb)
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	cat, creds := newTestCatalogAndCreds(t, OpenAICompatible("local", srv.URL, []ModelInfo{model}), "sk-test")
+	toolSet := tools.New(workDir)
+	toolSet.SetHome("")
+	defer toolSet.Close()
+
+	runner := New(t.TempDir(), Config{
+		Catalog:     cat,
+		Credentials: creds,
+		Factory:     defaultFactoryWithClient(creds, cat, srv.Client()),
+		Tools:       toolSet.Tools,
 	})
-	cache := &session.PromptCache{Model: "local/uncached"}
+	cache := &session.PromptCache{Model: "local/" + model.ID}
 	if err := runner.Run(context.Background(), session.Request{
-		Model:       "local/uncached",
+		Model:       cache.Model,
 		CWD:         workDir,
 		PromptCache: cache,
 		Prompt:      "read, edit, read a.go",
@@ -563,26 +636,168 @@ func TestSupersededPruningAdaptsToCacheMissE2E(t *testing.T) {
 	}, func(session.Event) {}); err != nil {
 		t.Fatal(err)
 	}
-	for _, line := range lm.logs {
-		t.Log(line)
+	return cache, rawBodies
+}
+
+func makeLargeGoFile(t *testing.T, dir, name string, linesCount int) {
+	t.Helper()
+	var lines []string
+	for i := 1; i <= linesCount; i++ {
+		lines = append(lines, fmt.Sprintf("func alpha%03d() int { return %d // padding to simulate realistic source file }", i, i))
 	}
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(strings.Join(lines, "\n")), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSupersededPruningAdaptsToCacheMissE2E(t *testing.T) {
+	workDir := t.TempDir()
+	makeLargeGoFile(t, workDir, "a.go", 220)
+	// Real OpenAICompatible config without manual CacheTTLSeconds; server reports cached_tokens=0.
+	model := ModelInfo{ID: "uncached", ContextWindow: 65536}
+	steps := []sseStepSpec{
+		{toolName: "read", toolArgs: `{"path":"a.go"}`, usage: sseUsageSpec{prompt: 1000, cached: 0}},
+		{toolName: "edit", toolArgs: `{"path":"a.go","edits":[{"oldText":"func alpha001() int { return 1 // padding to simulate realistic source file }","newText":"func alpha001() int { return 999 // edited }"}]}`, usage: sseUsageSpec{prompt: 5200, cached: 0}},
+		{toolName: "read", toolArgs: `{"path":"a.go"}`, usage: sseUsageSpec{prompt: 5400, cached: 0}},
+		{toolName: "read", toolArgs: `{"path":"a.go"}`, usage: sseUsageSpec{prompt: 9500, cached: 0}},
+	}
+	cache, bodies := runOpenAICompatPruningE2E(t, workDir, model, steps)
 	if !cache.LastCacheKnown || cache.LastCacheHit {
 		t.Fatalf("expected LastCacheKnown=true, LastCacheHit=false; got known=%v hit=%v", cache.LastCacheKnown, cache.LastCacheHit)
 	}
-	// On the final step (after the 2nd read), step 2+ already saw CacheReadTokens=0
-	// so the earlier read of a.go should be pruned immediately without waiting for TTL.
-	lastPrompt := lm.callPrompts[len(lm.callPrompts)-1]
-	supCount := 0
-	for _, msg := range lastPrompt {
-		for _, p := range msg.Content {
-			if tr, ok := p.(fantasy.ToolResultPart); ok {
-				if txt, ok := tr.Output.(fantasy.ToolResultOutputContentText); ok && strings.HasPrefix(txt.Text, "[Superseded - ~") {
-					supCount++
-				}
-			}
+	if !strings.Contains(bodies[len(bodies)-1], "[Superseded - ~") {
+		t.Fatalf("expected superseded read to be pruned after 1-step cache miss")
+	}
+}
+
+func TestOpenAICompatRealConfigPreservesWarmCacheE2E(t *testing.T) {
+	workDir := t.TempDir()
+	makeLargeGoFile(t, workDir, "a.go", 220)
+	// Real OpenAICompatible config without manual CacheTTLSeconds.
+	model := ModelInfo{ID: "deepseek", ContextWindow: 65536}
+	steps := []sseStepSpec{
+		{toolName: "read", toolArgs: `{"path":"a.go"}`, usage: sseUsageSpec{prompt: 1000, cached: 0}},
+		{toolName: "edit", toolArgs: `{"path":"a.go","edits":[{"oldText":"func alpha001() int { return 1 // padding to simulate realistic source file }","newText":"func alpha001() int { return 999 // edited }"}]}`, usage: sseUsageSpec{prompt: 5200, cached: 4000}},
+		{toolName: "read", toolArgs: `{"path":"a.go"}`, usage: sseUsageSpec{prompt: 5400, cached: 5000}},
+		{toolName: "read", toolArgs: `{"path":"a.go"}`, usage: sseUsageSpec{prompt: 9500, cached: 9000}},
+	}
+	cache, bodies := runOpenAICompatPruningE2E(t, workDir, model, steps)
+	if !cache.LastCacheKnown || !cache.LastCacheHit {
+		t.Fatalf("expected LastCacheKnown=true, LastCacheHit=true; got known=%v hit=%v", cache.LastCacheKnown, cache.LastCacheHit)
+	}
+	for i, body := range bodies {
+		if strings.Contains(body, "[Superseded - ~") {
+			t.Fatalf("step %d unexpectedly pruned superseded read under warm openai-compatible cache", i+1)
 		}
 	}
-	if supCount != 1 {
-		t.Fatalf("expected 1 superseded read pruned immediately after cache miss, got %d", supCount)
+}
+
+func TestCacheRateSignalDilutionVsConsecutiveMissE2E(t *testing.T) {
+	t.Run("dilution with growing CacheRead does not clear warm", func(t *testing.T) {
+		workDir := t.TempDir()
+		makeLargeGoFile(t, workDir, "a.go", 220)
+		model := ModelInfo{ID: "deepseek", ContextWindow: 65536}
+		steps := []sseStepSpec{
+			{toolName: "read", toolArgs: `{"path":"a.go"}`, usage: sseUsageSpec{prompt: 4500, cached: 1024}},
+			{toolName: "edit", toolArgs: `{"path":"a.go","edits":[{"oldText":"func alpha001() int { return 1 // padding to simulate realistic source file }","newText":"func alpha001() int { return 999 // edited }"}]}`, usage: sseUsageSpec{prompt: 12000, cached: 1536}}, // 12.8% < 25%, but CacheRead grew
+			{toolName: "read", toolArgs: `{"path":"a.go"}`, usage: sseUsageSpec{prompt: 12500, cached: 4096}},
+		}
+		cache, bodies := runOpenAICompatPruningE2E(t, workDir, model, steps)
+		if !cache.LastCacheHit || cache.LowCacheStreak != 0 {
+			t.Fatalf("expected LastCacheHit=true, LowCacheStreak=0; got hit=%v streak=%d", cache.LastCacheHit, cache.LowCacheStreak)
+		}
+		for i, body := range bodies {
+			if strings.Contains(body, "[Superseded - ~") {
+				t.Fatalf("step %d unexpectedly pruned on dilution", i+1)
+			}
+		}
+	})
+
+	t.Run("two consecutive low-rate steps without CacheRead growth clear warm", func(t *testing.T) {
+		workDir := t.TempDir()
+		makeLargeGoFile(t, workDir, "a.go", 220)
+		model := ModelInfo{ID: "deepseek", ContextWindow: 65536}
+		steps := []sseStepSpec{
+			{toolName: "read", toolArgs: `{"path":"a.go"}`, usage: sseUsageSpec{prompt: 5000, cached: 1024}},
+			{toolName: "edit", toolArgs: `{"path":"a.go","edits":[{"oldText":"func alpha001() int { return 1 // padding to simulate realistic source file }","newText":"func alpha001() int { return 999 // edited }"}]}`, usage: sseUsageSpec{prompt: 5000, cached: 1000}}, // streak 1
+			{toolName: "read", toolArgs: `{"path":"a.go"}`, usage: sseUsageSpec{prompt: 5500, cached: 1000}}, // streak 2 -> clear
+			{toolName: "read", toolArgs: `{"path":"a.go"}`, usage: sseUsageSpec{prompt: 9500, cached: 1000}},
+		}
+		cache, bodies := runOpenAICompatPruningE2E(t, workDir, model, steps)
+		if cache.LastCacheHit || cache.LowCacheStreak < 2 {
+			t.Fatalf("expected LastCacheHit=false, LowCacheStreak>=2; got hit=%v streak=%d", cache.LastCacheHit, cache.LowCacheStreak)
+		}
+		if strings.Contains(bodies[2], "[Superseded - ~") {
+			t.Fatalf("should not prune after only 1 low-rate step")
+		}
+		if !strings.Contains(bodies[3], "[Superseded - ~") {
+			t.Fatalf("expected superseded read pruned after 2 consecutive low-rate steps")
+		}
+	})
+
+	t.Run("CacheWrite > 0 protects warm state", func(t *testing.T) {
+		workDir := t.TempDir()
+		makeLargeGoFile(t, workDir, "a.go", 220)
+		model := ModelInfo{ID: "anthropic-proxy", ContextWindow: 65536}
+		steps := []sseStepSpec{
+			{toolName: "read", toolArgs: `{"path":"a.go"}`, usage: sseUsageSpec{prompt: 5000, cached: 0, cacheWrite: 2000}},
+			{toolName: "edit", toolArgs: `{"path":"a.go","edits":[{"oldText":"func alpha001() int { return 1 // padding to simulate realistic source file }","newText":"func alpha001() int { return 999 // edited }"}]}`, usage: sseUsageSpec{prompt: 6000, cached: 0, cacheWrite: 2500}},
+			{toolName: "read", toolArgs: `{"path":"a.go"}`, usage: sseUsageSpec{prompt: 6200, cached: 5000}},
+		}
+		cache, bodies := runOpenAICompatPruningE2E(t, workDir, model, steps)
+		if !cache.LastCacheHit {
+			t.Fatalf("expected LastCacheHit=true when CacheWrite > 0")
+		}
+		for i, body := range bodies {
+			if strings.Contains(body, "[Superseded - ~") {
+				t.Fatalf("step %d unexpectedly pruned during CacheWrite protection", i+1)
+			}
+		}
+	})
+}
+
+func TestNoCacheFieldsConservativeE2E(t *testing.T) {
+	workDir := t.TempDir()
+	makeLargeGoFile(t, workDir, "a.go", 220)
+	model := ModelInfo{ID: "no-cache-fields", ContextWindow: 65536}
+	steps := []sseStepSpec{
+		{toolName: "read", toolArgs: `{"path":"a.go"}`, usage: sseUsageSpec{prompt: 1000, omitDetails: true}},
+		{toolName: "edit", toolArgs: `{"path":"a.go","edits":[{"oldText":"func alpha001() int { return 1 // padding to simulate realistic source file }","newText":"func alpha001() int { return 999 // edited }"}]}`, usage: sseUsageSpec{prompt: 5200, omitDetails: true}},
+		{toolName: "read", toolArgs: `{"path":"a.go"}`, usage: sseUsageSpec{prompt: 5400, omitDetails: true}},
+	}
+	cache, bodies := runOpenAICompatPruningE2E(t, workDir, model, steps)
+	if cache.LastCacheKnown {
+		t.Fatalf("expected LastCacheKnown=false when server omits cache fields")
+	}
+	for i, body := range bodies {
+		if strings.Contains(body, "[Superseded - ~") {
+			t.Fatalf("step %d unexpectedly pruned when CacheKnown=false below 60%%", i+1)
+		}
+	}
+}
+
+func TestNewPrunePolicyMinimalList(t *testing.T) {
+	if p := newPrunePolicy("anthropic", "", "", ModelInfo{}, session.Request{}); p.ttl != 5*time.Minute || p.lookback != 20 {
+		t.Fatalf("anthropic policy = %+v", p)
+	}
+	for _, tc := range []struct{ prov, proto string }{
+		{"openai", "openai"},
+		{"codex", "codex"},
+		{"google", "google"},
+		{"local", "openai-compatible"},
+	} {
+		if p := newPrunePolicy(tc.prov, tc.proto, "", ModelInfo{}, session.Request{}); p.ttl != 0 {
+			t.Fatalf("%s/%s ttl = %v, want 0", tc.prov, tc.proto, p.ttl)
+		}
+	}
+	neg := newPrunePolicy("local", "openai-compatible", "", ModelInfo{CacheTTLSeconds: -1, PrefixBinding: true}, session.Request{})
+	if neg.ttl >= 0 {
+		t.Fatalf("expected negative ttl override, got %v", neg.ttl)
+	}
+	msgs := withRecentTurns([]fantasy.Message{toolResultMessage(strings.Repeat("a", 80000)), toolResultMessage(strings.Repeat("b", 12000))})
+	seqs := []uint64{1, 2, 3, 4}
+	out := neg.prune(msgs, seqs, 32768, 19661, time.Now())
+	if estimateMessagesTokens(out) >= estimateMessagesTokens(msgs) {
+		t.Fatalf("expected negative ttl override to disable warm guard")
 	}
 }

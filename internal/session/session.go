@@ -100,6 +100,8 @@ type PromptCache struct {
 	LastRequest    time.Time
 	LastCacheKnown bool
 	LastCacheHit   bool
+	LastCacheRead  int64
+	LowCacheStreak int
 	Pruned         map[uint64]bool
 	PrunedCalls    map[string]bool
 }

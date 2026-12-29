@@ -140,12 +140,6 @@ func classifyToolCall(cwd string, tool fantasy.AgentTool, call fantasy.ToolCallC
 	case "web_fetch", "web_search":
 		return toolClassification{class: classReadOnly}
 	case "command":
-		var in struct {
-			Parallel bool `json:"parallel"`
-		}
-		if json.Unmarshal([]byte(call.Input), &in) == nil && in.Parallel {
-			return toolClassification{class: classReadObserve}
-		}
 		return toolClassification{class: classBarrier}
 	case "browser":
 		return toolClassification{class: classQueue, key: "browser"}
@@ -410,7 +404,7 @@ func executeSingleScheduledTool(
 
 func acquirePostHookLocks(final, initial toolClassification, pathLocks *pathLockTable, barrierMu *sync.RWMutex) func() {
 	var unlocks []func()
-	// If a pre-hook downgraded a parallel command to a barrier, take an
+	// If a pre-hook downgraded a non-barrier tool to a barrier, take an
 	// exclusive lock; otherwise take a shared read lock.
 	if final.class == classBarrier && initial.class != classBarrier {
 		barrierMu.Lock()

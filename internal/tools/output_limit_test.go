@@ -110,6 +110,20 @@ func TestCommandNormalSmallOutputUnaffected(t *testing.T) {
 	if len(entries) != 0 {
 		t.Fatalf("expected no command log file for small output, got %v", entries)
 	}
+
+	// 40KB output should be returned inline without truncation under the 50KB cap.
+	args40k, _ := json.Marshal(map[string]string{"command": "head -c 40960 /dev/zero | tr '\\000' a"})
+	res40k, err := command.Run(context.Background(), fantasy.ToolCall{Input: string(args40k)})
+	if err != nil || res40k.IsError {
+		t.Fatalf("40KB err=%v isError=%v", err, res40k.IsError)
+	}
+	if len(res40k.Content) != 40960 || strings.Contains(res40k.Content, "output truncated") {
+		t.Fatalf("expected 40KB inline output, got len=%d", len(res40k.Content))
+	}
+	entries, _ = filepath.Glob(filepath.Join(root, ".rla-outputs", "command-*.log"))
+	if len(entries) != 0 {
+		t.Fatalf("expected no command log file for 40KB output, got %v", entries)
+	}
 }
 
 func TestCommandOutputCapKillsProducerAndBoundsDiskAndResult(t *testing.T) {

@@ -37,10 +37,6 @@ func newPrunePolicy(provider, protocol, baseURL string, m ModelInfo, req session
 			p.lookback = 20
 		}
 		p.bound = p.bound || (req.Reasoning != "" && req.Reasoning != "off")
-	case "openai", "codex":
-		p.ttl = time.Hour
-	case "google":
-		p.ttl = 5 * time.Minute
 	}
 	if m.CacheTTLSeconds != 0 {
 		p.ttl = time.Duration(m.CacheTTLSeconds) * time.Second
@@ -244,7 +240,7 @@ func (p prunePolicy) prune(msgs []fantasy.Message, seqs []uint64, window, used i
 	if window <= 0 {
 		return msgs
 	}
-	ttlWarm := p.ttl > 0 && !p.cache.LastRequest.IsZero() && now.Sub(p.cache.LastRequest) < p.ttl
+	ttlWarm := p.ttl == 0 || (p.ttl > 0 && !p.cache.LastRequest.IsZero() && now.Sub(p.cache.LastRequest) < p.ttl)
 	warm := ttlWarm && (!p.cache.LastCacheKnown || p.cache.LastCacheHit)
 	overThreshold := used*5 >= window*3
 	highPressure := used*4 >= window*3

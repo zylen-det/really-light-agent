@@ -25,17 +25,17 @@ import (
 const maxWebBytes = 512 * 1024
 
 type fetchInput struct {
-	URL string `json:"url"`
+	URL string `json:"url" description:"Target URL"`
 }
 type searchInput struct {
-	Query      string `json:"query"`
-	NumResults int    `json:"num_results,omitempty"`
+	Query      string `json:"query" description:"Search query"`
+	NumResults int    `json:"num_results,omitempty" description:"Number of results"`
 }
 type browserInput struct {
-	Action string `json:"action"`
-	URL    string `json:"url,omitempty"`
-	Ref    string `json:"ref,omitempty"`
-	Text   string `json:"text,omitempty"`
+	Action string `json:"action" description:"Browser action"`
+	URL    string `json:"url,omitempty" description:"Target URL"`
+	Ref    string `json:"ref,omitempty" description:"Element reference"`
+	Text   string `json:"text,omitempty" description:"Input text"`
 }
 
 func webTools(req session.Request, browser *browserState, adapter SearchAdapter, outputRoot string) []fantasy.AgentTool {
@@ -52,7 +52,7 @@ func webTools(req session.Request, browser *browserState, adapter SearchAdapter,
 		}
 		return nil
 	}
-	fetch := fantasy.NewAgentTool("web_fetch", "Fetch a public HTTP(S) page with bounded output", func(ctx context.Context, in fetchInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	fetch := fantasy.NewAgentTool("web_fetch", "Fetch URL", func(ctx context.Context, in fetchInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		if e := authorize(ctx, "Fetch external URL "+in.URL); e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
@@ -62,7 +62,7 @@ func webTools(req session.Request, browser *browserState, adapter SearchAdapter,
 		}
 		return fantasy.NewTextResponse(b), nil
 	})
-	search := fantasy.NewAgentTool("web_search", "Search the web for current information", func(ctx context.Context, in searchInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	search := fantasy.NewAgentTool("web_search", "Web search", func(ctx context.Context, in searchInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		if e := authorize(ctx, "Search the web for "+in.Query); e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
@@ -81,7 +81,7 @@ func webTools(req session.Request, browser *browserState, adapter SearchAdapter,
 		}
 		return fantasy.NewTextResponse(b), nil
 	})
-	btool := fantasy.NewAgentTool("browser", "Use a browser: open a URL, snapshot page text, screenshot to a PNG file, click or type. Open a page before other actions; screenshot returns a file path, not an image the model can see.", func(ctx context.Context, in browserInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	btool := fantasy.NewAgentTool("browser", "Browser", func(ctx context.Context, in browserInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		if e := authorize(ctx, "Browser "+in.Action+" "+in.URL+" "+in.Ref); e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
