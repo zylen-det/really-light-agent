@@ -435,7 +435,7 @@ func (s *Set) Tools(ctx context.Context, req session.Request) ([]fantasy.AgentTo
 	})
 	parallel(read)
 	all := []fantasy.AgentTool{read, bash, edit, write}
-	if os.Getenv("RLA_WEB_TOOLS") == "1" {
+	if os.Getenv("RLA_WEB_TOOLS") != "0" {
 		extra := webTools(req, s.browserFor(req.SessionID), s.searchAdapter, filepath.Join(s.root, "screenshots"))
 		for _, x := range extra {
 			if x.Info().Name == "web_fetch" || x.Info().Name == "web_search" {

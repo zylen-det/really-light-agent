@@ -31,48 +31,44 @@ func toolByName(t *testing.T, set *Set, req session.Request, name string) fantas
 }
 func TestIndependentToolsMarkedParallel(t *testing.T) {
 	s := New(t.TempDir())
+	// Web tools are registered by default.
 	xs, e := s.Tools(context.Background(), session.Request{})
-	if e != nil {
-		t.Fatal(e)
-	}
-	for _, x := range xs {
-		switch x.Info().Name {
-		case "grep", "glob", "web_fetch", "web_search", "browser":
-			t.Errorf("tool %s should not be registered by default", x.Info().Name)
-		case "read":
-			if !x.Info().Parallel {
-				t.Errorf("%s not parallel", x.Info().Name)
-			}
-		case "bash":
-			if x.Info().Parallel {
-				t.Errorf("bash should not be statically marked parallel")
-			}
-		}
-	}
-
-	t.Setenv("RLA_WEB_TOOLS", "1")
-	xs, e = s.Tools(context.Background(), session.Request{})
 	if e != nil {
 		t.Fatal(e)
 	}
 	seenWeb := map[string]bool{}
 	for _, x := range xs {
 		switch x.Info().Name {
-		case "web_fetch", "web_search":
+		case "grep", "glob":
+			t.Errorf("tool %s should not be registered", x.Info().Name)
+		case "read", "web_fetch", "web_search":
 			seenWeb[x.Info().Name] = true
 			if !x.Info().Parallel {
 				t.Errorf("%s not parallel", x.Info().Name)
 			}
-		case "browser":
-			seenWeb["browser"] = true
+		case "bash", "browser":
+			seenWeb[x.Info().Name] = true
 			if x.Info().Parallel {
-				t.Errorf("browser should not be statically marked parallel")
+				t.Errorf("%s should not be statically marked parallel", x.Info().Name)
 			}
 		}
 	}
-	for _, name := range []string{"web_fetch", "web_search", "browser"} {
+	for _, name := range []string{"read", "bash", "web_fetch", "web_search", "browser"} {
 		if !seenWeb[name] {
-			t.Errorf("expected %s when RLA_WEB_TOOLS=1", name)
+			t.Errorf("expected %s by default", name)
+		}
+	}
+
+	// RLA_WEB_TOOLS=0 disables the web tools.
+	t.Setenv("RLA_WEB_TOOLS", "0")
+	xs, e = s.Tools(context.Background(), session.Request{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, x := range xs {
+		switch x.Info().Name {
+		case "web_fetch", "web_search", "browser":
+			t.Errorf("tool %s should not be registered when RLA_WEB_TOOLS=0", x.Info().Name)
 		}
 	}
 }
@@ -293,8 +289,8 @@ func TestToolNamesOrderAndDescriptions(t *testing.T) {
 		names = append(names, info.Name)
 		descs[info.Name] = info.Description
 	}
-	if !slices.Equal(names, []string{"read", "bash", "edit", "write"}) {
-		t.Fatalf("tool order = %v, want [read bash edit write]", names)
+	if !slices.Equal(names, []string{"read", "bash", "edit", "write", "web_fetch", "web_search", "browser"}) {
+		t.Fatalf("tool order = %v, want [read bash edit write web_fetch web_search browser]", names)
 	}
 	if !strings.Contains(descs["read"], "2000 lines or 50KB") || !strings.Contains(descs["read"], "offset/limit") {
 		t.Fatalf("unexpected read description: %q", descs["read"])

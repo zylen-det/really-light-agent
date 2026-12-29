@@ -191,36 +191,37 @@ func TestBuildBuiltinToolPrompt(t *testing.T) {
 			return fantasy.ToolResponse{}, nil
 		})
 	}
-	// Exact default tool set prompt (pi shape).
-	wantDefault := "You are a coding assistant running inside rla, a coding agent harness. Help users inspect files, run commands, and modify code.\n\n" +
+	// Exact default tool set prompt (7 tools, web tools on by default).
+	wantDefault := "You are a coding assistant running inside rla, a coding agent harness. Help users inspect files, run commands, and modify code.\n" +
 		"<tools>\n" +
 		"- read: Read file contents\n" +
 		"- bash: Execute bash commands (ls, grep, find, etc.)\n" +
-		"- edit: Make precise file edits with exact text replacement, including multiple disjoint edits in one call\n" +
-		"- write: Create or overwrite files\n\n" +
+		"- edit: Make precise file edits with exact text replacement\n" +
+		"- write: Create or overwrite files\n" +
+		"- web_fetch: Fetch a public HTTP(S) page\n" +
+		"- web_search: Search the web for current information\n" +
+		"- browser: Control a headless browser (open, snapshot, screenshot, click, type)\n" +
 		"Additional tools may be available.\n" +
-		"</tools>\n\n" +
+		"</tools>\n" +
 		"<rules>\n" +
 		"- Use bash for file operations like ls, rg, find\n" +
-		"- Use read to examine files instead of cat or sed.\n" +
-		"- Use edit for targeted changes. Batch changes to one file in a single call.\n" +
-		"- Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.\n" +
-		"- Use write only for new files or complete rewrites.\n" +
+		"- Use read to examine files instead of cat or sed\n" +
+		"- Use edit for targeted changes; batch changes to one file in single call\n" +
+		"- Use write only for new files or complete rewrites\n" +
 		"- Be concise in your responses\n" +
 		"- Show file paths clearly when working with files\n" +
-		"</rules>\n\n" +
-		"<model>\n" +
-		"You are powered by the model deepseek-chat (id: deepseek-chat, provider: deepseek).\n" +
-		"</model>\n\n" +
-		"<cwd>\n" +
-		"/work/repo\n" +
-		"</cwd>"
+		"</rules>\n" +
+		"<model>You are powered by the model deepseek-v4.1-flash (id: deepseek-v4.1-flash, provider: opencode-go).</model>\n" +
+		"<cwd>/work/repo</cwd>"
 	gotDefault := buildBuiltinToolPrompt([]fantasy.AgentTool{
 		mk("read", ""),
 		mk("write", ""),
 		mk("edit", ""),
 		mk("bash", ""),
-	}, "deepseek-chat", "deepseek", "/work/repo")
+		mk("browser", ""),
+		mk("web_search", ""),
+		mk("web_fetch", ""),
+	}, "deepseek-v4.1-flash", "opencode-go", "/work/repo")
 	if gotDefault != wantDefault {
 		t.Fatalf("default prompt mismatch:\ngot:\n%s\nwant:\n%s", gotDefault, wantDefault)
 	}
@@ -255,9 +256,9 @@ func TestBuildBuiltinToolPrompt(t *testing.T) {
 		mk("browser", ""),
 	}, "m", "p", "/tmp")
 	for _, want := range []string{
-		"- web_fetch: Fetch a public HTTP(S) page with bounded output.",
-		"- web_search: Search the web for current information.",
-		"- browser: Use a browser: open a URL, snapshot page text, screenshot to a PNG file, click or type. Open a page before other actions; screenshot returns a file path, not an image the model can see.",
+		"- web_fetch: Fetch a public HTTP(S) page",
+		"- web_search: Search the web for current information",
+		"- browser: Control a headless browser (open, snapshot, screenshot, click, type)",
 	} {
 		if !strings.Contains(gotWeb, want) {
 			t.Fatalf("missing %q in %q", want, gotWeb)

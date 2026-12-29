@@ -84,7 +84,7 @@ var builtinToolPromptOrder = []builtinToolPromptEntry{
 	},
 	{
 		name: "edit",
-		desc: "Make precise file edits with exact text replacement, including multiple disjoint edits in one call",
+		desc: "Make precise file edits with exact text replacement",
 	},
 	{
 		name: "write",
@@ -92,15 +92,15 @@ var builtinToolPromptOrder = []builtinToolPromptEntry{
 	},
 	{
 		name: "web_fetch",
-		desc: "Fetch a public HTTP(S) page with bounded output.",
+		desc: "Fetch a public HTTP(S) page",
 	},
 	{
 		name: "web_search",
-		desc: "Search the web for current information.",
+		desc: "Search the web for current information",
 	},
 	{
 		name: "browser",
-		desc: "Use a browser: open a URL, snapshot page text, screenshot to a PNG file, click or type. Open a page before other actions; screenshot returns a file path, not an image the model can see.",
+		desc: "Control a headless browser (open, snapshot, screenshot, click, type)",
 	},
 }
 
@@ -141,16 +141,13 @@ func buildBuiltinToolPrompt(ts []fantasy.AgentTool, model, provider, cwd string)
 		rules = append(rules, "- Use bash for file operations like ls, rg, find")
 	}
 	if _, ok := present["read"]; ok {
-		rules = append(rules, "- Use read to examine files instead of cat or sed.")
+		rules = append(rules, "- Use read to examine files instead of cat or sed")
 	}
 	if _, ok := present["edit"]; ok {
-		rules = append(rules,
-			"- Use edit for targeted changes. Batch changes to one file in a single call.",
-			"- Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.",
-		)
+		rules = append(rules, "- Use edit for targeted changes; batch changes to one file in single call")
 	}
 	if _, ok := present["write"]; ok {
-		rules = append(rules, "- Use write only for new files or complete rewrites.")
+		rules = append(rules, "- Use write only for new files or complete rewrites")
 	}
 	rules = append(rules,
 		"- Be concise in your responses",
@@ -159,15 +156,15 @@ func buildBuiltinToolPrompt(ts []fantasy.AgentTool, model, provider, cwd string)
 
 	var sections []string
 	sections = append(sections, "You are a coding assistant running inside rla, a coding agent harness. Help users inspect files, run commands, and modify code.")
-	sections = append(sections, "<tools>\n"+strings.Join(lines, "\n")+"\n\nAdditional tools may be available.\n</tools>")
+	sections = append(sections, "<tools>\n"+strings.Join(lines, "\n")+"\nAdditional tools may be available.\n</tools>")
 	sections = append(sections, "<rules>\n"+strings.Join(rules, "\n")+"\n</rules>")
 	if model != "" {
-		sections = append(sections, "<model>\nYou are powered by the model "+model+" (id: "+model+", provider: "+provider+").\n</model>")
+		sections = append(sections, "<model>You are powered by the model "+model+" (id: "+model+", provider: "+provider+").</model>")
 	}
 	if cwd != "" {
-		sections = append(sections, "<cwd>\n"+strings.ReplaceAll(cwd, "\\", "/")+"\n</cwd>")
+		sections = append(sections, "<cwd>"+strings.ReplaceAll(cwd, "\\", "/")+"</cwd>")
 	}
-	return strings.Join(sections, "\n\n")
+	return strings.Join(sections, "\n")
 }
 
 // systemContext combines global and project context into a single system
