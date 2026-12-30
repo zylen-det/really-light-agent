@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -785,10 +786,95 @@ func validateEndpoint(raw string) error {
 	return nil
 }
 
-func sharedHTTPClient() *http.Client {
+const streamIdleTimeout = 2 * time.Minute
+
+type idleTimeoutTransport struct {
+	base http.RoundTripper
+	idle time.Duration
+}
+
+func (t *idleTimeoutTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.idle <= 0 {
+		return t.base.RoundTrip(req)
+	}
+	ctx, cancel := context.WithCancelCause(req.Context())
+	resp, err := t.base.RoundTrip(req.WithContext(ctx))
+	if err != nil {
+		cancel(nil)
+		return nil, err
+	}
+	if resp == nil || resp.Body == nil {
+		cancel(nil)
+		return resp, nil
+	}
+	b := &idleTimeoutBody{
+		inner:  resp.Body,
+		idle:   t.idle,
+		cancel: cancel,
+	}
+	b.timer = time.AfterFunc(t.idle, func() {
+		b.expired.Store(true)
+		cancel(context.DeadlineExceeded)
+		_ = b.inner.Close()
+	})
+	resp.Body = b
+	return resp, nil
+}
+
+type idleTimeoutBody struct {
+	inner   io.ReadCloser
+	idle    time.Duration
+	cancel  context.CancelCauseFunc
+	mu      sync.Mutex
+	timer   *time.Timer
+	closed  bool
+	expired atomic.Bool
+}
+
+func (b *idleTimeoutBody) stop() {
+	b.mu.Lock()
+	b.closed = true
+	if b.timer != nil {
+		b.timer.Stop()
+	}
+	b.mu.Unlock()
+}
+
+func (b *idleTimeoutBody) Read(p []byte) (int, error) {
+	n, err := b.inner.Read(p)
+	if n > 0 {
+		b.mu.Lock()
+		if !b.closed && b.timer != nil {
+			b.timer.Reset(b.idle)
+		}
+		b.mu.Unlock()
+	}
+	if err != nil {
+		b.stop()
+		if b.expired.Load() && !errors.Is(err, io.EOF) {
+			return n, fmt.Errorf("stream idle timeout after %s: %w", b.idle, context.DeadlineExceeded)
+		}
+	}
+	return n, err
+}
+
+func (b *idleTimeoutBody) Close() error {
+	b.stop()
+	b.cancel(nil)
+	return b.inner.Close()
+}
+
+func newStreamingHTTPClient(idle time.Duration) *http.Client {
+	var base http.RoundTripper = http.DefaultTransport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		cloned := dt.Clone()
+		cloned.ResponseHeaderTimeout = idle
+		base = cloned
+	}
 	return &http.Client{
-		Timeout:   2 * time.Minute,
-		Transport: wrapUsageTransport(nil),
+		// No total Timeout: active long-thinking SSE streams must not be killed
+		// while bytes keep arriving. Stalled headers/bodies are bounded by idle.
+		Transport: wrapUsageTransport(&idleTimeoutTransport{base: base, idle: idle}),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) == 0 {
 				return nil
@@ -798,7 +884,12 @@ func sharedHTTPClient() *http.Client {
 				return http.ErrUseLastResponse
 			}
 			return nil
-		}}
+		},
+	}
+}
+
+func sharedHTTPClient() *http.Client {
+	return newStreamingHTTPClient(streamIdleTimeout)
 }
 
 func (r *Runner) Run(ctx context.Context, req session.Request, emit func(session.Event)) error {
