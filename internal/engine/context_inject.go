@@ -144,7 +144,7 @@ func buildBuiltinToolPrompt(ts []fantasy.AgentTool, model, provider, cwd string)
 		rules = append(rules, "- Use read to examine files instead of cat or sed")
 	}
 	if _, ok := present["edit"]; ok {
-		rules = append(rules, "- Use edit for targeted changes; batch changes to one file in single call")
+		rules = append(rules, "- Use edit for targeted changes; batch changes to one file in a single call")
 	}
 	if _, ok := present["write"]; ok {
 		rules = append(rules, "- Use write only for new files or complete rewrites")
@@ -155,7 +155,7 @@ func buildBuiltinToolPrompt(ts []fantasy.AgentTool, model, provider, cwd string)
 	)
 
 	var sections []string
-	sections = append(sections, "You are a coding assistant running inside rla, a coding agent harness. Help users inspect files, run commands, and modify code.")
+	sections = append(sections, "You are an assistant running inside rla, a lightweight agent harness. Help users inspect and modify files, run commands, and complete tasks.")
 	sections = append(sections, "<tools>\n"+strings.Join(lines, "\n")+"\nAdditional tools may be available.\n</tools>")
 	sections = append(sections, "<rules>\n"+strings.Join(rules, "\n")+"\n</rules>")
 	if model != "" {

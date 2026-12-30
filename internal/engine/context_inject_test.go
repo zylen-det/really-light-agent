@@ -192,7 +192,7 @@ func TestBuildBuiltinToolPrompt(t *testing.T) {
 		})
 	}
 	// Exact default tool set prompt (7 tools, web tools on by default).
-	wantDefault := "You are a coding assistant running inside rla, a coding agent harness. Help users inspect files, run commands, and modify code.\n" +
+	wantDefault := "You are an assistant running inside rla, a lightweight agent harness. Help users inspect and modify files, run commands, and complete tasks.\n" +
 		"<tools>\n" +
 		"- read: Read file contents\n" +
 		"- bash: Execute bash commands (ls, grep, find, etc.)\n" +
@@ -206,7 +206,7 @@ func TestBuildBuiltinToolPrompt(t *testing.T) {
 		"<rules>\n" +
 		"- Use bash for file operations like ls, rg, find\n" +
 		"- Use read to examine files instead of cat or sed\n" +
-		"- Use edit for targeted changes; batch changes to one file in single call\n" +
+		"- Use edit for targeted changes; batch changes to one file in a single call\n" +
 		"- Use write only for new files or complete rewrites\n" +
 		"- Be concise in your responses\n" +
 		"- Show file paths clearly when working with files\n" +
