@@ -6,7 +6,7 @@
 
 A **Really Light Agent** with built-in browser control, web search, and MCP support.
 
-Light by design: **322 MiB** total PSS for 20 idle frontends (including the shared daemon) and **755 tokens** for a `"hello"` request. See [Lightness benchmark](#lightness-benchmark), the [full 2026-12-25 report](.benchmark/lightness-2026-12-25.md), and earlier [Linux](.benchmark/codex-vs-rla-linux.md) and [Windows](.benchmark/codex-vs-rla-windows.md) benchmarks.
+Light by design: **322 MiB** total PSS for 20 idle frontends (including the shared daemon) in the [lightness benchmark](#lightness-benchmark), and **~1,164 tokens** (est., 4,658 chars) for a `"hello"` request in `v0.6.0` with all 7 built-in tools enabled. See [Lightness benchmark](#lightness-benchmark), [Task benchmark](#task-benchmark), the [full 2026-12-25 report](.benchmark/lightness-2026-12-25.md), and earlier [Linux](.benchmark/codex-vs-rla-linux.md) and [Windows](.benchmark/codex-vs-rla-windows.md) benchmarks.
 
 ![rla session](artifacts/tui/session.png)
 
@@ -28,7 +28,23 @@ Measured 2026-12-23 to 2026-12-26 on one Linux machine, default-vs-default ([ful
 - **Tokens**: Sent `"hello"` (real TUI, or `crush run` for Crush), intercepted the HTTP request, and counted system prompt + tool definitions + message with `tiktoken` `o200k_base` as a uniform yardstick (`rla`: system 0 + tools 754 + hello 1; `pi`: 559 + 714 + 1; `Claude Code`: 1,738 + 14,053 across 14 tools + 2,674 messages/env; `Crush`: 4,923 system + 9,979 across 30 tools + 79 reminder/hello).
 - **Idle CPU (10s, single-core %)**: `rla` 0.0%, `pi` 0.0%, `Claude Code` 3.0%, `opencode` 7.6%, `Crush` 9.6%, `agy` ~0.3% (lifetime average).
 - **Key caveats**: `Codex` includes 939 tokens of skills injection partly from the tester's own skills dir; `Claude Code` was tested in API-key mode (`claude-opus-5-5`, deferred tools unloaded); `pi` had no extensions; `opencode` includes its update prompt behavior; `Crush` was in default per-window mode; `agy` was measured 2026-12-26 not signed in (all 20 at the login screen, isolated `HOME` has no Google auth), so 2,464 MiB is a pre-login lower bound — signed-in idle would likely be heavier — and its hello tokens are not measured because agy is bound to Google sign-in with no custom-endpoint/API-key option to intercept; `rla` with the tester's real config measured 287.3 MiB (~287–326 MiB observed range, 322 MiB is the conservative isolated-config average).
+- **v0.6.0 `"hello"` note**: After adding a concise dynamic system prompt (`<tools>`, `<rules>`, `<model>`, `<cwd>`) and full single-paragraph tool schemas, `v0.6.0` sends **4,658 chars** (`~1,164` tokens at `chars/4`: 972-char system prompt + 3,491-char schemas) with all 7 built-in tools enabled — still lighter than 4-tool `pi`.
 - These are idle/startup figures on one machine, not a fixed ratio everywhere — active use grows all of them. See [`.benchmark/lightness-2026-12-25.md`](.benchmark/lightness-2026-12-25.md) for full details.
+
+## Task benchmark
+
+Single-run comparison (2026-12-29) of `rla` (`v0.6.0` prompt/tool layout, all 7 tools enabled) against `pi 1.12.0` (4 tools) and `opencode 1.19.6` on SWE-bench-Live (10 tasks) and a 15-task Terminal-Bench 2.0 subset (core 10 + extension 5):
+
+| Suite & Model | `rla` (7 tools) | `pi 1.12.0` (4 tools) | `opencode 1.19.6` |
+| --- | ---: | ---: | ---: |
+| **SWE-bench-Live 10** (`deepseek-v4.1-flash`, high) | **5/10** · **4.39M** tok · **680s** | 3/10 · 5.90M tok · 861s | 5/10 · 4.58M tok · 1,083s |
+| **Terminal-Bench 2.0 Core 10** (`deepseek-v4.1-flash`, high) | 8/10 · 1.67M tok (med **30.8k**) · **527s** | **9/10** · 0.67M tok (med 46.0k) · 625s | 8/10 · 1.96M tok (med 90.6k) · 1,146s |
+| **Terminal-Bench 2.0 Ext 5** (`deepseek-v4.1-flash`, high) | **5/5** · **352k** tok · **271s** | 5/5 · 572k tok · 280s | 5/5 · 482k tok · 369s |
+| **Terminal-Bench 2.0 Core 10** (`gpt-6-luna`, xhigh) | **9/10** · **981k** tok · **1,171s** | 8/10 · 1,125k tok · 1,287s | 9/10 · 2,454k tok · 2,766s |
+
+- **Paired common-pass tokens**: On Codex `gpt-6-luna` Core 10 (8 common-pass tasks), `rla` used **21.4% fewer tokens than `pi`** and **68.6% fewer than `opencode`**. On DeepSeek Ext 5 (5/5 all), `rla` used **38.5% fewer tokens than `pi`** and **27.1% fewer than `opencode`**.
+- **Container footprint (whole container, 5s `docker stats` avg)**: `rla` averaged **46–68 MiB** RAM (peak 176–865 MiB) vs `pi` **69–91 MiB** and `opencode` **585–623 MiB** (peak 2.85–3.87 GiB). `rla` had **0 KV cache drops** across all runs.
+- **Caveat**: Single run per task/harness; 1–2 task pass-rate differences are within run-to-run variance. On DeepSeek Core 10, `rla`'s total tokens were skewed by one failing task (`sanitize-git-repo`, 1.20M); median across all 10 tasks was 30.8k.
 
 ## Install
 
@@ -64,9 +80,10 @@ Run `rla` to start the TUI and a local daemon automatically. Use `/connect` to s
 
 ## Why another agent?
 
-- **Built-in tools** — Browse the web, search code, and edit files without plugins.
+- **Built-in tools** — Read text and images, edit files, run bash commands, browse the web, and search without plugins.
 - **Persistent sessions** — Close the TUI while the agent works. Reconnect from another client at any time.
-- **Automatic output compression** — `rla` uses `rtk` to compress command output when available.
+- **Lean context & cache-safe pruning** — Minimal system prompt, adaptive cache-aware read pruning, and automatic `rtk` output compression when available.
+- **Single static binary** — Includes embedded Web UI and fallback root CA certificates so it runs out of the box even in minimal containers.
 
 ## Other features
 
@@ -135,15 +152,15 @@ Use `--idle-timeout DURATION` to shut down after a period of inactivity, and
 
 | Tool | Purpose |
 | --- | --- |
-| `read` | Read files |
-| `write` | Write files |
-| `edit` | Edit files |
-| `command` | Run shell commands (auto-accelerated via `rtk` if present) |
+| `read` | Read text files (`offset`/`limit`, 2,000 lines / 50 KB cap) and images (`.jpg`, `.png`, `.gif`, `.webp`, `.bmp`) |
+| `bash` | Execute shell commands with optional `timeout`, 50 KB / 2,000-line inline cap (auto-accelerated via `rtk` if present) |
+| `edit` | Targeted exact-text replacement (batched per file via `edits`) |
+| `write` | Create or overwrite files |
 | `web_fetch` | Fetch web pages |
 | `web_search` | Search the web |
 | `browser` | Browse and interact with web pages |
 
-Use `/mcp connect` to add tools from an MCP server.
+All 7 tools are enabled by default. Set `RLA_WEB_TOOLS=0` to disable `web_fetch`, `web_search`, and `browser` in offline or minimal environments. Use `/mcp connect` to add tools from an MCP server.
 
 ## Commands
 
@@ -169,6 +186,8 @@ Use `/mcp connect` to add tools from an MCP server.
 | `/skill install` | Open the skill installation form |
 | `/skill list` | List and toggle global skills (`/skills` is an alias) |
 | `/skill install ABSOLUTE_PATH [NAME]` | Install a local skill directory (confirmation required) |
+| `/extension` | Manage extensions and lifecycle hooks |
+| `/ps` | Inspect and manage background processes |
 | `/connect` | Connect a model provider (interactive template/BYOK form; credentials saved locally) |
 | `/backend` | Connect to another ACP backend |
 | `/disconnect` | Disconnect this frontend |

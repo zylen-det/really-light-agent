@@ -1,13 +1,19 @@
 # Native tools
 
-Command output over 50 KiB is kept in a workspace-relative `.rla-outputs` file
-up to a 1 MiB cap; the result includes the byte count and 4 KiB head and tail
-previews, including when the command fails. Output exceeding 1 MiB terminates
-the command and reports the cap with narrowing guidance. Background commands
-rotate logs within a 1 MiB cap. Smaller outputs are returned inline. `read` limits each
-response to 2000 lines or 50 KiB and reports total lines plus the next `start` line
-or `byte_offset`; `byte_limit` can be used with `byte_offset` for long lines.
-`web_search` output is bounded and reports truncation when exceeded.
+`bash` output is truncated to the last 2000 lines or 50 KiB inline (whichever is
+hit first) and saves full output up to a 1 MiB cap in a workspace-relative
+`.rla-outputs` file; output exceeding 1 MiB terminates the command and reports
+the cap with narrowing guidance. Silent commands with exit code 0 return
+`"(no output)"`. Background processes rotate logs within a 1 MiB cap.
+
+`read` supports text files and images (`.jpg`, `.jpeg`, `.png`, `.gif`, `.webp`,
+`.bmp`, sent as image attachments). Text responses are truncated to 2000 lines
+or 50 KiB (whichever is hit first) and accept 1-indexed `offset` and `limit`
+parameters.
+
+Web tools (`web_fetch`, `web_search`, `browser`) are enabled by default; set
+`RLA_WEB_TOOLS=0` to disable them. `web_search` output is bounded and reports
+truncation when exceeded.
 
 Browser operations use owned, per-session chromedp contexts. Remote attach is
 operator opt-in, restricted to an explicit loopback websocket endpoint, and
