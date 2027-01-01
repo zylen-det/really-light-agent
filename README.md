@@ -6,45 +6,37 @@
 
 A **Really Light Agent** with built-in browser control, web search, and MCP support.
 
-Light by design: **322 MiB** total PSS for 20 idle frontends (including the shared daemon) in the [lightness benchmark](#lightness-benchmark), and **~1,164 tokens** (est., 4,658 chars) for a `"hello"` request in `v0.6.0` with all 7 built-in tools enabled. See [Lightness benchmark](#lightness-benchmark), [Task benchmark](#task-benchmark), the [full 2026-12-25 report](.benchmark/lightness-2026-12-25.md), and earlier [Linux](.benchmark/codex-vs-rla-linux.md) and [Windows](.benchmark/codex-vs-rla-windows.md) benchmarks.
+Light by design: **300 MiB** total PSS for 20 idle frontends (including the shared daemon) and **996 tokens** (`o200k_base`) for a `"hello"` request in `v0.6.1` with all 7 built-in tools enabled. See [Benchmarks](#benchmarks) and the [full benchmark report](.benchmark/benchmark.md).
 
 ![rla session](artifacts/tui/session.png)
 
-## Lightness benchmark
+## Benchmarks
 
-Measured 2026-12-23 to 2026-12-26 on one Linux machine, default-vs-default ([full report and token breakdowns](.benchmark/lightness-2026-12-25.md)):
+### Lightness (20 idle frontends & `"hello"` tokens, Linux, `o200k_base`)
 
-| Agent | 20 Idle Frontends (PSS) | "hello" Tokens (`o200k_base`) | Architecture |
-| --- | ---: | ---: | --- |
-| Claude Code `2.1.318` | 2,624 MiB (8.1x) | 18,465 (24.5x) | One full process per window, no shared backend |
-| agy (Antigravity CLI) `1.6.4` | 2,464 MiB (7.7x) | not measured | One full process per window in this state; shared-server mode exists but a plain launch did not start or attach one |
-| opencode `v2.4.3` | 2,234 MiB (6.9x) | 7,485 (9.9x) | 20 TUIs + shared server (285.7 MiB) |
-| pi `1.7.0` | 1,394 MiB (4.3x) | 1,274 (1.7x) | One full process per window, no shared backend |
-| Codex `0.179.0` | 1,376 MiB (range 1,372–1,380) (4.3x) | 6,667 (8.8x) | Default shared app-server, heavy frontends |
-| Crush `v0.104.0` | 727 MiB (726–728) (2.3x) | 14,981 (19.8x) | Default one full process per window |
-| **rla** `v0.4.0` | **322 MiB** (avg of 318.3 / 326.3) (1x) | **755** (1x) | One shared daemon (~26 MiB) + thin frontends (13–17 MiB each) |
+Measured on the same four harness versions used in the task benchmark (strictly isolated `HOME`, zero personal skills):
 
-- **Memory**: 20 idle frontends in `120x40` PTYs in an empty directory (launched 0.12s apart, settled 60s, sampled again 10s later) with isolated `HOME`/state and a local fake endpoint. PSS from `/proc/<pid>/smaps_rollup` (shared pages apportioned among processes), including backend/daemon processes and excluding the terminal emulator.
-- **Tokens**: Sent `"hello"` (real TUI, or `crush run` for Crush), intercepted the HTTP request, and counted system prompt + tool definitions + message with `tiktoken` `o200k_base` as a uniform yardstick (`rla`: system 0 + tools 754 + hello 1; `pi`: 559 + 714 + 1; `Claude Code`: 1,738 + 14,053 across 14 tools + 2,674 messages/env; `Crush`: 4,923 system + 9,979 across 30 tools + 79 reminder/hello).
-- **Idle CPU (10s, single-core %)**: `rla` 0.0%, `pi` 0.0%, `Claude Code` 3.0%, `opencode` 7.6%, `Crush` 9.6%, `agy` ~0.3% (lifetime average).
-- **Key caveats**: `Codex` includes 939 tokens of skills injection partly from the tester's own skills dir; `Claude Code` was tested in API-key mode (`claude-opus-5-5`, deferred tools unloaded); `pi` had no extensions; `opencode` includes its update prompt behavior; `Crush` was in default per-window mode; `agy` was measured 2026-12-26 not signed in (all 20 at the login screen, isolated `HOME` has no Google auth), so 2,464 MiB is a pre-login lower bound — signed-in idle would likely be heavier — and its hello tokens are not measured because agy is bound to Google sign-in with no custom-endpoint/API-key option to intercept; `rla` with the tester's real config measured 287.3 MiB (~287–326 MiB observed range, 322 MiB is the conservative isolated-config average).
-- **v0.6.0 `"hello"` note**: After adding a concise dynamic system prompt (`<tools>`, `<rules>`, `<model>`, `<cwd>`) and full single-paragraph tool schemas, `v0.6.0` sends **4,658 chars** (`~1,164` tokens at `chars/4`: 972-char system prompt + 3,491-char schemas) with all 7 built-in tools enabled — still lighter than 4-tool `pi`.
-- These are idle/startup figures on one machine, not a fixed ratio everywhere — active use grows all of them. See [`.benchmark/lightness-2026-12-25.md`](.benchmark/lightness-2026-12-25.md) for full details.
+| Agent | 20 Idle Frontends (PSS) | "hello" Tokens (`o200k_base`) | Idle CPU (10s) | Architecture |
+| --- | ---: | ---: | ---: | --- |
+| **`rla`** `v0.6.1` (7 tools) | **300 MiB** (1.0x) | **996** (1.0x) | **0.0%** | Shared daemon (24 MiB) + 20 thin frontends |
+| Codex `0.179.0` (8 tools) | 962 MiB (3.2x) | 7,566 (7.6x) | 2.0% | Shared app-server (223 MiB) + 20 frontends |
+| pi `1.12.0` (4 tools) | 1,624 MiB (5.4x) | 1,179 (1.2x) | **0.0%** | 20 full Node processes, no shared backend |
+| opencode `v2.4.3` (12 tools) | 2,235 MiB (7.5x) | 5,941 (6.0x) | 9.1% | Shared server (294 MiB) + 20 TUIs |
 
-## Task benchmark
+Broader ecosystem comparisons (Claude Code, Crush, agy) are in the [full benchmark report](.benchmark/benchmark.md).
 
-Single-run comparison (2026-12-29) of `rla` (`v0.6.0` prompt/tool layout, all 7 tools enabled) against `pi 1.12.0` (4 tools) and `opencode 1.19.6` on SWE-bench-Live (10 tasks) and a 15-task Terminal-Bench 2.0 subset (core 10 + extension 5):
+### Task benchmark (440 runs: 2 models × 2 suites × 4 harnesses)
 
-| Suite & Model | `rla` (7 tools) | `pi 1.12.0` (4 tools) | `opencode 1.19.6` |
-| --- | ---: | ---: | ---: |
-| **SWE-bench-Live 10** (`deepseek-v4.1-flash`, high) | **5/10** · **4.39M** tok · **680s** | 3/10 · 5.90M tok · 861s | 5/10 · 4.58M tok · 1,083s |
-| **Terminal-Bench 2.0 Core 10** (`deepseek-v4.1-flash`, high) | 8/10 · 1.67M tok (med **30.8k**) · **527s** | **9/10** · 0.67M tok (med 46.0k) · 625s | 8/10 · 1.96M tok (med 90.6k) · 1,146s |
-| **Terminal-Bench 2.0 Ext 5** (`deepseek-v4.1-flash`, high) | **5/5** · **352k** tok · **271s** | 5/5 · 572k tok · 280s | 5/5 · 482k tok · 369s |
-| **Terminal-Bench 2.0 Core 10** (`gpt-6-luna`, xhigh) | **9/10** · **981k** tok · **1,171s** | 8/10 · 1,125k tok · 1,287s | 9/10 · 2,454k tok · 2,766s |
+110 tasks per harness across **Terminal-Bench 2.0** (30 tasks) and **SWE-bench-Live** (25 valid tasks) on both **Codex `gpt-6-luna` (`xhigh`)** and **DeepSeek V4.1 Flash (`high`)** — zero manual outlier exclusions:
 
-- **Paired common-pass tokens**: On Codex `gpt-6-luna` Core 10 (8 common-pass tasks), `rla` used **21.4% fewer tokens than `pi`** and **68.6% fewer than `opencode`**. On DeepSeek Ext 5 (5/5 all), `rla` used **38.5% fewer tokens than `pi`** and **27.1% fewer than `opencode`**.
-- **Container footprint (whole container, 5s `docker stats` avg)**: `rla` averaged **46–68 MiB** RAM (peak 176–865 MiB) vs `pi` **69–91 MiB** and `opencode` **585–623 MiB** (peak 2.85–3.87 GiB). `rla` had **0 KV cache drops** across all runs.
-- **Caveat**: Single run per task/harness; 1–2 task pass-rate differences are within run-to-run variance. On DeepSeek Core 10, `rla`'s total tokens were skewed by one failing task (`sanitize-git-repo`, 1.20M); median across all 10 tasks was 30.8k.
+| Harness | Pass / Total | Total Tokens | Uncached In | Paired vs `rla` (Raw / Geomean) | Container RAM (avg) |
+| --- | ---: | ---: | ---: | --- | ---: |
+| **`rla`** `v0.6.1` (7 tools) | 62 / 110 (56.4%) | 36.99M | **2.11M** | — | **62 MiB** |
+| `pi` `1.12.0` (4 tools) | **64 / 110 (58.2%)** | **34.34M** | 2.63M | +17.3% / **-13.5%** (`n=57`, 32/57 wins) | 119 MiB |
+| `opencode` `v2.4.3` (12 tools) | 62 / 110 (56.4%) | 42.52M | 2.50M | +10.8% / **-45.4%** (`n=56`, 43/56 wins) | 304 MiB |
+| `codex` `0.179.0` | 62 / 110 (56.4%) | 78.75M | 2.91M | **-63.4%** / **-67.3%** (`n=54`, 51/54 wins) | 112 MiB |
+
+Per-suite breakdowns (with cached/uncached/output tokens, DeepSeek USD cost, and container CPU), K=3 variance check, selected task lists, and full methodology are in the [full benchmark report](.benchmark/benchmark.md).
 
 ## Install
 
