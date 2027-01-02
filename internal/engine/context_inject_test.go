@@ -200,7 +200,7 @@ func TestBuildBuiltinToolPrompt(t *testing.T) {
 		"- write: Create or overwrite files\n" +
 		"- web_fetch: Fetch a public HTTP(S) page\n" +
 		"- web_search: Search the web for current information\n" +
-		"- browser: Control a headless browser (open, snapshot, screenshot, click, type)\n" +
+		"- browser: Control a headless browser (open, snapshot, click, type, select, press, scroll, wait, eval, screenshot, back/forward/reload, tabs, dialog, upload)\n" +
 		"Additional tools may be available.\n" +
 		"</tools>\n" +
 		"<rules>\n" +
@@ -258,7 +258,7 @@ func TestBuildBuiltinToolPrompt(t *testing.T) {
 	for _, want := range []string{
 		"- web_fetch: Fetch a public HTTP(S) page",
 		"- web_search: Search the web for current information",
-		"- browser: Control a headless browser (open, snapshot, screenshot, click, type)",
+		"- browser: Control a headless browser (open, snapshot, click, type, select, press, scroll, wait, eval, screenshot, back/forward/reload, tabs, dialog, upload)",
 	} {
 		if !strings.Contains(gotWeb, want) {
 			t.Fatalf("missing %q in %q", want, gotWeb)

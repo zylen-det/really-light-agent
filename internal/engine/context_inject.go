@@ -100,7 +100,7 @@ var builtinToolPromptOrder = []builtinToolPromptEntry{
 	},
 	{
 		name: "browser",
-		desc: "Control a headless browser (open, snapshot, screenshot, click, type)",
+		desc: "Control a headless browser (open, snapshot, click, type, select, press, scroll, wait, eval, screenshot, back/forward/reload, tabs, dialog, upload)",
 	},
 }
 

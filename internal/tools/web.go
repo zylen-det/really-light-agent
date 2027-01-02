@@ -6,17 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
-	"sync"
 	"time"
 
 	"charm.land/fantasy"
-	"github.com/chromedp/chromedp"
-	"github.com/chromedp/chromedp/remote"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/net/html"
 	"really-light-agent/internal/session"
@@ -32,10 +28,11 @@ type searchInput struct {
 	NumResults int    `json:"num_results,omitempty" description:"Number of results"`
 }
 type browserInput struct {
-	Action string `json:"action" description:"Browser action"`
-	URL    string `json:"url,omitempty" description:"Target URL"`
-	Ref    string `json:"ref,omitempty" description:"Element reference"`
-	Text   string `json:"text,omitempty" description:"Input text"`
+	Action string `json:"action" description:"open|snapshot|click|type|select|press|scroll|wait|eval|screenshot|back|forward|reload|tabs|dialog|upload"`
+	URL    string `json:"url,omitempty" description:"URL for open"`
+	Ref    string `json:"ref,omitempty" description:"Element ref (e.g. e1) or CSS selector; tab index for tabs"`
+	Text   string `json:"text,omitempty" description:"Text for type/select/press/scroll/wait/eval/dialog/upload"`
+	Offset int    `json:"offset,omitempty" description:"1-indexed line offset for snapshot"`
 }
 
 func webTools(req session.Request, browser *browserState, adapter SearchAdapter, outputRoot string) []fantasy.AgentTool {
@@ -52,7 +49,7 @@ func webTools(req session.Request, browser *browserState, adapter SearchAdapter,
 		}
 		return nil
 	}
-	fetch := fantasy.NewAgentTool("web_fetch", "Fetch a public HTTP(S) page and return its bounded text content.", func(ctx context.Context, in fetchInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	fetch := fantasy.NewAgentTool("web_fetch", "Fetch a static HTTP(S) page and return bounded text. Use browser for JS-rendered or interactive pages.", func(ctx context.Context, in fetchInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		if e := authorize(ctx, "Fetch external URL "+in.URL); e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
@@ -81,17 +78,33 @@ func webTools(req session.Request, browser *browserState, adapter SearchAdapter,
 		}
 		return fantasy.NewTextResponse(b), nil
 	})
-	btool := fantasy.NewAgentTool("browser", "Control a headless browser session to open URLs, snapshot page text, take screenshots, or click and type.", func(ctx context.Context, in browserInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
-		if e := authorize(ctx, "Browser "+in.Action+" "+in.URL+" "+in.Ref); e != nil {
+	btool := fantasy.NewAgentTool("browser", "Control a headless browser session. Actions return URL, title, and page text with interactive element refs ([e1], [e2], ...) for click/type/select/upload. Use for JS-rendered or interactive pages.", func(ctx context.Context, in browserInput, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+		what := joinNonEmpty("Browser", in.Action, in.URL, in.Ref)
+		if e := authorize(ctx, what); e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
-		out, e := browser.do(ctx, in, outputRoot)
+		res, e := browser.doResult(ctx, in, outputRoot)
 		if e != nil {
 			return fantasy.NewTextErrorResponse(e.Error()), nil
 		}
-		return fantasy.NewTextResponse(out), nil
+		if len(res.image) > 0 {
+			resp := fantasy.NewImageResponse(res.image, res.mediaType)
+			resp.Content = res.text
+			return resp, nil
+		}
+		return fantasy.NewTextResponse(res.text), nil
 	})
 	return []fantasy.AgentTool{fetch, search, btool}
+}
+
+func joinNonEmpty(items ...string) string {
+	var out []string
+	for _, s := range items {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return strings.Join(out, " ")
 }
 
 func fetchURL(ctx context.Context, raw string) (string, error) {
@@ -130,9 +143,7 @@ func fetchURL(ctx context.Context, raw string) (string, error) {
 		return "", e
 	}
 	if len(b) > maxWebBytes {
-		b = b[:maxWebBytes]
-		b = append(b, '\n')
-		b = append(b, []byte("[truncated]")...)
+		b = []byte(truncateUTF8(string(b), maxWebBytes, "\n[truncated]"))
 	}
 	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") {
 		return readableHTML(b), nil
@@ -165,11 +176,7 @@ func readableHTML(b []byte) string {
 		}
 	}
 	walk(doc)
-	s := out.String()
-	if len(s) > maxWebBytes {
-		return s[:maxWebBytes] + "\n[truncated]"
-	}
-	return s
+	return truncateUTF8(out.String(), maxWebBytes, "\n[truncated]")
 }
 
 func searchWeb(ctx context.Context, in searchInput) (string, error) {
@@ -311,180 +318,4 @@ func safeURL(raw string) (string, error) {
 		return "", fmt.Errorf("only http(s) URLs are allowed")
 	}
 	return u.String(), nil
-}
-
-type browserState struct {
-	mu      sync.Mutex
-	ctx     context.Context
-	cancel  context.CancelFunc
-	owned   bool
-	attach  string
-	headed  bool
-	ready   bool
-	hasPage bool
-}
-
-func newBrowserState() *browserState {
-	return &browserState{attach: os.Getenv("RLA_BROWSER_ATTACH"), headed: os.Getenv("RLA_BROWSER_HEADED") == "1"}
-}
-func (b *browserState) do(ctx context.Context, in browserInput, outputRoot string) (string, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	action := strings.ToLower(in.Action)
-	switch action {
-	case "open", "navigate":
-		if in.URL == "" {
-			return "", fmt.Errorf("url required")
-		}
-		if _, err := safeURL(in.URL); err != nil {
-			return "", err
-		}
-	case "snapshot", "screenshot", "click", "type":
-		if !b.hasPage {
-			return "", fmt.Errorf("no browser page is open; open a URL first (pages are not retained after a backend restart)")
-		}
-	default:
-		return "", fmt.Errorf("unknown browser action %q; use open, snapshot, screenshot, click, or type", in.Action)
-	}
-	if err := b.start(ctx); err != nil {
-		return "", err
-	}
-	callCtx, cancel := context.WithCancel(b.ctx)
-	defer cancel()
-	stop := context.AfterFunc(ctx, cancel)
-	defer stop()
-	actionCtx, actionCancel := context.WithTimeout(callCtx, 30*time.Second)
-	defer actionCancel()
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	switch action {
-	case "open", "navigate":
-		b.hasPage = false
-		if _, e := chromedp.Run(actionCtx, chromedp.Navigate(in.URL)); e != nil {
-			return "", e
-		}
-		if _, e := chromedp.Run(actionCtx, chromedp.WaitReady("body")); e != nil {
-			return "", e
-		}
-		b.hasPage = true
-		text, e := chromedp.Run(actionCtx, chromedp.Text("body"))
-		return trimBrowser(text), e
-	case "snapshot":
-		text, e := chromedp.Run(actionCtx, chromedp.Text("body"))
-		return trimBrowser(text), e
-	case "screenshot":
-		if outputRoot == "" {
-			return "", fmt.Errorf("screenshot output directory unavailable")
-		}
-		png, e := chromedp.Run(actionCtx, chromedp.CaptureScreenshot())
-		if e != nil {
-			return "", e
-		}
-		if e = os.MkdirAll(outputRoot, 0700); e != nil {
-			return "", e
-		}
-		f, e := os.CreateTemp(outputRoot, "screenshot-*.png")
-		if e != nil {
-			return "", e
-		}
-		path := f.Name()
-		_, e = f.Write(png)
-		if closeErr := f.Close(); e == nil {
-			e = closeErr
-		}
-		if e != nil {
-			_ = os.Remove(path)
-			return "", e
-		}
-		return "Screenshot saved to " + path, nil
-	case "click":
-		if in.Ref == "" {
-			return "", fmt.Errorf("ref required")
-		}
-		_, e := chromedp.Run(actionCtx, chromedp.Click(in.Ref))
-		return "clicked", e
-	case "type":
-		if in.Ref == "" {
-			return "", fmt.Errorf("ref required")
-		}
-		_, e := chromedp.Run(actionCtx, chromedp.SendKeys(in.Ref, in.Text))
-		return "typed", e
-	}
-	return "", fmt.Errorf("unknown browser action")
-}
-
-// start binds Chromium to the session context, not a per-action timeout.
-// Canceling the first Run's context otherwise also kills the browser.
-func (b *browserState) start(ctx context.Context) error {
-	if b.ctx == nil {
-		if b.attach != "" {
-			u, e := url.Parse(b.attach)
-			if e != nil || u.Scheme != "ws" || !isLoopback(u.Hostname()) || u.User != nil || u.RawQuery != "" || u.Fragment != "" || !strings.HasPrefix(u.Path, "/devtools/browser/") {
-				return fmt.Errorf("RLA_BROWSER_ATTACH must be a direct ws://loopback/devtools/browser endpoint without credentials or query")
-			}
-			allocCtx, allocCancel := remote.NewAllocator(context.Background(), b.attach)
-			c, tabCancel := chromedp.NewContext(allocCtx)
-			b.ctx = c
-			b.cancel = func() { tabCancel(); allocCancel() }
-			b.owned = true
-		} else {
-			parent := context.Background()
-			var allocCancel context.CancelFunc
-			if b.headed {
-				parent, allocCancel = chromedp.NewExecAllocator(parent, chromedp.Flag("headless", false))
-			} else {
-				allocCancel = func() {}
-			}
-			c, tabCancel := chromedp.NewContext(parent)
-			b.ctx = c
-			b.cancel = func() { tabCancel(); allocCancel() }
-			b.owned = true
-		}
-	}
-	if b.ready {
-		return nil
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	stop := context.AfterFunc(ctx, b.cancel)
-	timer := time.AfterFunc(30*time.Second, b.cancel)
-	err := chromedp.Do(b.ctx)
-	stopped := stop()
-	timerStopped := timer.Stop()
-	if err != nil || !stopped || !timerStopped {
-		b.cancel()
-		b.ctx, b.cancel = nil, nil
-		if err != nil {
-			return fmt.Errorf("start browser: %w", err)
-		}
-		return fmt.Errorf("start browser: canceled or timed out")
-	}
-	b.ready = true
-	return nil
-}
-func isLoopback(host string) bool {
-	if host == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
-func (b *browserState) close() {
-	b.mu.Lock()
-	if b.owned && b.cancel != nil {
-		b.cancel()
-	}
-	b.ctx = nil
-	b.cancel = nil
-	b.ready = false
-	b.hasPage = false
-	b.mu.Unlock()
-}
-func trimBrowser(s string) string {
-	if len(s) > maxWebBytes {
-		return s[:maxWebBytes] + "\n[truncated]"
-	}
-	return s
 }

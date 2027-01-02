@@ -19,9 +19,13 @@ Browser operations use owned, per-session chromedp contexts. Remote attach is
 operator opt-in, restricted to an explicit loopback websocket endpoint, and
 opens a new owned tab without closing the user's browser or other tabs.
 
-The browser `snapshot` action reads page text; `screenshot` saves a PNG under
-the state directory's `screenshots` folder and returns its path. Browser pages
-are not retained across backend restarts, so open the URL again after resuming.
+The browser tool supports `open`/`navigate`, `snapshot` (with inline interactive
+refs `[e1]`, `[e2]`, ... and 1-indexed line `offset` pagination under a 32 KiB
+UTF-8-safe cap), `click`, `type`, `select`, `press`, `scroll`, `wait`, `eval`,
+`screenshot` (viewport or `text="full"`, saved under the state directory's
+`screenshots` folder and attached as an image response), `back`/`forward`/`reload`,
+`tabs`, `dialog`, and `upload`. Browser pages are not retained across backend
+restarts, so open the URL again after resuming.
 
 `RLA_BROWSER_HEADED=1` opts into an owned headed Chromium context. `RLA_BROWSER_ATTACH`
 must be a direct `ws://loopback/devtools/browser/...` endpoint with no credentials,

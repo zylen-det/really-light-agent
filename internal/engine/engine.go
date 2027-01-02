@@ -642,6 +642,17 @@ func defaultFactoryWithClient(creds *CredentialStore, catalog *Catalog, client *
 				return nil, err
 			}
 		}
+		if isOpenCodeGo(cfg.Provider, base) {
+			if headers == nil {
+				headers = make(map[string]string, 2)
+			}
+			if !hasHeaderKey(headers, "User-Agent") {
+				headers["User-Agent"] = "really-light-agent/1"
+			}
+			if sid := strings.TrimSpace(cfg.SessionID); sid != "" && !hasHeaderKey(headers, "x-opencode-session") {
+				headers["x-opencode-session"] = sid
+			}
+		}
 		p := resolveProtocol(cfg.Provider, protocol, base)
 		isOpenRouter := strings.EqualFold(cfg.Provider, "openrouter")
 		if key == "" && (p == "openai" || p == "anthropic" || p == "google" || isOpenRouter || (p == "openai-compatible" && base == "")) {
@@ -1948,6 +1959,29 @@ func sanitizeDefaultHeaders(in map[string]string) map[string]string {
 		return nil
 	}
 	return out
+}
+
+func hasHeaderKey(headers map[string]string, name string) bool {
+	for k := range headers {
+		if strings.EqualFold(k, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func isOpenCodeGo(provider, baseURL string) bool {
+	if strings.EqualFold(strings.TrimSpace(provider), "opencode-go") {
+		return true
+	}
+	if baseURL == "" {
+		return false
+	}
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Hostname(), "opencode.ai") && strings.HasPrefix(u.Path, "/zen/go")
 }
 
 func providerEnvVarNames(provider string) []string {
